@@ -5,7 +5,7 @@
     "display": "standalone",
     "background_color": "#ffffff",
     "theme_color": "#c25430",
-    "description": "自托管的家庭资金管理：基金模块、自动记账、AI 月报",
+    "description": "自托管的家庭账本：付款通知一到就自己记上，花在了什么上也认得出来",
     "orientation": "any",
     "prefer_related_applications": false,
     "icons": [
