@@ -74,7 +74,7 @@ class _PerkReminderPageState extends ConsumerState<PerkReminderPage> with Widget
   }
 
   Widget _unsupported(PerkPushBlock block) {
-    const inApp = '打开家账时，首页和会员权益 tab 的「要处理」照样会提醒。';
+    const inApp = '打开家账时，首页和会员权益 tab 的「待处理」照样会提醒。';
     final (title, why) = switch (block) {
       PerkPushBlock.web => ('网页版不能推送', '网页版不发系统通知。'),
       PerkPushBlock.ios => ('iOS 版暂不推送', 'iOS 版这一期还不发系统通知。'),
@@ -110,7 +110,7 @@ class _PerkReminderPageState extends ConsumerState<PerkReminderPage> with Widget
     final notify = ref.read(perkReminderPrefsProvider.notifier);
     final String empty;
     if (!prefs.enabled) {
-      empty = '已关闭：不发通知（首页和「要处理」照常提醒）';
+      empty = '已关闭：不发通知（首页和「待处理」照常提醒）';
     } else if (ledger == null) {
       empty = '正在读取…';
     } else {
@@ -122,7 +122,7 @@ class _PerkReminderPageState extends ConsumerState<PerkReminderPage> with Widget
         value: prefs.enabled,
         onChanged: (v) => notify.set(prefs.copyWith(enabled: v)),
         title: const Text('每日摘要通知'),
-        subtitle: const Text('每天最多一条，和「要处理」同一套：续费、到期、试用结束、权益快到期、本期没领完的'),
+        subtitle: const Text('每天最多一条，和「待处理」同一套：续费、到期、试用结束、权益快到期、本期没领完的'),
       ),
       ListTile(
         key: const ValueKey('perk-reminder-time'),

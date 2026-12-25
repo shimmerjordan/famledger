@@ -46,8 +46,7 @@ void main() {
     backend.imports.draft = orderDraft();
     await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items', size: const Size(400, 2000));
 
-    await tester.tap(find.byTooltip('智能导入'));
-    await settle(tester);
+    await openItemsImport(tester);
     await tester.enterText(find.byKey(const ValueKey('import-text')), orderSource);
     await tapVisible(tester, find.byKey(const ValueKey('import-start')));
     expect(backend.imports.extractBodies.single['want'], 'items');

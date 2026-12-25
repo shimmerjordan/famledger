@@ -3,26 +3,38 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
+import '../../app/shell.dart';
 import '../../app/theme.dart';
-import '../../core/colors.dart';
+import '../../capture/pipeline.dart' show kTransferNote;
 import '../../core/dates.dart';
 import '../../core/ids.dart';
 import '../../core/money.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
+import '../../data/repos/recurring_repo.dart';
 import '../add_tx/account_picker.dart';
 import '../add_tx/category_grid.dart';
+import '../add_tx/date_time_buttons.dart';
 import '../add_tx/fund_picker.dart';
 import '../add_tx/member_picker.dart';
 import '../add_tx/picker_field.dart';
+import '../add_tx/transfer_sides.dart';
 import '../assets/asset_providers.dart';
 import '../debts/debt_widgets.dart';
+import '../recurring/period_picker.dart';
+import '../recurring/recurring_form.dart';
 import '../widgets/widgets.dart';
+import 'tx_actions.dart';
+import 'tx_learning.dart';
 import 'tx_providers.dart';
+import 'tx_source.dart';
 import 'tx_tile.dart';
 
-/// 流水详情 = 编辑页。待确认的可以直接确认，疑似重复的可以说「不是重复」，
-/// 删除要二次确认（服务端是软删，没有恢复接口，撤销不了就别假装能撤销）。
+/// 流水详情 = 编辑页：一行一项的摘要，点哪项改哪项。
+///
+/// 底部只有一个主按钮：待确认的是「确认」、疑似重复的是「不是重复」，都连同改动一起存；
+/// 其余的平时没有按钮，动过东西才冒出「保存」。删除立刻生效，底部可以撤销。
+/// 「疑似转账」的，按钮上直说记成什么（「记成支出」）：写「确认」，人会当成「对，是转账」，结果算成花掉了。
 class TxDetailPage extends ConsumerStatefulWidget {
   const TxDetailPage(this.id, {super.key});
 
@@ -72,6 +84,9 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
     _error = null;
   });
 
+  /// 选了「重复」：保存之后照这笔建一条周期账单。
+  String? _repeat;
+
   String? _error;
   bool _busy = false;
 
@@ -94,8 +109,44 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
     _bound = tx.id;
     _amount.text = Money.plain(tx.amountCents);
     _merchant.text = tx.merchant ?? '';
-    _note.text = tx.note ?? '';
+    _note.text = _noteOf(tx);
     _toAmount.text = tx.toAmountCents == null ? '' : Money.input(tx.toAmountCents!);
+    if (tx.isPending) _open = _needsLook(tx);
+  }
+
+  /// 系统标的「疑似转账」，还没人选过是转账还是收支。
+  static bool _maybeTransfer(Transaction tx) => tx.status != 'confirmed' && tx.note == kTransferNote;
+
+  /// 备注框里的字。那个标记不是谁写的备注，不放进去。
+  static String _noteOf(Transaction tx) => _maybeTransfer(tx) ? '' : tx.note ?? '';
+
+  /// 待确认的一打开就摊开最该看的那一项：可能是转账的看类型，没归类的挑类别，其余看原文对不对。
+  static String? _needsLook(Transaction tx) {
+    if (tx.isTransfer || _maybeTransfer(tx)) return 'type';
+    if (tx.categoryId == null) return _kCategory;
+    return (tx.rawText ?? '').isEmpty ? null : 'source';
+  }
+
+  /// 有没有动过东西（动过又改回原样的不算）。
+  bool _isDirty(Transaction tx) {
+    final original = {
+      _kFund: tx.fundId,
+      _kToFund: tx.toFundId,
+      _kAccount: tx.accountId,
+      _kToAccount: tx.toAccountId,
+      _kCategory: tx.categoryId,
+      _kMember: tx.memberId,
+    };
+    return _repeat != null ||
+        Money.tryParse(_amount.text) != tx.amountCents ||
+        Money.tryParse(_toAmount.text) != tx.toAmountCents ||
+        _merchant.text.trim() != (tx.merchant ?? '') ||
+        _note.text.trim() != _noteOf(tx) ||
+        (_type ?? tx.type) != tx.type ||
+        (_currency ?? tx.currency) != tx.currency ||
+        (_offBalance ?? tx.offBalance) != tx.offBalance ||
+        !(_occurredAt ?? tx.occurredAt).isAtSameMomentAs(tx.occurredAt) ||
+        _picked.entries.any((e) => e.value != original[e.key]);
   }
 
   /// 这笔现在是什么币：挂了账户跟账户，没挂就是自己选的（默认原来的）。
@@ -122,71 +173,26 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
   String _typeOf(Transaction tx) => _type ?? tx.type;
   DateTime _timeOf(Transaction tx) => _occurredAt ?? tx.occurredAt;
 
-  Future<void> _pickDate(Transaction tx) async {
-    final current = _timeOf(tx);
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: current,
-      firstDate: DateTime(2000),
-      lastDate: DateTime(current.year + 5),
-    );
-    if (picked == null) return;
-    setState(
-      () => _occurredAt = DateTime(
-        picked.year,
-        picked.month,
-        picked.day,
-        current.hour,
-        current.minute,
-      ),
-    );
-  }
-
-  Future<void> _pickTime(Transaction tx) async {
-    final current = _timeOf(tx);
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay.fromDateTime(current),
-    );
-    if (picked == null) return;
-    setState(
-      () => _occurredAt = DateTime(
-        current.year,
-        current.month,
-        current.day,
-        picked.hour,
-        picked.minute,
-      ),
-    );
-  }
-
-  /// 改完一笔，凡是依赖流水的地方都过期了。
-  void _invalidateAll() {
-    ref.invalidate(txDetailProvider(widget.id));
-    ref.invalidate(txListProvider);
-    ref.invalidate(recentTxProvider);
-    ref.invalidate(pendingTxProvider);
-    ref.invalidate(statsProvider);
-  }
-
   /// 跑一个写操作：转圈、成功提示、失败行内说明，一处写完。
-  /// [action] 可以返回一句更贴切的提示（例如离线时的「已离线保存」）。
+  /// [action] 可以返回一句更贴切的提示（例如离线时的「已离线保存」）；[done] 不给就是 action 自己提示过了。
   Future<void> _run(
     Future<String?> Function() action, {
-    required String done,
+    String? done,
     bool pop = false,
   }) async {
+    final container = ProviderScope.containerOf(context, listen: false);
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
       final message = await action();
-      _invalidateAll();
+      // 页面已经关掉了也要刷新：列表和首页还等着看结果。
+      refreshTxViews(container);
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message ?? done)));
+      if (message ?? done case final text?) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+      }
       if (pop && context.canPop()) context.pop();
     } catch (error) {
       if (!mounted) return;
@@ -196,7 +202,54 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
     }
   }
 
-  Future<void> _save(Transaction tx) async {
+  /// 换收支类型。类别分两套，换了要重挑：显式置空，PATCH 里才会送 null（remove 只是退回原来的类别）；换回来还是原来的。
+  /// 改成转账、从转账改回来，账户跟着钱的方向挪；板块只有一头的转账服务端不收，先不动板块。
+  void _setType(Transaction tx, String type) => setState(() {
+    final was = _typeOf(tx);
+    final back = type == tx.type;
+    final transfer = type == Transaction.typeTransfer;
+    if (transfer != (was == Transaction.typeTransfer)) {
+      final (:from, :to) = accountsFor(
+        type,
+        was: was,
+        from: _value(_kAccount, tx.accountId),
+        to: _value(_kToAccount, tx.toAccountId),
+      );
+      const [_kFund, _kToFund, _kAccount, _kToAccount].forEach(_picked.remove);
+      if (!back) {
+        _picked.addAll({_kAccount: from, _kToAccount: to, if (transfer) _kFund: null, _kToFund: null});
+        // 接着就挑缺的那一头。
+        if (transfer) _open = from == null ? _kAccount : _kToAccount;
+      }
+    }
+    back ? _picked.remove(_kCategory) : _picked[_kCategory] = null;
+    _type = type;
+    _error = null;
+  });
+
+  /// 主按钮上的字。
+  String _submitLabel(Transaction tx) {
+    final type = _typeOf(tx);
+    final asMoney = _maybeTransfer(tx) && type != Transaction.typeTransfer ? '记成${_typeLabels[type]}' : null;
+    if (tx.isPending) return asMoney ?? '确认';
+    return tx.isDuplicate ? '不是重复，${asMoney ?? '照记'}' : '保存';
+  }
+
+  /// 待确认、疑似重复的一起把状态改成已确认；其余的只存改动。
+  Future<void> _submit(Transaction tx) async {
+    final settle = tx.isPending || tx.isDuplicate;
+    if (tx.isPending && !_isDirty(tx) && !_maybeTransfer(tx)) {
+      final repo = ref.read(transactionsRepoProvider);
+      return _run(
+        () async => await wentToOutbox(repo, () => repo.confirm(tx.id)) ? '已离线保存，联网后自动上传' : null,
+        done: '已确认',
+        pop: true,
+      );
+    }
+    return _save(tx, confirm: settle);
+  }
+
+  Future<void> _save(Transaction tx, {required bool confirm}) async {
     final cents = Money.tryParse(_amount.text);
     if (cents == null || cents <= 0) {
       setState(() => _error = '金额填得不对，例如 35.50');
@@ -209,14 +262,11 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
     final accountId = _value(_kAccount, tx.accountId);
     final toAccountId = _value(_kToAccount, tx.toAccountId);
 
-    if (isTransfer &&
-        !(accountId != null && toAccountId != null) &&
-        !(fundId != null && toFundId != null)) {
-      setState(() => _error = '转账至少要填一对：账户→账户，或板块→板块');
-      return;
-    }
-    if (!isTransfer && fundId == null) {
-      setState(() => _error = '请选择一个板块');
+    final problem = isTransfer
+        ? transferProblem(accountId: accountId, toAccountId: toAccountId, fundId: fundId, toFundId: toFundId)
+        : (fundId == null ? '请选择一个板块' : null);
+    if (problem != null) {
+      setState(() => _error = problem);
       return;
     }
 
@@ -248,18 +298,45 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
       'toFundId': isTransfer ? toFundId : null,
       'toAccountId': isTransfer ? toAccountId : null,
       if (_offBalance != null) 'offBalance': _offBalance,
+      if (confirm) 'status': 'confirmed',
+      // 打开着、或者断网排着队的工夫，它可能已经并进了别的一笔：改留下的那笔，别翻成「不是重复」。
+      if (!tx.isDuplicate) 'followDuplicate': true,
     };
+    final categoryId = patch['categoryId'] as String?;
+    final done = confirm ? '已确认' : '已保存';
+    // 存的工夫里人可能已经退出去了，后面几步要用的先拿在手上。
+    final repo = ref.read(transactionsRepoProvider);
+    final recurring = ref.read(recurringRepoProvider);
     await _run(
       () async {
-        final saved = await ref
-            .read(transactionsRepoProvider)
-            .update(tx.id, patch);
+        final saved = await repo.update(tx.id, patch);
+        teachModel(
+          repo,
+          [saved],
+          categoryId: categoryId == tx.categoryId ? null : categoryId,
+          fundId: isTransfer || fundId == tx.fundId ? null : fundId,
+        );
         // 断网时 update 不再抛异常，而是先记在本地队列里。
-        return saved.pendingSync ? '已离线保存，联网后自动上传' : null;
+        if (saved.pendingSync) {
+          return _repeat == null ? '已离线保存，联网后自动上传' : '已离线保存。「重复」要联网后再设一次';
+        }
+        if (_repeat != null) return _startRepeating(recurring, saved.id);
+        return saved.balanceHeld ? '$done，$balanceHeldNote' : null;
       },
-      done: '已保存',
+      done: done,
       pop: true,
     );
+  }
+
+  /// 照这笔建周期账单。这时改动已经存好了，建不成只说明白，不当成保存失败。
+  Future<String> _startRepeating(RecurringRepo recurring, String id) async {
+    try {
+      final rule = await recurring.createFrom(id, period: _repeat);
+      _repeat = null;
+      return '已保存，以后${rule.scheduleLabel}自动记一笔';
+    } catch (error) {
+      return '已保存，但没设成重复：${describeError(error)}';
+    }
   }
 
   /// 这笔能不能当债务往来：支出 / 收入、走了账户、已确认（待确认的余额里没有它）、账户不是哪笔债务的内部账户
@@ -354,72 +431,80 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
     );
   }
 
-  Future<void> _confirmDelete(Transaction tx) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('删除这笔流水？'),
-        content: Text(
-          '${Money.format(tx.amountCents, currency: tx.currency)} · ${Dates.dateTimeLabel(tx.occurredAt)}\n'
-          '删除后不能恢复，余额与统计会跟着变。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
-              foregroundColor: Theme.of(context).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    await _run(
-      () async {
-        final repo = ref.read(transactionsRepoProvider);
-        final offline = await wentToOutbox(repo, () => repo.delete(tx.id));
-        return offline ? '已离线保存，联网后自动上传' : null;
-      },
-      done: '已删除',
-      pop: true,
-    );
-  }
+  Future<void> _delete(Transaction tx) => _run(
+    () async {
+      await deleteTxWithUndo(context, ref, tx);
+      return null;
+    },
+    pop: true,
+  );
 
   @override
   Widget build(BuildContext context) {
     final async = ref.watch(txDetailProvider(widget.id));
     final ledger = ref.watch(ledgerProvider).valueOrNull;
+    final tx = async.valueOrNull;
+    if (tx != null) _bind(tx);
+    final dirty = tx != null && _isDirty(tx);
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('流水详情'),
-        actions: [
-          if (async.hasValue)
-            IconButton(
-              tooltip: '删除',
-              onPressed: _busy ? null : () => _confirmDelete(async.requireValue),
-              icon: const Icon(Icons.delete_outline),
-            ),
-        ],
+    return DiscardGuard(
+      canPop: !dirty,
+      title: '改动还没保存',
+      message: '现在离开，刚才改的就没了。',
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('流水详情'),
+          actions: [
+            if (tx != null)
+              IconButton(
+                tooltip: '删除',
+                onPressed: _busy ? null : () => _delete(tx),
+                icon: const Icon(Icons.delete_outline),
+              ),
+          ],
+        ),
+        body: AsyncValueView<Transaction>(
+          value: async,
+          loading: const SkeletonList(rows: 6),
+          onRetry: () => ref.invalidate(txDetailProvider(widget.id)),
+          errorPadding: const EdgeInsets.all(LedgerLayout.pagePadding),
+          data: (tx) => _form(tx, ledger),
+        ),
+        bottomNavigationBar: tx == null || !(dirty || tx.isPending || tx.isDuplicate || _error != null)
+            ? null
+            : _actionBar(tx, dirty: dirty),
       ),
-      body: AsyncValueView<Transaction>(
-        value: async,
-        loading: const SkeletonList(rows: 6),
-        onRetry: () => ref.invalidate(txDetailProvider(widget.id)),
-        errorPadding: const EdgeInsets.all(LedgerLayout.pagePadding),
-        data: (tx) => _form(tx, ledger),
+    );
+  }
+
+  /// 底部唯一的主按钮，出错就写在它上面。
+  Widget _actionBar(Transaction tx, {required bool dirty}) {
+    final theme = Theme.of(context);
+    return ConstrainedBottomBar(
+      maxWidth: 720,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                _error!,
+                style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.error),
+              ),
+            ),
+          FilledButton(
+            key: const ValueKey('tx-submit'),
+            onPressed: _busy || !(dirty || tx.isPending || tx.isDuplicate) ? null : () => _submit(tx),
+            child: Text(_submitLabel(tx)),
+          ),
+        ],
       ),
     );
   }
 
   Widget _form(Transaction tx, LedgerData? ledger) {
-    _bind(tx);
     final theme = Theme.of(context);
     final type = _typeOf(tx);
     final isTransfer = type == Transaction.typeTransfer;
@@ -446,7 +531,13 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
       maxWidth: 720,
       padding: const EdgeInsets.only(bottom: LedgerLayout.groupGap),
       children: [
-        _Header(tx: tx, amount: _amount, type: type, currency: currency),
+        _Header(
+          tx: tx,
+          amount: _amount,
+          type: type,
+          currency: currency,
+          onChanged: () => setState(() => _error = null),
+        ),
         if (cross)
           PickerField(
             key: const ValueKey('tx-to-amount-field'),
@@ -456,171 +547,16 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
             child: TextField(
               key: const ValueKey('tx-to-amount'),
               controller: _toAmount,
+              onChanged: (_) => setState(() => _error = null),
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               decoration: InputDecoration(prefixText: '${Money.symbolFor(toCurrency).trim()} ', hintText: '669.40'),
             ),
           ),
-        // 没挂账户的流水（只走板块）：币种自己选；挂了账户的跟着账户走，不用选。
-        if (accountId == null)
-          PickerField(
-            label: '币种',
-            topGap: LedgerLayout.itemGap,
-            trailing: Text('没走账户才要选', style: theme.textTheme.bodySmall),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: CurrencyDropdown(
-                keyPrefix: 'tx-currency',
-                value: currency,
-                onChanged: (c) => setState(() => _currency = c),
-              ),
-            ),
-          ),
-        PickerField(
-          label: '类型',
-          topGap: LedgerLayout.itemGap,
-          child: SegmentedButton<String>(
-            segments: const [
-              ButtonSegment(value: Transaction.typeExpense, label: Text('支出')),
-              ButtonSegment(value: Transaction.typeIncome, label: Text('收入')),
-              // 间隔号用全角「・」(U+30FB) 而不是「·」(U+00B7)：后者在 Roboto 里，网页版会把标签切成中英两段
-              // 字体，SegmentedButton 按文字本来宽度定尺寸时量窄了、折成两行。
-              ButtonSegment(
-                value: Transaction.typeTransfer,
-                label: Text('转账・拨款'),
-              ),
-            ],
-            selected: {type},
-            showSelectedIcon: false,
-            style: SegmentedButton.styleFrom(minimumSize: const Size(0, 48)),
-            onSelectionChanged: (values) => setState(() {
-              _type = values.first;
-              // 注意是「显式置空」而不是 remove：remove 会让 _value() 退回
-              // tx.categoryId，于是一笔改成收入的流水还挂着支出类别（服务端
-              // 不拦这个，是静悄悄的脏数据）。置空 = PATCH 明确送 null，
-              // 用户重新挑一个才有值。
-              _picked[_kCategory] = null;
-              _error = null;
-            }),
-          ),
-        ),
-        const SizedBox(height: LedgerLayout.itemGap),
-        if (ledger == null)
-          const SkeletonList(rows: 3)
-        else ...[
-          if (!isTransfer)
-            _section(
-              key: _kCategory,
-              label: '类别',
-              value: _categoryValue(ledger.category(categoryId)),
-              child: CategoryGrid(
-                categories: categories,
-                selectedId: categoryId,
-                onSelected: (id) => _pick(_kCategory, id),
-              ),
-            ),
-          _section(
-            key: _kFund,
-            label: isTransfer ? '从哪个板块转出' : '板块',
-            value: _fundValue(ledger, fundId),
-            flush: true,
-            child: FundPicker(
-              funds: _fundsWith(ledger, [tx.fundId, fundId]),
-              selectedId: fundId,
-              onSelected: (id) => _pick(_kFund, id),
-            ),
-          ),
-          if (isTransfer)
-            _section(
-              key: _kToFund,
-              label: '转入哪个板块',
-              value: _fundValue(ledger, toFundId),
-              flush: true,
-              child: FundPicker(
-                funds: _fundsWith(ledger, [tx.toFundId, toFundId]),
-                keyPrefix: 'to-fund',
-                selectedId: toFundId,
-                onSelected: (id) => _pick(_kToFund, id),
-              ),
-            ),
-          _section(
-            key: _kAccount,
-            label: isTransfer ? '从哪个账户转出' : '账户',
-            value: _plain(ledger.account(accountId)?.name, isTransfer ? '不走账户' : '没填'),
-            child: AccountPicker(
-              accounts: _accountsWith(ledger, [tx.accountId, accountId]),
-              selectedId: accountId,
-              onSelected: (id) => _pick(_kAccount, id),
-            ),
-          ),
-          if (isTransfer)
-            _section(
-              key: _kToAccount,
-              label: '转入哪个账户',
-              value: _plain(ledger.account(toAccountId)?.name, '不走账户'),
-              child: AccountPicker(
-                accounts: _accountsWith(ledger, [tx.toAccountId, toAccountId]),
-                selectedId: toAccountId,
-                keyPrefix: 'to-account',
-                onSelected: (id) => _pick(_kToAccount, id),
-              ),
-            ),
-          _section(
-            key: _kMember,
-            label: '成员',
-            value: _plain(ledger.member(memberId)?.label, '没填'),
-            child: MemberPicker(
-              members: ledger.activeMembers,
-              selectedId: memberId,
-              onSelected: (id) => _pick(_kMember, id),
-            ),
-          ),
-        ],
-        // 走了账户的流水才有「计不计入账户余额」可说（账单导入进来的默认不计入：余额在账户里校准）。
-        if (isTransfer ? (accountId != null || toAccountId != null) : accountId != null)
-          _section(
-            key: 'balance',
-            label: '账户余额',
-            value: _plain((_offBalance ?? tx.offBalance) ? '不计入' : '计入', ''),
-            child: SwitchListTile(
-              key: const ValueKey('tx-off-balance'),
-              contentPadding: EdgeInsets.zero,
-              value: !(_offBalance ?? tx.offBalance),
-              onChanged: (v) => setState(() => _offBalance = !v),
-              title: const Text('计入账户余额'),
-              subtitle: const Text('关掉后这笔只进收支统计、板块和预算，不加减账户余额 —— 余额在账户里直接校准'),
-            ),
-          ),
-        _section(
-          key: 'time',
-          label: '时间',
-          value: _plain(Dates.dateTimeLabel(_timeOf(tx)), ''),
-          child: Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () => _pickDate(tx),
-                  icon: const Icon(Icons.today_outlined, size: 18),
-                  label: Text(Dates.dayLabel(_timeOf(tx))),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () => _pickTime(tx),
-                  icon: const Icon(Icons.schedule_outlined, size: 18),
-                  label: Text(Dates.timeLabel(_timeOf(tx))),
-                ),
-              ),
-            ],
-          ),
-        ),
+        const SizedBox(height: 8),
         _section(
           key: 'note',
           label: '商户与备注',
-          value: _plain(
-            [if (merchant.isNotEmpty) merchant, if (note.isNotEmpty) note].join(' · '),
-            '没填',
-          ),
+          value: SummaryText([if (merchant.isNotEmpty) merchant, if (note.isNotEmpty) note].join(' · ')),
           child: Column(
             children: [
               TextField(
@@ -638,14 +574,154 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
             ],
           ),
         ),
+        if (ledger == null)
+          const SkeletonList(rows: 3)
+        else ...[
+          if (!isTransfer)
+            _section(
+              key: _kCategory,
+              label: '类别',
+              value: SummaryCategory(ledger.category(categoryId)),
+              child: CategoryGrid(
+                categories: categories,
+                selectedId: categoryId,
+                onSelected: (id) => _pick(_kCategory, id),
+              ),
+            ),
+          _section(
+            key: _kFund,
+            label: isTransfer ? '从哪个板块转出' : '板块',
+            value: SummaryFund(ledger, fundId),
+            flush: true,
+            child: FundPicker(
+              funds: _fundsWith(ledger, [tx.fundId, fundId]),
+              selectedId: fundId,
+              onSelected: (id) => _pick(_kFund, id),
+            ),
+          ),
+          if (isTransfer)
+            _section(
+              key: _kToFund,
+              label: '转入哪个板块',
+              value: SummaryFund(ledger, toFundId),
+              flush: true,
+              child: FundPicker(
+                funds: _fundsWith(ledger, [tx.toFundId, toFundId]),
+                keyPrefix: 'to-fund',
+                selectedId: toFundId,
+                onSelected: (id) => _pick(_kToFund, id),
+              ),
+            ),
+          _section(
+            key: _kAccount,
+            label: isTransfer ? '从哪个账户转出' : '账户',
+            value: SummaryText(ledger.account(accountId)?.name, empty: isTransfer ? '不走账户' : '没填'),
+            child: AccountPicker(
+              accounts: _accountsWith(ledger, [tx.accountId, accountId]),
+              selectedId: accountId,
+              onSelected: (id) => _pick(_kAccount, id),
+            ),
+          ),
+          if (isTransfer)
+            _section(
+              key: _kToAccount,
+              label: '转入哪个账户',
+              value: SummaryText(ledger.account(toAccountId)?.name, empty: '不走账户'),
+              child: AccountPicker(
+                accounts: _accountsWith(ledger, [tx.toAccountId, toAccountId]),
+                selectedId: toAccountId,
+                keyPrefix: 'to-account',
+                onSelected: (id) => _pick(_kToAccount, id),
+              ),
+            ),
+          _section(
+            key: _kMember,
+            label: '成员',
+            value: SummaryText(ledger.member(memberId)?.label),
+            child: MemberPicker(
+              members: ledger.activeMembers,
+              selectedId: memberId,
+              onSelected: (id) => _pick(_kMember, id),
+            ),
+          ),
+        ],
+        _section(
+          key: 'time',
+          label: '时间',
+          value: SummaryText(Dates.dateTimeLabel(_timeOf(tx))),
+          child: DateTimeButtons(value: _timeOf(tx), onChanged: (at) => setState(() => _occurredAt = at)),
+        ),
+        _section(
+          key: 'type',
+          label: '类型',
+          value: SummaryText(_typeLabels[type]),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SegmentedButton<String>(
+                segments: [
+                  for (final MapEntry(:key, :value) in _typeLabels.entries) ButtonSegment(value: key, label: Text(value)),
+                ],
+                selected: {type},
+                showSelectedIcon: false,
+                style: SegmentedButton.styleFrom(minimumSize: const Size(0, 48)),
+                onSelectionChanged: (values) => _setType(tx, values.first),
+              ),
+              if (_maybeTransfer(tx) && !isTransfer) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '像是转账。还信用卡、充值、提现这类，钱还是自己的：选「转账・拨款」，不算${_typeLabels[type]}。',
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
+            ],
+          ),
+        ),
+        // 没挂账户的流水（只走板块）：币种自己选；挂了账户的跟着账户走，不用选。
+        if (accountId == null)
+          _section(
+            key: 'currency',
+            label: '币种',
+            value: SummaryText(currencyName(currency)),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: CurrencyDropdown(
+                keyPrefix: 'tx-currency',
+                value: currency,
+                onChanged: (c) => setState(() => _currency = c),
+              ),
+            ),
+          ),
+        // 走了账户的流水才有「计不计入账户余额」可说（账单导入进来的默认不计入：余额在账户里校准）。
+        if (isTransfer ? (accountId != null || toAccountId != null) : accountId != null)
+          _section(
+            key: 'balance',
+            label: '账户余额',
+            value: SummaryText((_offBalance ?? tx.offBalance) ? '不计入' : '计入'),
+            child: SwitchListTile(
+              key: const ValueKey('tx-off-balance'),
+              contentPadding: EdgeInsets.zero,
+              value: !(_offBalance ?? tx.offBalance),
+              onChanged: (v) => setState(() => _offBalance = !v),
+              title: const Text('计入账户余额'),
+              subtitle: const Text('关掉后这笔只进收支统计、板块和预算，不加减账户余额 —— 余额在账户里直接校准'),
+            ),
+          ),
+        if (ledger != null) ..._repeatRow(tx, ledger, accountId, toAccountId),
         // 借出、收回、借入、还款的钱常常先被自动记账 / 导入记成了支出 / 收入：从这里把它交给债务，不再记第二笔。
         if (ledger != null && _canLinkDebt(tx, ledger))
-          PickerField(
+          _section(
+            key: 'debt',
             label: '债务',
-            trailing: Text('借出、收回、借入、还款', style: theme.textTheme.bodySmall),
+            value: const SummaryText(null, empty: '没关联'),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Text(
+                  '借出、收回、借入、还款的钱：关联后变成账户和债务之间的转账，不再算${tx.isExpense ? '支出' : '收入'}，账户也不会扣两次。',
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
@@ -664,230 +740,108 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  '这笔是借出去 / 收回来的钱？关联后它变成账户和债务之间的转账，不再算${tx.isExpense ? '支出' : '收入'}，账户也不会扣两次。',
-                  style: theme.textTheme.bodySmall,
-                ),
               ],
             ),
           ),
         // 已经作为人情关联过的：这一段改成说明，别再邀请用户点第二次（服务端也会拒）。
         if (ledger?.favorLinkedDebt(tx.id) case final linked? when tx.isExpense || tx.isIncome)
-          PickerField(
+          SummaryRow(
+            key: const ValueKey('tx-favor-linked'),
             label: '债务',
-            child: Text(
-              '已记成人情「${linked.counterparty}」的往来：钱这一边就是这笔，不用再记。',
-              key: const ValueKey('tx-favor-linked'),
-              style: theme.textTheme.bodyMedium,
-            ),
+            value: SummaryText('人情「${linked.counterparty}」的往来，钱就是这笔'),
+            onTap: () => context.push('/assets/debts/${linked.id}'),
+            trailing: _chevron(context),
           ),
         if (tx.source != 'manual' || tx.rawText != null)
-          PickerField(label: '来源', child: _Provenance(tx: tx)),
-        if (_error != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              LedgerLayout.pagePadding,
-              LedgerLayout.groupGap,
-              LedgerLayout.pagePadding,
-              0,
+          _section(
+            key: 'source',
+            label: '来源',
+            value: SummaryText(
+              [
+                txSourceName(tx),
+                if (tx.confidence case final confidence?) '${(confidence * 100).round()}% 可信',
+              ].join(' · '),
             ),
-            child: Text(
-              _error!,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.error,
-              ),
-            ),
+            child: _Provenance(tx: tx),
           ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            LedgerLayout.pagePadding,
-            LedgerLayout.groupGap,
-            LedgerLayout.pagePadding,
-            0,
-          ),
-          child: Column(
-            children: [
-              if (tx.isPending)
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.tonal(
-                    onPressed: _busy
-                        ? null
-                        : () => _run(() async {
-                            final repo = ref.read(transactionsRepoProvider);
-                            final offline = await wentToOutbox(
-                              repo,
-                              () => repo.confirm(tx.id),
-                            );
-                            return offline
-                                ? '已离线保存，联网后自动上传'
-                                : null;
-                          }, done: '已确认'),
-                    child: const Text('确认这笔'),
-                  ),
-                ),
-              if (tx.isDuplicate) ...[
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton(
-                    onPressed: _busy
-                        ? null
-                        : () => _run(() async {
-                            await ref
-                                .read(transactionsRepoProvider)
-                                .update(tx.id, {'status': 'confirmed'});
-                            return null;
-                          }, done: '已标记为非重复'),
-                    child: const Text('标记为非重复'),
-                  ),
-                ),
-              ],
-              const SizedBox(height: 8),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  onPressed: _busy ? null : () => _save(tx),
-                  child: const Text('保存修改'),
-                ),
-              ),
-            ],
-          ),
-        ),
       ],
     );
   }
 
-  /// 摘要一行 + （展开时）它的选择器。[flush] 的选择器自带左右边距（横滑芯片行要出血到屏幕边）。
+  static const Map<String, String> _typeLabels = {
+    Transaction.typeExpense: '支出',
+    Transaction.typeIncome: '收入',
+    // 间隔号用全角「・」(U+30FB) 而不是「·」(U+00B7)：后者在 Roboto 里，网页版会把标签切成中英两段
+    // 字体，SegmentedButton 按文字本来宽度定尺寸时量窄了、折成两行。
+    Transaction.typeTransfer: '转账・拨款',
+  };
+
+  static Widget _chevron(BuildContext context) => Icon(
+    Icons.chevron_right,
+    size: 20,
+    color: Theme.of(context).colorScheme.onSurfaceVariant,
+  );
+
+  /// 「重复」：已经属于某条周期账单的点进去改那条；其余的在这里选个周期，保存时照这笔建一条。
+  List<Widget> _repeatRow(Transaction tx, LedgerData ledger, String? accountId, String? toAccountId) {
+    if (ledger.recurringOf(tx.recurringId) case final rule?) {
+      return [
+        SummaryRow(
+          key: const ValueKey('tx-section-repeat'),
+          label: '重复',
+          value: SummaryText(rule.name == tx.merchant ? rule.scheduleLabel : '${rule.scheduleLabel} · ${rule.name}'),
+          onTap: () => showRecurringForm(context, existing: rule),
+          trailing: _chevron(context),
+        ),
+      ];
+    }
+    // 记重了的不是真的一笔；债务的内部账户不能拿来定期进出（服务端也会拒）。
+    if (tx.isDuplicate ||
+        tx.source == 'recurring' ||
+        ledger.account(accountId)?.isDebt == true ||
+        ledger.account(toAccountId)?.isDebt == true) {
+      return const [];
+    }
+    final repeat = _repeat;
+    return [
+      _section(
+        key: 'repeat',
+        label: '重复',
+        value: SummaryText(
+          repeat == null ? null : Recurring.scheduleLabelOf(repeat, Dates.isoDate(_timeOf(tx))),
+          empty: '不重复',
+        ),
+        child: RecurringPeriodPicker(value: repeat, onChanged: (v) => setState(() => _repeat = v)),
+      ),
+    ];
+  }
+
   Widget _section({
     required String key,
     required String label,
     required Widget value,
     required Widget child,
     bool flush = false,
-  }) {
-    final expanded = _open == key;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _SummaryRow(
-          key: ValueKey('tx-section-$key'),
-          label: label,
-          value: value,
-          expanded: expanded,
-          onTap: () => _toggle(key),
-        ),
-        if (expanded)
-          Padding(
-            padding: EdgeInsets.fromLTRB(
-              flush ? 0 : LedgerLayout.pagePadding,
-              0,
-              flush ? 0 : LedgerLayout.pagePadding,
-              LedgerLayout.itemGap,
-            ),
-            child: child,
-          ),
-      ],
-    );
-  }
-
-  Widget _plain(String? text, String empty) => Builder(
-    builder: (context) {
-      final theme = Theme.of(context);
-      final filled = text != null && text.isNotEmpty;
-      return Text(
-        filled ? text : empty,
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodyLarge?.copyWith(
-          color: filled ? null : theme.colorScheme.onSurfaceVariant,
-        ),
-      );
-    },
+  }) => SummarySection(
+    rowKey: ValueKey('tx-section-$key'),
+    label: label,
+    value: value,
+    expanded: _open == key,
+    onToggle: () => _toggle(key),
+    flush: flush,
+    child: child,
   );
-
-  Widget _categoryValue(TxCategory? category) {
-    if (category == null) return _plain(null, '未分类');
-    return Builder(
-      builder: (context) => Row(
-        children: [
-          CategoryIcon(category.icon, size: 18, color: hexColor(category.color)),
-          const SizedBox(width: 8),
-          Flexible(child: _plain(category.name, '')),
-        ],
-      ),
-    );
-  }
-
-  Widget _fundValue(LedgerData ledger, String? id) {
-    final fund = ledger.fund(id);
-    if (fund == null) return _plain(null, '没填');
-    return Builder(
-      builder: (context) => Row(
-        children: [
-          FundDot.of(context, fund: fund, index: ledger.fundIndex(fund.id)),
-          const SizedBox(width: 8),
-          Flexible(child: _plain(fund.name, '')),
-        ],
-      ),
-    );
-  }
-}
-
-/// 摘要行：左边名目，右边当前的值，末尾一个展开/收起的箭头。整行可点。
-class _SummaryRow extends StatelessWidget {
-  const _SummaryRow({
-    super.key,
-    required this.label,
-    required this.value,
-    required this.expanded,
-    required this.onTap,
-  });
-
-  final String label;
-  final Widget value;
-  final bool expanded;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return InkWell(
-      onTap: onTap,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 48),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 10, 8, 10),
-          child: Row(
-            children: [
-              SizedBox(
-                width: 104,
-                child: Text(
-                  label,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              Expanded(child: value),
-              Icon(
-                expanded ? Icons.expand_less : Icons.expand_more,
-                size: 20,
-                color: theme.colorScheme.onSurfaceVariant,
-                semanticLabel: expanded ? '收起' : '展开修改',
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 /// 顶部：当前状态 + 可改的金额。
 class _Header extends StatelessWidget {
-  const _Header({required this.tx, required this.amount, required this.type, required this.currency});
+  const _Header({
+    required this.tx,
+    required this.amount,
+    required this.type,
+    required this.currency,
+    required this.onChanged,
+  });
 
   final Transaction tx;
   final TextEditingController amount;
@@ -895,13 +849,15 @@ class _Header extends StatelessWidget {
 
   /// 现在选的账户的币（改了账户就跟着变）。
   final String currency;
+  final VoidCallback onChanged;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final ledger = LedgerColors.of(context);
     return Container(
-      color: ledger.surface2,
+      // 手机上接着顶栏铺满一条；宽屏正文是限宽的，垫底色会比顶栏窄一截，就不垫了。
+      color: widthClassOf(context) == WidthClass.compact ? ledger.surface2 : null,
       padding: const EdgeInsets.fromLTRB(
         LedgerLayout.pagePadding,
         LedgerLayout.itemGap,
@@ -914,7 +870,7 @@ class _Header extends StatelessWidget {
           Row(
             children: [
               Text(
-                type == Transaction.typeExpense ? '支出金额' : '金额',
+                _TxDetailPageState._typeLabels[type]!,
                 style: theme.textTheme.bodySmall,
               ),
               const Spacer(),
@@ -924,11 +880,13 @@ class _Header extends StatelessWidget {
           const SizedBox(height: 4),
           TextField(
             controller: amount,
+            onChanged: (_) => onChanged(),
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             style: theme.textTheme.headlineMedium,
             decoration: InputDecoration(
               // 这笔记的是什么币就写什么符号（美元户的流水是 $）。
-              prefixText: '${Money.symbolFor(currency).trim()} ',
+              prefixText: Money.symbolFor(currency),
+              prefixStyle: theme.textTheme.headlineMedium,
               filled: false,
               contentPadding: EdgeInsets.zero,
               border: InputBorder.none,
@@ -941,7 +899,7 @@ class _Header extends StatelessWidget {
   }
 }
 
-/// 机器记的账要说清楚它从哪来、有多确定。
+/// 机器记的账从哪来：什么时候记的、原文是什么（哪个应用在摘要行上）。
 class _Provenance extends StatelessWidget {
   const _Provenance({required this.tx});
 
@@ -950,19 +908,11 @@ class _Provenance extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final confidence = tx.confidence;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          [
-            tx.sourceLabel,
-            if (tx.sourceApp != null && tx.sourceApp!.isNotEmpty) tx.sourceApp!,
-            if (confidence != null) '${(confidence * 100).round()}% 可信',
-            if (tx.createdAt != null) '记于 ${Dates.dateTimeLabel(tx.createdAt!)}',
-          ].join(' · '),
-          style: theme.textTheme.bodyMedium,
-        ),
+        if (tx.createdAt != null)
+          Text('记于 ${Dates.dateTimeLabel(tx.createdAt!)}', style: theme.textTheme.bodySmall),
         if (tx.rawText != null && tx.rawText!.isNotEmpty) ...[
           const SizedBox(height: 8),
           Container(

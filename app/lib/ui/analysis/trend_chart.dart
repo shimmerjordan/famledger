@@ -10,10 +10,13 @@ import 'chart_legend.dart';
 
 /// 12 个月的收支柱状：支出用墨色，收入用青绿，下面跟一条图例。
 class TrendChart extends StatelessWidget {
-  const TrendChart({super.key, required this.series, this.height = 180});
+  const TrendChart({super.key, required this.series, this.height = 180, this.currency = 'CNY'});
 
   final List<TrendPoint> series;
   final double height;
+
+  /// 服务端把各币种折到的那个基准币。
+  final String currency;
 
   @override
   Widget build(BuildContext context) {
@@ -145,7 +148,7 @@ class TrendChart extends StatelessWidget {
                           : point.incomeCents;
                       return BarTooltipItem(
                         '${Dates.monthLabel(point.month)}\n'
-                        '${isExpense ? '支出' : '收入'} ${Money.format(cents)}',
+                        '${isExpense ? '支出' : '收入'} ${Money.format(cents, currency: currency)}',
                         theme.textTheme.bodySmall ?? const TextStyle(),
                       );
                     },
@@ -164,8 +167,8 @@ class TrendChart extends StatelessWidget {
             spacing: 20,
             runSpacing: 8,
             children: [
-              _LegendItem(color: expenseColor, label: '支出', cents: totalExpense),
-              _LegendItem(color: incomeColor, label: '收入', cents: totalIncome),
+              _LegendItem(color: expenseColor, label: '支出', cents: totalExpense, currency: currency),
+              _LegendItem(color: incomeColor, label: '收入', cents: totalIncome, currency: currency),
             ],
           ),
         ),
@@ -179,11 +182,13 @@ class _LegendItem extends StatelessWidget {
     required this.color,
     required this.label,
     required this.cents,
+    required this.currency,
   });
 
   final Color color;
   final String label;
   final int cents;
+  final String currency;
 
   @override
   Widget build(BuildContext context) => Row(
@@ -193,7 +198,7 @@ class _LegendItem extends StatelessWidget {
       const SizedBox(width: 6),
       Text('$label 合计', style: Theme.of(context).textTheme.bodySmall),
       const SizedBox(width: 6),
-      MoneyText(cents, size: MoneySize.small),
+      MoneyText(cents, size: MoneySize.small, currency: currency),
     ],
   );
 }

@@ -9,33 +9,33 @@ import 'perks_fake.dart';
 // 会员详情的「AI 补充权益」（带 targetMembershipId）。
 
 void main() {
-  testWidgets('物品 tab 的 AppBar 有「智能导入」，预选只要实物；投资、会员权益 tab 没有', (tester) async {
+  testWidgets('物品 tab 右上角「更多」里有「智能导入」，预选只要实物；理财、会员权益 tab 没有', (tester) async {
     await pumpAssetsAt(tester, bootAssets(importBackend()), '/assets?tab=items');
-    await tester.tap(find.byTooltip('智能导入'));
-    await settle(tester);
+    await openItemsImport(tester);
     expect(tester.widget<ChoiceChip>(find.byKey(const ValueKey('import-want-items'))).selected, isTrue);
     await tester.pageBack();
     await settle(tester);
+    // 理财段没有别的动作，连「更多」都不出。
     await tester.tap(find.text('理财'));
     await settle(tester);
-    expect(find.byTooltip('智能导入'), findsNothing);
+    expect(find.byKey(const ValueKey('assets-menu')), findsNothing);
     await tester.tap(find.text('会员权益'));
     await settle(tester);
-    expect(find.byTooltip('智能导入'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('assets-menu')));
+    await settle(tester);
+    expect(find.byKey(const ValueKey('items-ai-import')), findsNothing);
   });
 
   testWidgets('从物品 tab 进来导的是会员（Review ㉚）：「去看看」切到会员权益的本期，看得到刚导的卡', (tester) async {
     final backend = importBackend();
     await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
-    await tester.tap(find.byTooltip('智能导入'));
-    await settle(tester);
+    await openItemsImport(tester);
     await tester.enterText(find.byKey(const ValueKey('import-text')), '88VIP 会员说明');
     await tester.pump();
     await tapVisible(tester, find.byKey(const ValueKey('import-start')));
     await tapVisible(tester, find.byKey(const ValueKey('perk-import-submit')));
     await tapVisible(tester, find.byKey(const ValueKey('perk-import-go')));
-    expect(find.byTooltip('智能导入'), findsNothing, reason: '不在物品 tab 了');
-    expect(find.text('本期'), findsWidgets);
+    expect(find.text('本期'), findsWidgets, reason: '不在物品 tab 了');
     expect(find.text('88VIP'), findsWidgets);
   });
 
@@ -59,7 +59,7 @@ void main() {
 
   testWidgets('会员权益空状态：主按钮是智能导入，下面还能手动记一张', (tester) async {
     await pumpAssetsAt(tester, bootAssets(importBackend()), '/assets?tab=perks');
-    expect(find.text('还没记会员卡'), findsOneWidget);
+    expect(find.text('还没有会员卡'), findsOneWidget);
     await tapVisible(tester, find.text('智能导入'));
     expect(find.byKey(const ValueKey('import-text')), findsOneWidget);
     await tester.pageBack();

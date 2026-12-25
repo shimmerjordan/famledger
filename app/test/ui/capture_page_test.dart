@@ -14,6 +14,7 @@ import 'package:famledger/platform/capture_providers.dart';
 import 'package:famledger/platform/file_capture_store.dart';
 import 'package:famledger/platform/share_import.dart';
 import 'package:famledger/ui/settings/capture_page.dart';
+import 'package:famledger/ui/settings/settings_page.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -125,7 +126,12 @@ const Map<String, dynamic> changesBody = {
   'transactions': [],
 };
 
-MockClient api({List<http.Request>? seen, double threshold = 0.75}) => MockClient((request) async {
+MockClient api({
+  List<http.Request>? seen,
+  double threshold = 0.75,
+  String aiTrigger = 'off',
+  List<Map<String, dynamic>> providers = const [],
+}) => MockClient((request) async {
   seen?.add(request);
   final path = request.url.path;
   if (path.endsWith('/changes')) return jsonOk(changesBody);
@@ -135,14 +141,14 @@ MockClient api({List<http.Request>? seen, double threshold = 0.75}) => MockClien
       'defaultFundId': null,
       'defaultAccountId': null,
       'autoConfirmThreshold': threshold,
-      'aiTrigger': 'off',
+      'aiTrigger': aiTrigger,
       'aiAutoConfirm': false,
       'aiProviderId': null,
       ...?(patch['capture'] as Map<String, dynamic>?),
     };
     return jsonOk({'name': '测试家庭', 'currency': 'CNY', 'capture': capture, 'ui': {'firstDayOfMonth': 1}});
   }
-  if (path.endsWith('/ai/providers')) return jsonOk(const {'items': []});
+  if (path.endsWith('/ai/providers')) return jsonOk({'items': providers});
   return jsonOk(const {});
 });
 
@@ -176,7 +182,11 @@ Future<ProviderContainer> boot({
   );
 }
 
-Future<void> pumpPage(WidgetTester tester, ProviderContainer container) async {
+Future<void> pumpPage(
+  WidgetTester tester,
+  ProviderContainer container, {
+  Widget page = const CapturePage(),
+}) async {
   addTearDown(container.dispose);
   tester.view.physicalSize = const Size(800, 1600);
   tester.view.devicePixelRatio = 1.0;
@@ -185,7 +195,7 @@ Future<void> pumpPage(WidgetTester tester, ProviderContainer container) async {
   await tester.pumpWidget(
     UncontrolledProviderScope(
       container: container,
-      child: MaterialApp(theme: buildTheme(Brightness.light), home: const CapturePage()),
+      child: MaterialApp(theme: buildTheme(Brightness.light), home: page),
     ),
   );
   for (var i = 0; i < 10; i++) {
@@ -193,39 +203,115 @@ Future<void> pumpPage(WidgetTester tester, ProviderContainer container) async {
   }
 }
 
+/// 阈值、默认值、AI 兜底、试一条通知都折在「高级」里。
+Future<void> openAdvanced(WidgetTester tester) async {
+  await tester.tap(find.text('高级'));
+  await tester.pumpAndSettle();
+}
+
+Finder rowOf(String key) => find.byKey(ValueKey(key));
+
+DropdownButton<String?> triggerOf(WidgetTester tester) => tester.widget<DropdownButton<String?>>(
+  find.descendant(of: rowOf('capture-ai-trigger'), matching: find.byType(DropdownButton<String?>)),
+);
+
 void main() {
   // 用内存存储：testWidgets 跑在 FakeAsync 里，真实文件 IO 永远等不到回调。
   late MemoryCaptureStore store;
 
   setUp(() => store = MemoryCaptureStore());
 
-  testWidgets('权限卡：监听未开启给「去开启」，点了会跳系统设置；MIUI 给保活引导', (tester) async {
+  testWidgets('没开：说清没开什么，按钮直接去开；MIUI 多一行保活', (tester) async {
     final platform = FakeCapturePlatform();
     await pumpPage(tester, await boot(platform: platform, store: store));
 
-    expect(find.text('通知使用权'), findsOneWidget);
-    expect(find.text('未开启 · 系统还不允许家账读取支付通知'), findsOneWidget);
+    expect(find.text('自动记账还没开'), findsOneWidget);
     await tester.tap(find.text('去开启'));
     await tester.pump();
     expect(platform.openedListenerSettings, 1);
 
-    expect(find.text('通知权限'), findsOneWidget);
+    expect(find.text('通知权限没开'), findsOneWidget);
     await tester.tap(find.text('允许'));
     await tester.pump();
     expect(platform.requestedPermission, 1);
 
-    expect(find.text('后台保活（MIUI）'), findsOneWidget);
-    expect(find.text('去设置'), findsOneWidget);
+    await tester.tap(find.text('后台保活（MIUI）'));
+    await tester.pump();
+    expect(platform.openedAutoStart, 1);
   });
 
-  testWidgets('监听已开启时打勾、没有按钮；允许的应用按名字显示', (tester) async {
-    final platform = FakeCapturePlatform(listenerEnabled: true, permission: NotificationPermission.granted);
+  testWidgets('「我的」里那一行：没开就写着「没开」，开了、或者这台设备不支持都不写', (tester) async {
+    final row = find.descendant(
+      of: rowOf('settings-entry-/settings/capture'),
+      matching: find.text('没开'),
+    );
+    Future<void> open(CapturePlatform platform) async {
+      await tester.pumpWidget(const SizedBox());
+      await pumpPage(tester, await boot(platform: platform, store: store), page: const SettingsPage());
+    }
+
+    await open(FakeCapturePlatform());
+    expect(row, findsOneWidget);
+    await open(FakeCapturePlatform(listenerEnabled: true));
+    expect(row, findsNothing);
+    await open(const UnsupportedCapturePlatform());
+    expect(rowOf('settings-entry-/settings/capture'), findsOneWidget);
+    expect(row, findsNothing);
+  });
+
+  testWidgets('一切正常只剩一行「正在自动记账」；看哪些应用用名字说', (tester) async {
+    final platform = FakeCapturePlatform(
+      listenerEnabled: true,
+      permission: NotificationPermission.granted,
+      device: const DeviceInfo(manufacturer: 'Google', brand: 'google', sdkInt: 35, debug: false),
+    );
     await pumpPage(tester, await boot(platform: platform, store: store));
 
+    expect(find.byIcon(Icons.check_circle), findsOneWidget);
+    expect(find.text('正在自动记账'), findsOneWidget);
     expect(find.text('去开启'), findsNothing);
-    expect(find.byIcon(Icons.check_circle), findsNWidgets(2));
-    expect(find.widgetWithText(Chip, '支付宝'), findsOneWidget);
-    expect(find.widgetWithText(Chip, '微信'), findsOneWidget);
+    expect(find.text('通知权限没开'), findsNothing);
+    expect(find.text('只看支付宝、微信的通知'), findsOneWidget);
+    expect(find.text('后台保活（MIUI）'), findsNothing);
+  });
+
+  testWidgets('开了监听却一个应用都没选：等于没开，直接给「去选」', (tester) async {
+    final platform = FakeCapturePlatform(
+      listenerEnabled: true,
+      permission: NotificationPermission.granted,
+      allowed: const [],
+    );
+    await pumpPage(tester, await boot(platform: platform, store: store));
+
+    expect(find.text('正在自动记账'), findsNothing);
+    expect(find.text('还没选应用'), findsOneWidget);
+    await tester.tap(find.text('去选'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 0'), findsOneWidget);
+  });
+
+  testWidgets('下拉重新查一遍：在系统里开好了，这里跟着变', (tester) async {
+    final platform = FakeCapturePlatform(permission: NotificationPermission.granted);
+    await pumpPage(tester, await boot(platform: platform, store: store));
+    expect(find.text('自动记账还没开'), findsOneWidget);
+
+    platform.listenerEnabled = true;
+    await tester.drag(find.text('自动记账还没开'), const Offset(0, 400));
+    await tester.pumpAndSettle();
+    expect(find.text('正在自动记账'), findsOneWidget);
+  });
+
+  testWidgets('参数默认折着，摘要就是现在的设置；规则是其中一行', (tester) async {
+    await pumpPage(tester, await boot(platform: FakeCapturePlatform(), store: store));
+
+    expect(find.byType(Slider), findsNothing);
+    expect(find.text('通知正文'), findsNothing);
+    expect(find.text('可信度 75% 以上直接入账、AI 兜底关闭'), findsOneWidget);
+    expect(rowOf('capture-rules'), findsOneWidget);
+
+    await openAdvanced(tester);
+    expect(find.byType(Slider), findsOneWidget);
+    expect(find.text('通知正文'), findsOneWidget);
   });
 
   testWidgets('阈值滑条取自家庭设置，松手后 PATCH /settings', (tester) async {
@@ -234,6 +320,7 @@ void main() {
       tester,
       await boot(platform: FakeCapturePlatform(), store: store, client: api(seen: seen, threshold: 0.8)),
     );
+    await openAdvanced(tester);
 
     final slider = tester.widget<Slider>(find.byType(Slider));
     expect(slider.value, closeTo(0.8, 1e-9));
@@ -251,38 +338,36 @@ void main() {
 
   testWidgets('非管理员看得到但改不了', (tester) async {
     await pumpPage(tester, await boot(platform: FakeCapturePlatform(), store: store, role: 'member'));
+    await openAdvanced(tester);
     expect(tester.widget<Slider>(find.byType(Slider)).onChanged, isNull);
     expect(find.text('只有管理员能改识别设置。'), findsOneWidget);
-    expect(
-      tester.widget<SegmentedButton<String>>(find.byType(SegmentedButton<String>)).onSelectionChanged,
-      isNull,
-    );
+    expect(triggerOf(tester).onChanged, isNull);
   });
 
-  testWidgets('AI 兜底默认关闭：只有触发方式选择，没有自动入账开关和渠道', (tester) async {
+  testWidgets('AI 兜底默认关闭：没有自动入账开关和渠道', (tester) async {
     await pumpPage(tester, await boot(platform: FakeCapturePlatform(), store: store));
-    expect(find.text('AI 兜底怎么触发'), findsOneWidget);
-    final segmented = tester.widget<SegmentedButton<String>>(find.byType(SegmentedButton<String>));
-    expect(segmented.selected, {'off'});
+    await openAdvanced(tester);
+    expect(triggerOf(tester).value, 'off');
     expect(find.text('AI 结果可以自动入账'), findsNothing);
-    expect(find.text('记账兜底用哪个渠道'), findsNothing);
+    expect(find.text('用哪个 AI 渠道'), findsNothing);
   });
 
-  testWidgets('选「自动」→ PATCH aiTrigger，出现自动入账开关与渠道选择', (tester) async {
+  testWidgets('选「自动」→ PATCH aiTrigger，出现自动入账开关；一个渠道都没有就引去加', (tester) async {
     final seen = <http.Request>[];
     await pumpPage(
       tester,
       await boot(platform: FakeCapturePlatform(), store: store, client: api(seen: seen)),
     );
+    await openAdvanced(tester);
 
-    final segmented = tester.widget<SegmentedButton<String>>(find.byType(SegmentedButton<String>));
-    segmented.onSelectionChanged!({'auto'});
+    triggerOf(tester).onChanged!('auto');
     await tester.pumpAndSettle();
 
     final patch = seen.lastWhere((r) => r.method == 'PATCH');
     expect(jsonDecode(patch.body), {'capture': {'aiTrigger': 'auto'}});
     expect(find.text('AI 结果可以自动入账'), findsOneWidget);
-    expect(find.text('记账兜底用哪个渠道'), findsOneWidget);
+    expect(find.text('用哪个 AI 渠道'), findsOneWidget);
+    expect(find.text('先配一个 AI 渠道'), findsOneWidget);
 
     final autoConfirm = tester.widget<SwitchListTile>(
       find.widgetWithText(SwitchListTile, 'AI 结果可以自动入账'),
@@ -294,12 +379,40 @@ void main() {
     expect(jsonDecode(second.body), {'capture': {'aiAutoConfirm': true}});
   });
 
+  testWidgets('渠道只有一个能用时没得选，不占一行；两个才给选', (tester) async {
+    Map<String, dynamic> provider(String id, {bool enabled = true}) => {
+      'id': id, 'name': '渠道 $id', 'kind': 'openai', 'baseUrl': 'https://ai.dev', 'model': 'm',
+      'isDefault': id == 'p1', 'enabled': enabled,
+    };
+    Future<void> pumpWith(List<Map<String, dynamic>> providers) async {
+      await pumpPage(
+        tester,
+        await boot(
+          platform: FakeCapturePlatform(),
+          store: store,
+          client: api(aiTrigger: 'auto', providers: providers),
+        ),
+      );
+      await openAdvanced(tester);
+    }
+
+    await pumpWith([provider('p1'), provider('p2', enabled: false)]);
+    expect(find.text('AI 结果可以自动入账'), findsOneWidget);
+    expect(find.text('用哪个 AI 渠道'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+    await pumpWith([provider('p1'), provider('p2')]);
+    expect(find.text('用哪个 AI 渠道'), findsOneWidget);
+    expect(find.text('渠道 p1'), findsOneWidget);
+  });
+
   testWidgets('最近识别情况：有样本才显示，样本不够写「样本还不够」', (tester) async {
     await store.saveModel(kAccuracyModelKey, {
       'nb': [for (var i = 0; i < 25; i++) i >= 5], // 5 次未命中 + 20 次命中 = 80%
       'ai': List<bool>.filled(5, true),
     });
     await pumpPage(tester, await boot(platform: FakeCapturePlatform(), store: store));
+    await openAdvanced(tester);
     expect(find.text('最近识别情况'), findsOneWidget);
     expect(find.textContaining('80% 准'), findsOneWidget); // 20/25
     expect(find.textContaining('样本还不够（5/20）'), findsOneWidget); // ai 只有 5 条
@@ -308,6 +421,7 @@ void main() {
 
   testWidgets('没有任何识别记录时不显示「最近识别情况」', (tester) async {
     await pumpPage(tester, await boot(platform: FakeCapturePlatform(), store: store));
+    await openAdvanced(tester);
     expect(find.text('最近识别情况'), findsNothing);
   });
 
@@ -329,11 +443,12 @@ void main() {
     expect(find.text('还没有捕获记录'), findsNothing);
   });
 
-  testWidgets('测试解析：粘贴通知 → 解析出金额、商户与结论', (tester) async {
+  testWidgets('试一条通知：粘贴正文 → 说出金额、商户与结论', (tester) async {
     await pumpPage(tester, await boot(platform: FakeCapturePlatform(), store: store));
+    await openAdvanced(tester);
 
     await tester.enterText(find.widgetWithText(TextField, '通知正文'), '你有一笔35.00元的支出，来自美团');
-    await tester.tap(find.text('解析'));
+    await tester.tap(find.text('看看会怎么记'));
     for (var i = 0; i < 10; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
@@ -344,14 +459,17 @@ void main() {
     expect(find.text('餐饮'), findsWidgets);
   });
 
-  testWidgets('iOS / Web：只给说明与识别设置，没有权限卡', (tester) async {
+  testWidgets('iOS / Web：只给说明、规则和「高级」，没有权限状态', (tester) async {
     await pumpPage(
       tester,
       await boot(platform: const UnsupportedCapturePlatform(), store: store),
     );
     expect(find.text('iOS 不能读取其他应用的通知'), findsOneWidget);
-    expect(find.text('通知使用权'), findsNothing);
-    expect(find.text('允许的应用'), findsNothing);
+    expect(find.textContaining('自动记账还没开'), findsNothing);
+    expect(rowOf('capture-apps'), findsNothing);
+    expect(rowOf('capture-rules'), findsOneWidget);
+    expect(find.text('最近捕获'), findsNothing);
+    await openAdvanced(tester);
     expect(find.byType(Slider), findsOneWidget);
   });
 

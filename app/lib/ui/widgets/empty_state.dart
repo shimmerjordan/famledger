@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-/// 空态：一句说明 + 一个主操作（DESIGN.md）。
+/// 空态：一句说明 + 一个主操作（DESIGN.md）；另有一条路可走时，下面再给一个文字按钮。
 class EmptyState extends StatelessWidget {
   const EmptyState({
     super.key,
@@ -9,6 +9,8 @@ class EmptyState extends StatelessWidget {
     this.icon,
     this.actionLabel,
     this.onAction,
+    this.secondaryLabel,
+    this.onSecondary,
     this.compact = false,
   });
 
@@ -17,6 +19,8 @@ class EmptyState extends StatelessWidget {
   final IconData? icon;
   final String? actionLabel;
   final VoidCallback? onAction;
+  final String? secondaryLabel;
+  final VoidCallback? onSecondary;
 
   /// 嵌在卡片/侧栏里时用紧凑版。
   final bool compact;
@@ -61,6 +65,10 @@ class EmptyState extends StatelessWidget {
               if (actionLabel != null && onAction != null) ...[
                 const SizedBox(height: 16),
                 FilledButton(onPressed: onAction, child: Text(actionLabel!)),
+              ],
+              if (secondaryLabel != null && onSecondary != null) ...[
+                const SizedBox(height: 8),
+                TextButton(onPressed: onSecondary, child: Text(secondaryLabel!)),
               ],
             ],
           ),

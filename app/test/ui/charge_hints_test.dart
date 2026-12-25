@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'assets_harness.dart';
 import 'perks_fake.dart';
 
-// 扣费线索（spec §5「要处理」）：「已看到 9/21 扣 ¥25.00 → 续到 10/20」，一点就续上（只关联不记账，能撤销）；
+// 扣费线索（spec §5「待处理」）：「已看到 9/21 扣 ¥25.00 → 续到 10/20」，一点就续上（只关联不记账，能撤销）；
 // 替掉这张卡的卡片级提醒（权益快到期、本期没领完照旧）；「不是这笔」只记在本机；按「我」看只看我的和全家共用的；
 // 取不到线索不打扰；线索第一次还没取回来时「续了 / 停了」先等一等；窄屏大字号时那一句不截断。「今天」= 2026-09-23。
 
@@ -28,7 +28,7 @@ void main() {
   testWidgets('有线索：这张卡的「续上了吗」换成线索那一行；「续上」只关联不记账；撤销连上次扣费一起改回去', (tester) async {
     final backend = hintBackend();
     await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=perks', size: const Size(400, 2000));
-    expect(find.text('要处理 · 2'), findsOneWidget);
+    expect(find.text('待处理 · 2'), findsOneWidget);
     expect(find.text(line), findsOneWidget);
     expect(find.text('腾讯视频 · 续上只关联这笔流水，不另记账'), findsOneWidget);
     expect(find.text('腾讯视频 应已自动续费，续上了吗？'), findsNothing, reason: '一张卡不说两遍');
@@ -101,7 +101,7 @@ void main() {
     expect(find.text('爱奇艺试用 试用快结束'), findsNothing, reason: '试用结束也是卡片级的，由线索替掉');
     expect(find.text('观影券 快到期'), findsOneWidget, reason: '权益快到期照旧（有线索的那张卡上的也留着）');
     expect(find.text('京东PLUS 快到期'), findsOneWidget, reason: '没线索的卡照旧');
-    expect(find.text('要处理 · 4'), findsOneWidget);
+    expect(find.text('待处理 · 4'), findsOneWidget);
   });
 
   testWidgets('线索第一次还没取回来：可能有线索的那张卡「续了」先转圈、点了不做事；线索一到换成线索那一行', (tester) async {
@@ -144,7 +144,7 @@ void main() {
     expect(find.text(line), findsOneWidget);
   });
 
-  testWidgets('线索取不到（离线、老服务端）：「要处理」照常，不报错', (tester) async {
+  testWidgets('线索取不到（离线、老服务端）：「待处理」照常，不报错', (tester) async {
     final backend = hintBackend()..failAlways['GET /memberships/charge-hints'] = (404, 'not_found', '没有这个接口');
     await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=perks', size: const Size(400, 2000));
     expect(find.text(line), findsNothing);

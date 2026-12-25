@@ -5,7 +5,7 @@ import '../../data/models/models.dart';
 import '../funds/fund_progress.dart';
 import '../widgets/widgets.dart';
 
-/// 首页「财富」一节的板块卡片横滑（DESIGN.md 只给了卡片两处用武之地，这是其一）。
+/// 首页「财富」一节的板块卡片横滑（DESIGN.md：卡片只用在这一处）。
 class FundCarousel extends StatelessWidget {
   const FundCarousel({
     super.key,
@@ -99,7 +99,7 @@ class FundCard extends StatelessWidget {
   }
 }
 
-/// 宽屏侧栏里的「财富余额」：同样的数据，竖着排一条条。
+/// 宽屏侧栏里的「财富」：同样的数据，竖着排一条条。
 class FundBalanceList extends StatelessWidget {
   const FundBalanceList({
     super.key,

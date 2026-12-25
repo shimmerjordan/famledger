@@ -67,8 +67,11 @@ class QuickReplyInterpreter {
     'transfer': RegExp(r'转账|转出|还款'),
   };
 
+  /// [type] 是这笔现在记成的收支。类别分两套，还有重名的（两边都有「其他」），只在这一边里认；
+  /// 回复里顺带说了收支的（「收入 其他」）按说的那一边。
   QuickReplyPatch interpret(
     String text, {
+    required String type,
     required List<ClassifierCandidate> funds,
     required List<ClassifierCandidate> categories,
   }) {
@@ -78,8 +81,9 @@ class QuickReplyInterpreter {
         .toList();
     if (segments.isEmpty) return const QuickReplyPatch();
 
+    final side = segments.map(_directionOf).nonNulls.firstOrNull ?? type;
     int? amountCents;
-    String? type;
+    String? newType;
     String? fundId;
     String? categoryId;
     final note = <String>[];
@@ -97,10 +101,10 @@ class QuickReplyInterpreter {
           continue;
         }
       }
-      if (type == null) {
+      if (newType == null) {
         final direction = _directionOf(segment);
         if (direction != null) {
-          type = direction;
+          newType = direction;
           continue;
         }
       }
@@ -112,7 +116,7 @@ class QuickReplyInterpreter {
         }
       }
       if (categoryId == null) {
-        final id = _matchCandidate(segment, categories);
+        final id = _matchCandidate(segment, categories.where((c) => c.fits(side)));
         if (id != null) {
           categoryId = id;
           continue;
@@ -125,7 +129,7 @@ class QuickReplyInterpreter {
       fundId: fundId,
       categoryId: categoryId,
       amountCents: amountCents,
-      type: type,
+      type: newType,
       note: note.isEmpty ? null : note.join(' '),
     );
   }
@@ -152,7 +156,7 @@ class QuickReplyInterpreter {
 
   /// 段与候选项的匹配：整段相等 → 段里包含候选名 → 候选名以整段开头
   /// （「宠物」→「宠物基金」）。同时命中多个时取最长的名字。
-  String? _matchCandidate(String segment, List<ClassifierCandidate> candidates) {
+  String? _matchCandidate(String segment, Iterable<ClassifierCandidate> candidates) {
     String? best;
     var bestLength = 0;
     for (final candidate in candidates) {

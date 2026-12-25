@@ -161,9 +161,6 @@ class _AssetDetailPageState extends ConsumerState<AssetDetailPage> {
               .copyWith(bottom: 96),
           children: [
             _Hero(asset: asset, usage: usage),
-            ..._valuation(context, asset, now),
-            ..._details(context, asset, usage),
-            const SizedBox(height: LedgerLayout.groupGap),
             Padding(
               padding: const EdgeInsets.symmetric(
                 horizontal: LedgerLayout.pagePadding,
@@ -189,6 +186,9 @@ class _AssetDetailPageState extends ConsumerState<AssetDetailPage> {
                   ),
                 ),
               ),
+            const SizedBox(height: LedgerLayout.groupGap),
+            ..._valuation(context, asset, now),
+            ..._details(context, asset, usage),
           ],
         ),
       ),
@@ -257,7 +257,7 @@ class _AssetDetailPageState extends ConsumerState<AssetDetailPage> {
         const SectionHeader('估值'),
         InfoRow('处置盈亏', MultiCurrencyAmount(gain, currency: asset.currency, signed: true)),
         note(how),
-        const SizedBox(height: LedgerLayout.itemGap),
+        const SizedBox(height: LedgerLayout.groupGap),
       ];
     }
 
@@ -293,7 +293,12 @@ class _AssetDetailPageState extends ConsumerState<AssetDetailPage> {
       if (stale != null)
         Padding(
           key: const ValueKey('valuation-stale'),
-          padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 0, 8, 8),
+          padding: const EdgeInsets.fromLTRB(
+            LedgerLayout.pagePadding,
+            0,
+            LedgerLayout.pagePadding - LedgerLayout.textButtonPadding,
+            8,
+          ),
           child: Row(
             children: [
               Icon(Icons.update, size: 16, color: LedgerColors.of(context).warning),
@@ -308,15 +313,25 @@ class _AssetDetailPageState extends ConsumerState<AssetDetailPage> {
             ],
           ),
         ),
-      for (var i = 0; i < forecast.length; i++)
-        InfoRow('${i + 1} 年后', MultiCurrencyAmount(forecast[i], currency: asset.currency, muted: true)),
+      if (forecast.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 0, LedgerLayout.pagePadding, 8),
+          child: Wrap(
+            spacing: 32,
+            runSpacing: 8,
+            children: [
+              for (final (i, cents) in forecast.indexed)
+                LabeledCell('${i + 1} 年后', MultiCurrencyAmount(cents, currency: asset.currency, muted: true)),
+            ],
+          ),
+        ),
       InfoRow('计入净资产', InfoText(netWorthLabel(asset, switchOn: switchOn))),
       if (!switchOn && countsInNetWorth(asset))
         note(
           '资产页顶上净资产里的「实物计入净资产」关着，打开后这件就计入',
           key: const ValueKey('valuation-networth-switch-off'),
         ),
-      const SizedBox(height: LedgerLayout.itemGap),
+      const SizedBox(height: LedgerLayout.groupGap),
     ];
   }
 
@@ -341,39 +356,32 @@ class _AssetDetailPageState extends ConsumerState<AssetDetailPage> {
   List<Widget> _details(BuildContext context, Asset asset, AssetUsage usage) {
     final purchased = localDate(asset.purchasedOn);
     final ended = localDate(asset.endedOn);
+    final used = '用了 ${usage.days} 天';
     return [
       const SectionHeader('明细'),
-      InfoRow(asset.isEnded ? '用了' : '已用', InfoText('${usage.days} 天')),
       InfoRow('买价', _withDot(asset, MultiCurrencyAmount(asset.priceCents, currency: asset.currency), 'priceCents')),
-      if (purchased != null) InfoRow('买入', _withDot(asset, InfoText(Dates.dayLabel(purchased)), 'purchasedOn')),
-      if (asset.expectedDays != null)
-        InfoRow('打算用', InfoText('${asset.expectedDays} 天')),
+      if (purchased != null)
+        InfoRow(
+          '买入',
+          _withDot(
+            asset,
+            InfoText([Dates.dayLabel(purchased), if (ended == null) used].join(' · ')),
+            'purchasedOn',
+          ),
+        ),
       if (ended != null)
         InfoRow(
           asset.status == Asset.statusSold ? '卖出' : '退役',
-          InfoText(Dates.dayLabel(ended)),
+          InfoText('${Dates.dayLabel(ended)} · $used'),
         ),
       if (asset.saleCents != null)
         InfoRow('卖出价', MultiCurrencyAmount(asset.saleCents!, currency: asset.currency)),
       if (asset.note != null && asset.note!.isNotEmpty)
         InfoRow('备注', InfoText(asset.note!)),
       if (asset.transactionId != null)
-        InfoRow(
-          '买入那笔支出',
-          TextButton(
-            onPressed: () => context.push('/transactions/${asset.transactionId}'),
-            child: const Text('查看'),
-          ),
-        ),
+        InfoLinkRow('买入那笔支出', onTap: () => context.push('/transactions/${asset.transactionId}')),
       if (asset.saleTransactionId != null)
-        InfoRow(
-          '卖出那笔收入',
-          TextButton(
-            onPressed: () =>
-                context.push('/transactions/${asset.saleTransactionId}'),
-            child: const Text('查看'),
-          ),
-        ),
+        InfoLinkRow('卖出那笔收入', onTap: () => context.push('/transactions/${asset.saleTransactionId}')),
     ];
   }
 }
@@ -441,7 +449,8 @@ class _Hero extends StatelessWidget {
             Text(
               progress >= 1
                   ? '已经用够预期的 ${asset.expectedDays} 天，目标 ${dailyLabel(target, currency: asset.currency)}'
-                  : '用到预期 ${(progress * 100).floor()}% · 用满时 ${dailyLabel(target, currency: asset.currency)}',
+                  : '用到预期 ${asset.expectedDays} 天的 ${(progress * 100).floor()}% · '
+                        '用满时 ${dailyLabel(target, currency: asset.currency)}',
               style: theme.textTheme.bodySmall,
             ),
           ],

@@ -8,7 +8,10 @@ import 'package:famledger/data/local/secure_store.dart';
 import 'package:famledger/data/repos/session_repo.dart';
 import 'package:famledger/ui/assets/asset_providers.dart';
 import 'package:famledger/ui/assets/asset_routes.dart';
+import 'package:famledger/ui/assets/assets_add.dart';
+import 'package:famledger/ui/assets/assets_page.dart';
 import 'package:famledger/ui/funds/funds_page.dart';
+import 'package:famledger/ui/widgets/widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -163,6 +166,9 @@ class AssetsBackend {
 
   /// `/changes` 里的家庭成员（会员卡的持有人 chip 用）。
   final List<Map<String, dynamic>> members;
+
+  /// 「数码」「二手」之外再给几个类别。
+  List<Map<String, dynamic>> extraCategories = const [];
 
   /// 会员权益那几张表和接口（test/ui/perks_fake.dart）。
   final PerksFake perks;
@@ -348,6 +354,7 @@ class AssetsBackend {
     'categories': [
       {'id': 'c1', 'name': '数码', 'kind': 'expense', 'sortOrder': 0},
       {'id': 'c2', 'name': '二手', 'kind': 'income', 'sortOrder': 1},
+      ...extraCategories,
     ],
     'assets': [...assets.values, ..._tombstones.where((t) => t['kind'] == 'asset')],
     'debts': [
@@ -465,6 +472,11 @@ class AssetsBackend {
   final Map<String, Map<String, dynamic>> fundRows = {};
   int _fundIds = 0;
 
+  /// 真服务端会先认付款时就在账上的那笔（transactions.js 的 recordOnce），认了就在回应里说一声。
+  bool alreadyRecorded = false;
+
+  Map<String, dynamic> get _already => {if (alreadyRecorded) 'alreadyRecorded': true};
+
   http.Response _assets(String method, List<String> seg, Map<String, dynamic> body) {
     if (method == 'POST' && seg.length == 1) {
       final price = body['priceCents'] as int;
@@ -484,7 +496,7 @@ class AssetsBackend {
         if (body.containsKey(key)) row[key] = body[key];
       }
       assets[row['id'] as String] = row;
-      return _ok({'asset': row}, 201);
+      return _ok({'asset': row, if (record) ..._already}, 201);
     }
     final row = assets[seg[1]];
     if (row == null) return _error(404, 'not_found', '物品不存在');
@@ -505,7 +517,7 @@ class AssetsBackend {
         ..['saleCents'] = sale
         ..['saleTransactionId'] =
             body['recordTransaction'] != null && sale > 0 ? 'tx-sale' : null;
-      return _ok({'asset': row});
+      return _ok({'asset': row, ..._already});
     }
     if (method == 'DELETE') {
       assets.remove(seg[1]);
@@ -777,13 +789,16 @@ class AssetsBackend {
         'archived': false,
         'valueLog': <Object>[],
         ...body,
-      }..remove('clientId')..remove('valueCents')..remove('valueOn');
+      }..remove('clientId')..remove('valueCents')..remove('valueOn')..remove('currentBalanceCents');
+      // 新建时照实填的「现在余额」：还没有流水，就是初始余额。
+      final opening = (body['currentBalanceCents'] ?? body['initialBalanceCents']) as int? ?? 0;
+      row['initialBalanceCents'] = opening;
       if (row['kind'] != 'stock' && (body['valueCents'] != null || body['valueOn'] != null)) {
         return _error(400, 'invalid_valueCents', '只有股票账户记市值');
       }
       _applyValue(row, body);
       accounts.add(row);
-      accountBalances[id] = (body['initialBalanceCents'] as int?) ?? 0;
+      accountBalances[id] = opening;
       return _ok({'account': row}, 201);
     }
     final row = accounts.where((a) => a['id'] == seg[1]).firstOrNull;
@@ -897,6 +912,26 @@ ProviderContainer bootAssets(
       ],
     );
 
+/// 点开（收起）资产页顶上的净资产总览。
+Future<void> expandWorth(WidgetTester tester) async {
+  await tester.tap(find.byKey(const ValueKey('net-worth-strip')));
+  await settle(tester);
+}
+
+/// 净资产点开后列的几段（窄屏），一段一项：「现金流 ¥9,800.00」。没点开就是空的。
+List<String> worthFigures(WidgetTester tester) => [
+  for (final key in ['cash', 'disposable', 'invest', 'debts', 'physical'])
+    if (find.byKey(ValueKey('net-worth-figure-$key')).evaluate().isNotEmpty)
+      () {
+        // 一行里依次是：名目、口径、数（有几种币种就有几个）。
+        final row = find.byKey(ValueKey('net-worth-figure-$key'));
+        final texts = [
+          for (final t in tester.widgetList<Text>(find.descendant(of: row, matching: find.byType(Text)))) t.data ?? '',
+        ];
+        return '${texts.first} ${texts.skip(2).join(' + ')}';
+      }(),
+];
+
 /// 从 [location] 打开资产路由（带父页，所以表单保存后能 pop 回列表）。
 Future<void> pumpAssetsAt(
   WidgetTester tester,
@@ -912,7 +947,17 @@ Future<void> pumpAssetsAt(
   final router = GoRouter(
     initialLocation: location,
     routes: [
-      assetsTabRoute(),
+      // 外壳只借它右下角那颗「新建」：手机上它画在外壳里（app/shell.dart）。
+      ShellRoute(
+        builder: (context, state, child) => Scaffold(
+          body: child,
+          floatingActionButton: state.uri.path == '/assets' && !addButtonInAppBar(context)
+              ? AssetsAddFab(tab: requestedAssetsTab(state.uri) ?? AssetsPage.defaultTab)
+              : null,
+        ),
+        routes: [assetsTabRoute()],
+      ),
+      GoRoute(path: '/transactions', builder: (context, state) => const Scaffold(body: Text('账单页'))),
       GoRoute(
         path: '/transactions/:id',
         builder: (context, state) =>
@@ -944,6 +989,39 @@ Future<void> settle(WidgetTester tester, {int frames = 8}) async {
   for (var i = 0; i < frames; i++) {
     await tester.pump(const Duration(milliseconds: 100));
   }
+}
+
+/// 一行摘要写着什么，例如「付款账户 工行卡」。
+String rowText(WidgetTester tester, String key) => [
+  for (final t in tester.widgetList<Text>(
+    find.descendant(of: find.byKey(ValueKey(key)), matching: find.byType(Text)),
+  ))
+    t.data ?? '',
+].join(' ');
+
+/// 「同时记一笔」底下那一行；[key] = account / fund / category。
+String recordRow(WidgetTester tester, String key) => rowText(tester, 'record-$key');
+
+/// 理财表单换品类：品类收着就先点开那一行；选完它自己收回去。
+Future<void> pickKind(WidgetTester tester, String kind) async {
+  final chip = find.byKey(ValueKey('holding-kind-$kind'));
+  if (chip.evaluate().isEmpty) await tapVisible(tester, find.byKey(const ValueKey('holding-kind')));
+  await tapVisible(tester, chip);
+}
+
+/// 点开「同时记一笔」的一行，再点里面的一项。
+Future<void> pickRecord(WidgetTester tester, String key, String id) async {
+  final chip = find.byKey(ValueKey('$key-$id'));
+  if (chip.evaluate().isEmpty) await tapVisible(tester, find.byKey(ValueKey('record-$key')));
+  await tapVisible(tester, chip);
+}
+
+/// 物品 tab 右上角「更多」里的「智能导入」。
+Future<void> openItemsImport(WidgetTester tester) async {
+  await tester.tap(find.byKey(const ValueKey('assets-menu')));
+  await settle(tester);
+  await tester.tap(find.byKey(const ValueKey('items-ai-import')));
+  await settle(tester);
 }
 
 /// 滚到能看见再点。

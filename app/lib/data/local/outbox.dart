@@ -201,6 +201,21 @@ class Outbox {
         await _save(items);
       });
 
+  /// 撤销一条排着队的删除：换回删之前的那一行（[before] 为空 = 本来没排着，直接拿掉）。
+  /// 返回 false = 队列里已经没有这条删除了（发出去了，得找服务端恢复）。
+  Future<bool> undoDelete(String clientId, OutboxItem? before) => _locked(() async {
+    final items = await _read();
+    final index = items.indexWhere((e) => e.clientId == clientId && e.op == OutboxItem.opDelete);
+    if (index < 0) return false;
+    if (before == null) {
+      items.removeAt(index);
+    } else {
+      items[index] = before;
+    }
+    await _save(items);
+    return true;
+  });
+
   /// 在途中变过的部分；没变过返回 null（可以安心删掉这行）。
   static OutboxItem? _leftover(OutboxItem row, OutboxItem sent, String? serverId) {
     if (row.op != sent.op) {

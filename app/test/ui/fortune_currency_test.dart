@@ -28,6 +28,7 @@ Future<void> pumpTotal(
   CurrencyAmounts amounts, {
   String? convertTo,
   FxRates fx = rates,
+  double? stackedIn,
 }) async {
   await tester.pumpWidget(
     ProviderScope(
@@ -38,7 +39,11 @@ Future<void> pumpTotal(
       ],
       child: MaterialApp(
         theme: buildTheme(Brightness.light),
-        home: Scaffold(body: Center(child: CurrencyTotal(amounts, size: MoneySize.title))),
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(width: stackedIn, child: CurrencyTotal(amounts, size: MoneySize.title, stacked: stackedIn != null)),
+          ),
+        ),
       ),
     ),
   );
@@ -47,6 +52,16 @@ Future<void> pumpTotal(
 
 void main() {
   group('CurrencyTotal：合计按币种分开', () {
+    testWidgets('窄格子里一种币一行，太长的那行自己缩小，不连累别的', (tester) async {
+      await pumpTotal(tester, const CurrencyAmounts({'CNY': 123456789012, 'USD': 307400}), stackedIn: 160);
+      final cny = tester.getRect(find.text('¥1,234,567,890.12'));
+      final usd = find.text(r'$3,074.00');
+      expect(cny.width, lessThanOrEqualTo(160));
+      expect(tester.getRect(usd).top, greaterThanOrEqualTo(cny.bottom));
+      expect(tester.getRect(usd).height, tester.getSize(usd).height, reason: '第二行放得下，没被缩小');
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('只有一种币就是一个数，和单币种时代一样', (tester) async {
       await pumpTotal(tester, const CurrencyAmounts({'CNY': 100000, 'USD': 0}));
       expect(find.text('¥1,000.00'), findsOneWidget);

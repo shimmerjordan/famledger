@@ -123,6 +123,7 @@ class HoldingsRepo {
     String? currency,
     String? note,
     String? fromAccountId,
+    bool fromAccountGuessed = false,
     String? clientId,
   }) async {
     // 没说品类就按市场推（同服务端）：场外基金是基金，其余是股票。
@@ -153,7 +154,7 @@ class HoldingsRepo {
     putIfNotNull(body, 'currency', currency);
     if (note != null && note.isNotEmpty) body['note'] = note;
     if (fromAccountId != null) {
-      body['recordTransaction'] = {'fromAccountId': fromAccountId};
+      body['recordTransaction'] = {'fromAccountId': fromAccountId, if (fromAccountGuessed) 'accountGuessed': true};
     }
     putIfNotNull(body, 'clientId', clientId);
     return _apply(await _api.post('/holdings', body));
@@ -222,7 +223,8 @@ class HoldingsRepo {
   }
 
   /// [accountId] 非空 = 同时记一笔转账（加仓：它 → 投资账户；减仓：投资账户 → 它），
-  /// 减仓还会按盈亏再记一笔收入/支出。
+  /// 减仓还会按盈亏再记一笔收入/支出。[accountGuessed] = 它是弹层替人猜的，没人点过：
+  /// 扣款通知说的是别的账户时，服务端听通知的。
   ///
   /// [clientId] 是幂等键，弹层开着期间的每次重试都沿用同一个：份额、移动平均成本、已实现盈亏
   /// 只能经交易改，重复一次就没法手工改回来。
@@ -233,6 +235,7 @@ class HoldingsRepo {
     required int amountCents,
     required String occurredOn,
     String? accountId,
+    bool accountGuessed = false,
     String? clientId,
   }) async {
     final body = <String, dynamic>{
@@ -241,7 +244,9 @@ class HoldingsRepo {
       'occurredOn': occurredOn,
     };
     putIfNotNull(body, 'quantityE4', quantityE4);
-    if (accountId != null) body['recordTransaction'] = {'accountId': accountId};
+    if (accountId != null) {
+      body['recordTransaction'] = {'accountId': accountId, if (accountGuessed) 'accountGuessed': true};
+    }
     putIfNotNull(body, 'clientId', clientId);
     final res = await _api.post('/holdings/$id/trade', body);
     final holding = await _apply(res);
@@ -311,7 +316,7 @@ class HoldingsRepo {
       _apply(await _api.patch('/holdings/$id', patch));
 
   Future<Holding> _apply(Map<String, dynamic> res) async {
-    final holding = Holding.fromJson(unwrap(res, 'holding'));
+    final holding = Holding.fromJson({...unwrap(res, 'holding'), 'alreadyRecorded': res['alreadyRecorded']});
     await _ledger.putHolding(holding);
     await _syncQuietly();
     return holding;

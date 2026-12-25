@@ -1,3 +1,4 @@
+import '../capture/merchant_memory.dart';
 import '../capture/parser.dart';
 import '../capture/pipeline.dart';
 import '../data/models/models.dart';
@@ -21,6 +22,7 @@ Future<CaptureDryRun> dryRunCapture({
   required LedgerData ledger,
   required CaptureSettings settings,
   required String memberId,
+  MerchantMemory? memory,
   CaptureStore? modelSource,
 }) async {
   final store = MemoryCaptureStore();
@@ -36,6 +38,7 @@ Future<CaptureDryRun> dryRunCapture({
     ledger: ledger,
     settings: settings.copyWith(aiTrigger: 'off'),
     memberId: memberId,
+    memory: memory,
   );
   final outcome = await pipeline.handle(notification);
   return CaptureDryRun(payment: const NotificationParser().parse(notification), outcome: outcome);

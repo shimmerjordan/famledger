@@ -37,12 +37,17 @@ class HttpCaptureApi implements CaptureApi {
     return CaptureApiResult(
       id: tx is Map ? tx['id']?.toString() : res['id']?.toString(),
       duplicate: res['duplicate'] == true,
+      status: tx is Map ? tx['status']?.toString() : null,
+      categoryId: tx is Map ? tx['categoryId']?.toString() : null,
+      fundId: tx is Map ? tx['fundId']?.toString() : null,
     );
   }
 
+  /// 通知上回的是这笔钱，不是那一行：它这会儿可能已经并进了别的一笔（标成重复），那就改留下的那笔 ——
+  /// 不带 `followDuplicate`，`status: confirmed` 会被当成「不是重复，照记」，又算一遍。确认接口本来就这样，不用带。
   @override
   Future<void> patchTransaction(String id, Map<String, dynamic> patch) =>
-      _guard(() => api.patch('/transactions/$id', patch));
+      _guard(() => api.patch('/transactions/$id', {...patch, 'followDuplicate': true}));
 
   @override
   Future<void> confirmTransaction(String id) =>

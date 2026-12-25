@@ -51,7 +51,7 @@ void main() {
     expect(tabIndex(tester), AssetsPage.investTab);
     expect(find.byType(FundsTab), findsNothing);
     expect(find.byTooltip('添加理财'), findsOneWidget);
-    expect(find.byTooltip('智能导入'), findsNothing, reason: '智能导入只在物品段');
+    expect(find.byKey(const ValueKey('assets-menu')), findsNothing, reason: '理财没有别的动作，不留一个空菜单');
   });
 
   testWidgets('老地址 ?tab=funds 转到「我的 › 财富」那一页', (tester) async {
@@ -60,15 +60,20 @@ void main() {
     expect(find.byType(AssetsPage), findsNothing);
   });
 
-  testWidgets('顶栏跟着段走：物品有智能导入和记一件，理财是添加理财，债务是记一笔债务，会员权益的「更多」里有会员提醒', (tester) async {
+  testWidgets('顶栏跟着段走：一个新建，用不着的收进一个「更多」（物品：排序、智能导入；会员权益：平台、提醒）', (tester) async {
     await pumpAssetsAt(tester, bootAssets(AssetsBackend()), '/assets?tab=items');
-    expect(find.byTooltip('智能导入'), findsOneWidget);
     expect(find.byTooltip('记一件物品'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('assets-menu')));
+    await settle(tester);
+    expect(find.text('智能导入'), findsOneWidget);
+    expect(find.text('按日均排序'), findsOneWidget);
+    await tester.tapAt(const Offset(10, 400));
+    await settle(tester);
 
     await tester.tap(find.widgetWithText(Tab, '理财'));
     await settle(tester);
     expect(find.byTooltip('添加理财'), findsOneWidget);
-    expect(find.byTooltip('智能导入'), findsNothing);
+    expect(find.byKey(const ValueKey('assets-menu')), findsNothing);
 
     await tester.tap(find.widgetWithText(Tab, '债务'));
     await settle(tester);
@@ -78,7 +83,7 @@ void main() {
     await tester.tap(find.widgetWithText(Tab, '会员权益'));
     await settle(tester);
     expect(find.byTooltip('记一张会员卡'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('perks-menu')));
+    await tester.tap(find.byKey(const ValueKey('assets-menu')));
     await settle(tester);
     expect(find.byKey(const ValueKey('menu-perk-reminders')), findsOneWidget);
     expect(find.text('平台管理'), findsOneWidget);
@@ -129,4 +134,12 @@ void main() {
     expect(find.byKey(const ValueKey('net-worth-strip')), findsOneWidget);
   });
 
+  for (final (tab, empty) in [('invest', '还没有理财'), ('debts', '还没有债务'), ('items', '还没有物品'), ('perks', '还没有会员')]) {
+    testWidgets('宽屏、$tab 一样都没记：右边不留一栏叫人去选', (tester) async {
+      await pumpAssetsAt(tester, bootAssets(AssetsBackend()), '/assets?tab=$tab', size: const Size(1400, 1000));
+      expect(find.textContaining(empty), findsOneWidget);
+      expect(find.textContaining('看详情'), findsNothing);
+      expect(tester.getCenter(find.textContaining(empty)).dx, closeTo(700, 1), reason: '没有右栏，就摆在正中间');
+    });
+  }
 }

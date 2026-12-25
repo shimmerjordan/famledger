@@ -9,11 +9,10 @@ import '../../core/colors.dart';
 import '../../core/dates.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
+import '../transactions/tx_providers.dart';
 import '../widgets/widgets.dart';
-import 'category_donut.dart';
 import 'chart_legend.dart';
-import 'member_bars.dart';
-import 'month_picker.dart';
+import 'share_bars.dart';
 import 'trend_chart.dart';
 
 /// 截至某个月（含）往前 12 个月的收支趋势，跟着月份选择器走：翻到去年某月，
@@ -22,7 +21,9 @@ final trendProvider = FutureProvider.autoDispose.family<TrendSeries, String>(
   (ref, endMonth) => ref.watch(statsRepoProvider).trend(endMonth: endMonth),
 );
 
-/// 分析：这个月钱去哪了、跟上个月比怎么样、谁花的、哪个基金花的。
+/// 分析：这个月钱去哪了、跟上个月比怎么样、谁花的、哪个板块花的。
+///
+/// 每个数只说一遍：三格是合计，下面每一行是它的一部分，点一行去账单页看那几笔。
 class AnalysisPage extends ConsumerStatefulWidget {
   const AnalysisPage({super.key});
 
@@ -33,211 +34,193 @@ class AnalysisPage extends ConsumerStatefulWidget {
 class _AnalysisPageState extends ConsumerState<AnalysisPage> {
   String _month = Dates.currentMonth();
 
+  Future<void> _refresh() async {
+    ref.invalidate(trendProvider(_month));
+    await Future.wait([
+      ref.read(statsProvider(_month).notifier).refresh(),
+      ref.read(statsProvider(Dates.shiftMonth(_month, -1)).notifier).refresh(),
+    ]);
+  }
+
+  /// 点一行：去账单页看这个月的那几笔支出。
+  void _open(TxFilter filter) {
+    final start = Dates.monthStart(_month);
+    ref.read(txFilterProvider.notifier).state = filter.copyWith(
+      type: 'expense',
+      from: start,
+      // 服务端两头都含，所以是当月最后一天（Dates.monthEnd 给的是下个月 1 号）。
+      to: DateTime(start.year, start.month + 1, 0),
+      limit: TxListController.pageSize,
+    );
+    context.go('/transactions');
+  }
+
+  void _askAi() => context.push('/ai/chat?month=$_month');
+
   @override
   Widget build(BuildContext context) {
     final stats = ref.watch(statsProvider(_month));
-    final previous = ref.watch(statsProvider(Dates.shiftMonth(_month, -1)));
+    final previous = ref.watch(statsProvider(Dates.shiftMonth(_month, -1))).valueOrNull;
     final trend = ref.watch(trendProvider(_month));
     final ledger = ref.watch(ledgerProvider).valueOrNull ?? const LedgerData();
     final overview = stats.valueOrNull;
-    final prevOverview = previous.valueOrNull;
+    // 这一页的数都是服务端折好的：各币种合成基准币一个数，才谈得上占比和趋势。
+    final base = ref.watch(baseCurrencyProvider);
+    final wide = widthClassOf(context) == WidthClass.expanded;
+    // 连不上服务器一屏只说一次，和首页一个写法：有上次的数就在顶上说一行，没有就在合计那里说。
+    final offline = overview?.stale ?? false;
+    final told = offline || stats.hasError;
 
-    final main = <Widget>[
-      MonthPicker(
-        month: _month,
-        onChanged: (value) => setState(() => _month = value),
-      ),
-      _Summary(stats: stats),
-      const _AiActions(),
-      const SizedBox(height: LedgerLayout.groupGap),
-      SectionHeader(
-        _month == Dates.currentMonth() ? '最近 12 个月' : '截至 ${Dates.monthLabel(_month)} 的 12 个月',
-      ),
-      AsyncValueView<TrendSeries>(
-        value: trend,
-        loading: const _ChartSkeleton(height: 180),
-        onRetry: () => ref.invalidate(trendProvider(_month)),
-        data: (data) => TrendChart(series: data.series),
-      ),
-      const SizedBox(height: LedgerLayout.groupGap),
-      const SectionHeader('类别构成'),
+    final total = overview?.month.expenseCents ?? 0;
+    final members = overview == null ? const <AnalysisSlice>[] : _memberSlices(context, ledger, overview);
+    final funds = overview == null ? const <AnalysisSlice>[] : _fundSlices(context, ledger, overview);
+
+    final summary = [
+      if (offline) OfflineNotice(onRetry: _refresh),
       AsyncValueView<StatsOverview>(
         value: stats,
-        loading: const _ChartSkeleton(height: 136),
-        onRetry: () => ref.read(statsProvider(_month).notifier).refresh(),
-        data: (data) => _Composition(
-          slices: _categorySlices(context, ledger, data, prevOverview),
-          totalCents: data.month.expenseCents,
-        ),
+        loading: const _Summary(),
+        onRetry: _refresh,
+        errorPadding: const EdgeInsets.all(LedgerLayout.pagePadding),
+        data: (data) => _Summary(month: data.month, currency: base),
       ),
+      const SizedBox(height: LedgerLayout.groupGap),
     ];
 
-    final side = <Widget>[
-      const SizedBox(height: LedgerLayout.groupGap),
-      const SectionHeader('类别排行'),
-      if (overview == null)
-        const SkeletonList(rows: 4)
-      else
-        CategoryRankedList(
-          slices: _categorySlices(context, ledger, overview, prevOverview),
-          totalCents: overview.month.expenseCents,
-        ),
-      const SizedBox(height: LedgerLayout.groupGap),
-      const SectionHeader('成员对比'),
-      if (overview == null)
-        const SkeletonList(rows: 3)
-      else
-        ShareBars(
-          items: _memberSlices(context, ledger, overview),
-          totalCents: overview.month.expenseCents,
-          emptyTitle: '这个月还没人花钱',
-          emptyMessage: '记一笔之后，这里按成员比一比。',
-        ),
-      const SizedBox(height: LedgerLayout.groupGap),
-      const SectionHeader('板块占比'),
-      if (overview == null)
-        const SkeletonList(rows: 3)
-      else
-        ShareBars(
-          items: _fundSlices(context, ledger, overview),
-          totalCents: overview.month.expenseCents,
-          emptyTitle: '这个月各板块都没动',
-          emptyMessage: '支出记到板块上，才看得出哪个板块花得多。',
-        ),
-      const SizedBox(height: 32),
+    final categories = [
+      if (!stats.hasError) ...[
+        const SectionHeader('类别'),
+        if (overview == null)
+          const SkeletonList(rows: 4)
+        else if (total <= 0)
+          const EmptyState(
+            title: '这个月还没有支出',
+            message: '记一笔之后，这里会列出钱都花在哪了。',
+            icon: Icons.donut_small_outlined,
+            compact: true,
+          )
+        else
+          ShareBars(
+            items: _categorySlices(context, ledger, overview, previous),
+            totalCents: total,
+            currency: base,
+            onOpen: (s) => _open(TxFilter(categoryId: s.id)),
+          ),
+        const SizedBox(height: LedgerLayout.groupGap),
+      ],
     ];
 
-    final wide = widthClassOf(context) == WidthClass.expanded;
+    // 一年里一笔都没有（刚建好的账本），画出来只是一副空坐标轴，整段不出现。
+    final blank = trend.valueOrNull?.maxCents == 0;
+
+    final rest = [
+      if (!blank && !(told && trend.hasError)) ...[
+        SectionHeader(
+          _month == Dates.currentMonth() ? '最近 12 个月' : '截至 ${Dates.monthLabel(_month)} 的 12 个月',
+        ),
+        AsyncValueView<TrendSeries>(
+          value: trend,
+          loading: const _ChartSkeleton(height: 180),
+          onRetry: () => ref.invalidate(trendProvider(_month)),
+          data: (data) => TrendChart(series: data.series, currency: base),
+        ),
+        const SizedBox(height: LedgerLayout.groupGap),
+      ],
+      // 只有一个人、一个板块在花就没什么可比的，整段不出现。
+      if (members.length > 1) ...[
+        const SectionHeader('成员'),
+        ShareBars(
+          items: members,
+          totalCents: total,
+          currency: base,
+          onOpen: (s) => _open(TxFilter(memberId: s.id)),
+        ),
+        const SizedBox(height: LedgerLayout.groupGap),
+      ],
+      if (funds.length > 1) ...[
+        const SectionHeader('板块'),
+        ShareBars(
+          items: funds,
+          totalCents: total,
+          currency: base,
+          onOpen: (s) => _open(TxFilter(fundId: s.id)),
+        ),
+        const SizedBox(height: LedgerLayout.groupGap),
+      ],
+    ];
+
+    Widget scroll(List<Widget> children) => RefreshIndicator(
+      onRefresh: _refresh,
+      child: ListView(
+        // 手机底下留出「记一笔」的位置。
+        padding: EdgeInsets.only(bottom: addButtonInAppBar(context) ? LedgerLayout.groupGap : 96),
+        children: children,
+      ),
+    );
+
     return Scaffold(
-      appBar: AppBar(title: const Text('分析'), actions: const [ThemeModeButton()]),
+      appBar: AppBar(
+        titleSpacing: LedgerLayout.pagePadding - 8,
+        title: MonthSwitcher(month: _month, onChanged: (value) => setState(() => _month = value)),
+        actions: [
+          if (addButtonInAppBar(context))
+            AppBarAddButton(
+              key: const ValueKey('analysis-ai'),
+              label: '问 AI',
+              icon: Icons.auto_awesome_outlined,
+              onPressed: _askAi,
+            )
+          else
+            IconButton(
+              key: const ValueKey('analysis-ai'),
+              tooltip: '问 AI',
+              onPressed: _askAi,
+              icon: const Icon(Icons.auto_awesome_outlined),
+            ),
+          const ThemeModeButton(),
+        ],
+      ),
       body: wide
           ? AdaptiveTwoPane(
-              main: ListView(children: main),
-              side: ListView(children: side),
+              main: scroll([...summary, ...rest]),
+              side: ListView(children: categories),
             )
-          : ListView(children: [...main, ...side]),
+          : scroll([...summary, ...categories, ...rest]),
     );
   }
 }
 
-/// 类别构成：小环 + 右边一栏小结（合计、最大的一类占几成、共几类）。
-///
-/// 环不单独摆在中间：手机上一个 176dp 的环下面才是排行榜，颜色是谁要滚一屏才知道；
-/// 颜色的解释交给紧接着的「类别排行」，这里只说结论。
-class _Composition extends StatelessWidget {
-  const _Composition({required this.slices, required this.totalCents});
-
-  final List<AnalysisSlice> slices;
-  final int totalCents;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    if (slices.isEmpty || totalCents <= 0) {
-      return CategoryDonut(slices: slices, totalCents: totalCents);
-    }
-    final top = slices.first;
-    final topShare = (top.cents * 100 / totalCents).round();
-    final second = slices.length > 1 ? slices[1] : null;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-      child: Row(
-        children: [
-          CategoryDonut(
-            slices: slices,
-            totalCents: totalCents,
-            size: 120,
-            thickness: 18,
-            showCenter: false,
-          ),
-          const SizedBox(width: LedgerLayout.pagePadding),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('本月支出', style: theme.textTheme.bodySmall),
-                const SizedBox(height: 2),
-                MoneyText(totalCents, size: MoneySize.title),
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    ChartSwatch(top.color),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        '${top.label} 占 $topShare%',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium,
-                      ),
-                    ),
-                  ],
-                ),
-                if (second != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 2),
-                    child: Row(
-                      children: [
-                        ChartSwatch(second.color),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            '其次 ${second.label} ${(second.cents * 100 / totalCents).round()}%',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                const SizedBox(height: 2),
-                Text('共 ${slices.length} 类，明细在下面的排行', style: theme.textTheme.bodySmall),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 本月支出/收入/结余。
+/// 本月支出 / 收入 / 结余三格；[month] 还没来时画骨架。
 class _Summary extends StatelessWidget {
-  const _Summary({required this.stats});
+  const _Summary({this.month, this.currency = 'CNY'});
 
-  final AsyncValue<StatsOverview> stats;
+  final MonthStats? month;
+  final String currency;
 
   @override
-  Widget build(BuildContext context) {
-    final month = stats.valueOrNull?.month;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        LedgerLayout.pagePadding,
-        8,
-        LedgerLayout.pagePadding,
-        0,
-      ),
-      child: Row(
-        children: [
-          _SummaryCell(label: '支出', cents: month?.expenseCents),
-          _SummaryCell(label: '收入', cents: month?.incomeCents, signed: true),
-          _SummaryCell(label: '结余', cents: month?.netCents, signed: true),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 8, LedgerLayout.pagePadding, 0),
+    child: Row(
+      children: [
+        _SummaryCell(label: '支出', cents: month?.expenseCents, currency: currency),
+        _SummaryCell(label: '收入', cents: month?.incomeCents, currency: currency, signed: true),
+        _SummaryCell(label: '结余', cents: month?.netCents, currency: currency, signed: true),
+      ],
+    ),
+  );
 }
 
 class _SummaryCell extends StatelessWidget {
   const _SummaryCell({
     required this.label,
     required this.cents,
+    required this.currency,
     this.signed = false,
   });
 
   final String label;
   final int? cents;
+  final String currency;
   final bool signed;
 
   @override
@@ -250,37 +233,7 @@ class _SummaryCell extends StatelessWidget {
         if (cents == null)
           const Skeleton(width: 72, height: 18)
         else
-          MoneyText(cents!, signed: signed),
-      ],
-    ),
-  );
-}
-
-/// 两个 AI 入口：月报是「读给我听」，对话是「我来问」。
-class _AiActions extends StatelessWidget {
-  const _AiActions();
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(
-      LedgerLayout.pagePadding,
-      LedgerLayout.pagePadding,
-      LedgerLayout.pagePadding,
-      0,
-    ),
-    child: Row(
-      children: [
-        FilledButton.tonalIcon(
-          onPressed: () => context.push('/ai/report'),
-          icon: const Icon(Icons.auto_stories_outlined, size: 18),
-          label: const Text('AI 月报'),
-        ),
-        const SizedBox(width: LedgerLayout.itemGap),
-        OutlinedButton.icon(
-          onPressed: () => context.push('/ai/chat'),
-          icon: const Icon(Icons.chat_bubble_outline, size: 18),
-          label: const Text('问 AI'),
-        ),
+          MoneyText(cents!, signed: signed, currency: currency),
       ],
     ),
   );
@@ -299,7 +252,7 @@ class _ChartSkeleton extends StatelessWidget {
   );
 }
 
-/// 类别构成：按金额从大到小，颜色优先用类别自己的，否则按排名取 12 色盘。
+/// 类别按金额从大到小，颜色优先用类别自己的，否则按排名取 12 色盘。
 List<AnalysisSlice> _categorySlices(
   BuildContext context,
   LedgerData ledger,

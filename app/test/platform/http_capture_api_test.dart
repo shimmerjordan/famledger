@@ -90,11 +90,11 @@ void main() {
     );
   });
 
-  test('patch / confirm / delete 打对路径', () async {
+  test('patch / confirm / delete 打对路径；改的是这笔钱，它并进了别的一笔就改留下的那笔', () async {
     server.respond = (_) => {'transaction': {'id': 't1'}};
     await api.patchTransaction('t1', {'fundId': 'f2', 'status': 'confirmed'});
     expect('${server.last.method} ${server.last.url.path}', 'PATCH /api/v1/transactions/t1');
-    expect(server.lastBody, {'fundId': 'f2', 'status': 'confirmed'});
+    expect(server.lastBody, {'fundId': 'f2', 'status': 'confirmed', 'followDuplicate': true});
 
     await api.confirmTransaction('t1');
     expect('${server.last.method} ${server.last.url.path}', 'POST /api/v1/transactions/t1/confirm');

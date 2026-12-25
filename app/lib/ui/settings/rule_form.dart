@@ -8,7 +8,7 @@ import '../../data/models/models.dart';
 import '../widgets/widgets.dart';
 import 'manage_widgets.dart';
 
-/// 新建/编辑识别规则。
+/// 新建/编辑识别规则。平时就三样：商户包含什么、归到哪个类别、哪个板块；其余在「更多」里。
 Future<void> showRuleForm(BuildContext context, {Rule? rule}) =>
     showManageSheet<void>(context, (context) => RuleFormSheet(rule: rule));
 
@@ -36,12 +36,19 @@ class _RuleFormSheetState extends ConsumerState<RuleFormSheet> {
   late String? _fundId = widget.rule?.fundId;
   late String? _accountId = widget.rule?.accountId;
   late String? _memberId = widget.rule?.memberId;
-  late bool _enabled = widget.rule?.enabled ?? true;
 
   bool _busy = false;
   String? _error;
 
   bool get _isNew => widget.rule == null;
+
+  /// 「更多」里已经有改过的项，就摊开给人看见。
+  late final bool _customized = widget.rule != null &&
+      (_field != 'merchant' ||
+          _op != 'contains' ||
+          _accountId != null ||
+          _memberId != null ||
+          widget.rule!.priority != 0);
 
   @override
   void dispose() {
@@ -84,7 +91,7 @@ class _RuleFormSheetState extends ConsumerState<RuleFormSheet> {
   Future<void> _submit() async {
     final pattern = _pattern.text.trim();
     if (pattern.isEmpty) {
-      setState(() => _error = '要匹配什么？先填上关键字或正则。');
+      setState(() => _error = '要匹配什么？先填上${_op == 'regex' ? '正则' : '关键字'}。');
       return;
     }
     if (_patternError != null) {
@@ -108,7 +115,8 @@ class _RuleFormSheetState extends ConsumerState<RuleFormSheet> {
       'fundId': _fundId,
       'accountId': _accountId,
       'memberId': _memberId,
-      'enabled': _enabled,
+      // 停用、启用在列表行上直接拨。
+      'enabled': widget.rule?.enabled ?? true,
     };
 
     setState(() {
@@ -181,36 +189,9 @@ class _RuleFormSheetState extends ConsumerState<RuleFormSheet> {
       secondaryLabel: _isNew ? null : '删除',
       onSecondary: _isNew ? null : _delete,
       children: [
+        // 标签就是这条规则怎么比：平时是「商户包含」，在「更多」里改了会跟着变。
         ManageField(
-          label: '看哪里',
-          child: SegmentedButton<String>(
-            segments: [
-              for (final field in Rule.fields)
-                ButtonSegment(
-                  value: field,
-                  label: Text(Rule.fieldLabels[field] ?? field),
-                ),
-            ],
-            selected: {_field},
-            onSelectionChanged: (value) => setState(() => _field = value.first),
-          ),
-        ),
-        ManageField(
-          label: '怎么比',
-          child: SegmentedButton<String>(
-            segments: [
-              for (final op in Rule.ops)
-                ButtonSegment(
-                  value: op,
-                  label: Text(Rule.opLabels[op] ?? op),
-                ),
-            ],
-            selected: {_op},
-            onSelectionChanged: (value) => setState(() => _op = value.first),
-          ),
-        ),
-        ManageField(
-          label: _op == 'regex' ? '正则' : '关键字',
+          label: '${Rule.fieldLabels[_field] ?? _field}${_op == 'regex' ? '匹配正则' : '包含'}',
           child: TextField(
             controller: _pattern,
             autofocus: _isNew,
@@ -221,46 +202,8 @@ class _RuleFormSheetState extends ConsumerState<RuleFormSheet> {
             ),
           ),
         ),
-        ManageField(
-          label: '测试匹配',
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: _sample,
-                onChanged: (_) => setState(() {}),
-                decoration: const InputDecoration(
-                  hintText: '粘一条真实的通知文字试试',
-                ),
-              ),
-              if (hit != null) ...[
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Icon(
-                      hit ? Icons.check_circle_outline : Icons.remove_circle_outline,
-                      size: 16,
-                      color: hit ? ledger.income : theme.colorScheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      hit ? '命中，会按下面的设置填' : '没命中',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: hit ? ledger.income : null,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ],
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.only(bottom: 8),
-          child: Text('命中之后填什么', style: theme.textTheme.titleMedium),
-        ),
         ManagePicker<String>(
-          label: '类别',
+          label: '归到类别',
           value: _categoryId,
           options: [
             (null, '不改'),
@@ -270,7 +213,7 @@ class _RuleFormSheetState extends ConsumerState<RuleFormSheet> {
           onChanged: (value) => setState(() => _categoryId = value),
         ),
         ManagePicker<String>(
-          label: '板块',
+          label: '归到板块',
           value: _fundId,
           options: [
             (null, '不改'),
@@ -278,41 +221,105 @@ class _RuleFormSheetState extends ConsumerState<RuleFormSheet> {
           ],
           onChanged: (value) => setState(() => _fundId = value),
         ),
-        ManagePicker<String>(
-          label: '账户',
-          value: _accountId,
-          options: [
-            (null, '不改'),
-            for (final a in accounts) (a.id, a.name),
-          ],
-          onChanged: (value) => setState(() => _accountId = value),
-        ),
-        ManagePicker<String>(
-          label: '成员',
-          value: _memberId,
-          options: [
-            (null, '不改'),
-            for (final m in members) (m.id, m.label),
-          ],
-          onChanged: (value) => setState(() => _memberId = value),
-        ),
-        ManageField(
-          label: '优先级',
-          child: TextField(
-            controller: _priority,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-              hintText: '0',
-              helperText: '数字大的先命中，一样大就看谁先建',
+        MoreSection(
+          padding: EdgeInsets.zero,
+          summary: '看哪里、怎么比、账户、成员、优先级、测试匹配',
+          initiallyExpanded: _customized,
+          children: [
+            const SizedBox(height: 8),
+            ManageField(
+              label: '看哪里',
+              child: SegmentedButton<String>(
+                segments: [
+                  for (final field in Rule.fields)
+                    ButtonSegment(
+                      value: field,
+                      label: Text(Rule.fieldLabels[field] ?? field),
+                    ),
+                ],
+                selected: {_field},
+                onSelectionChanged: (value) => setState(() => _field = value.first),
+              ),
             ),
-          ),
-        ),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          value: _enabled,
-          title: const Text('启用'),
-          subtitle: const Text('关掉后先留着，不参与自动识别'),
-          onChanged: (value) => setState(() => _enabled = value),
+            ManageField(
+              label: '怎么比',
+              child: SegmentedButton<String>(
+                segments: [
+                  for (final op in Rule.ops)
+                    ButtonSegment(
+                      value: op,
+                      label: Text(Rule.opLabels[op] ?? op),
+                    ),
+                ],
+                selected: {_op},
+                onSelectionChanged: (value) => setState(() => _op = value.first),
+              ),
+            ),
+            ManagePicker<String>(
+              label: '记到账户',
+              value: _accountId,
+              options: [
+                (null, '不改'),
+                for (final a in accounts) (a.id, a.name),
+              ],
+              onChanged: (value) => setState(() => _accountId = value),
+            ),
+            ManagePicker<String>(
+              label: '算谁的',
+              value: _memberId,
+              options: [
+                (null, '不改'),
+                for (final m in members) (m.id, m.label),
+              ],
+              onChanged: (value) => setState(() => _memberId = value),
+            ),
+            ManageField(
+              label: '优先级',
+              child: TextField(
+                controller: _priority,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  hintText: '0',
+                  helperText: '数字大的先命中，一样大就看谁先建',
+                ),
+              ),
+            ),
+            ManageField(
+              label: '测试匹配',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    key: const ValueKey('rule-sample'),
+                    controller: _sample,
+                    onChanged: (_) => setState(() {}),
+                    decoration: const InputDecoration(
+                      hintText: '粘一条真实的通知文字试试',
+                    ),
+                  ),
+                  if (hit != null) ...[
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Icon(
+                          hit ? Icons.check_circle_outline : Icons.remove_circle_outline,
+                          size: 16,
+                          color: hit ? ledger.income : theme.colorScheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          hit ? '命中，会按这条规则填' : '没命中',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: hit ? ledger.income : null,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
         ),
       ],
     );

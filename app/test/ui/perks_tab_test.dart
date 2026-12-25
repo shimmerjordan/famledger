@@ -48,7 +48,7 @@ void main() {
   group('会员权益 tab', () {
     testWidgets('?tab=perks 直接打开；一张卡都没有时是空态，点「手动记一张」去表单（主按钮是智能导入）', (tester) async {
       await pumpAssetsAt(tester, bootAssets(AssetsBackend()), '/assets?tab=perks');
-      expect(find.text('还没记会员卡'), findsOneWidget);
+      expect(find.text('还没有会员卡'), findsOneWidget);
       expect(find.text('智能导入'), findsOneWidget);
       await tapVisible(tester, find.byKey(const ValueKey('perks-empty-manual')));
       expect(find.text('记一张会员卡'), findsOneWidget);
@@ -105,7 +105,7 @@ void main() {
       await tester.pageBack();
       await settle(tester);
 
-      await tester.tap(find.byKey(const ValueKey('perks-menu')));
+      await tester.tap(find.byKey(const ValueKey('assets-menu')));
       await settle(tester);
       await tester.tap(find.text('平台管理'));
       await settle(tester);
@@ -271,7 +271,7 @@ void main() {
       expect(find.text('你名下还没有卡'), findsOneWidget);
       expect(find.text('在用的卡都归档了'), findsNothing);
       expect(find.byKey(const ValueKey('perks-side-plus')), findsNothing, reason: '切到「我」，右栏不再停在爸爸的卡上');
-      expect(find.text('选一张卡看详情'), findsOneWidget);
+      expect(find.byType(MembershipDetailView), findsNothing);
     });
 
     for (final size in kWidths) {

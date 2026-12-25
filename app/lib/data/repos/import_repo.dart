@@ -39,10 +39,12 @@ class ImportRow {
     this.categoryId,
     this.fundId,
     this.accountId,
+    this.accountGuessed = false,
     this.confidence,
     this.skip,
     this.exists = false,
     this.duplicateOf,
+    this.fixAccountId,
     this.hint,
   });
 
@@ -59,10 +61,16 @@ class ImportRow {
   final String? categoryId;
   final String? fundId;
   final String? accountId;
+
+  /// [accountId] 是猜的：账单上没写从哪付的。原样送回去，服务端认同一笔时不拿它当准。写着没登记过的卡的，[accountId] 是空的。
+  final bool accountGuessed;
   final double? confidence;
   final ImportSkip? skip;
   final bool exists;
   final String? duplicateOf;
+
+  /// [duplicateOf] 那笔的付款账户没写准，照账单该改成这个。
+  final String? fixAccountId;
   final String? hint;
 
   bool get isIncome => type == 'income';
@@ -97,10 +105,12 @@ class ImportRow {
     categoryId: jsonStringOrNull(json['categoryId']),
     fundId: jsonStringOrNull(json['fundId']),
     accountId: jsonStringOrNull(json['accountId']),
+    accountGuessed: jsonBool(json['accountGuessed']),
     confidence: jsonDoubleOrNull(json['confidence']),
     skip: ImportSkip.fromJson(json['skip']),
     exists: jsonBool(json['exists']),
     duplicateOf: jsonStringOrNull(json['duplicateOf']),
+    fixAccountId: jsonStringOrNull(json['fixAccountId']),
     hint: jsonStringOrNull(json['hint']),
   );
 }
@@ -125,6 +135,9 @@ class ImportPreview {
 
   /// 与服务端预览猜分类时用的 `ch:` 特征一致：模板没有渠道。
   String get channel => source == 'alipay' || source == 'wechat' ? source : '';
+
+  /// 「支付宝账单」「微信账单」，模板没有：记在导入的流水上，看得出从哪来的。
+  String? get bill => channel.isEmpty ? null : sourceLabel;
 
   factory ImportPreview.fromJson(Map<String, dynamic> json) {
     final rows = jsonList(json['rows'], ImportRow.fromJson);
@@ -164,7 +177,8 @@ class ImportItem {
       (categoryChanged && categoryId != null) ||
       (fundChanged && fundId != null);
 
-  Map<String, dynamic> toBatchJson() {
+  /// [bill] 是哪家的账单（「支付宝账单」），模板没有。绑卡付的银行也会推一条，服务端靠它认出是同一笔。
+  Map<String, dynamic> toBatchJson({String? bill}) {
     final json = <String, dynamic>{
       'clientId': row.clientId,
       'type': row.type,
@@ -177,6 +191,8 @@ class ImportItem {
     putIfNotNull(json, 'categoryId', categoryId);
     putIfNotNull(json, 'fundId', fundId);
     putIfNotNull(json, 'accountId', row.accountId);
+    if (row.accountGuessed) json['accountGuessed'] = true;
+    putIfNotNull(json, 'sourceApp', bill);
     if (offBalance) json['offBalance'] = true;
     return json;
   }
@@ -240,12 +256,16 @@ class ImportResult {
     this.created = 0,
     this.exists = 0,
     this.failures = const [],
+    this.fixed = 0,
     this.learned = 0,
     this.learnError,
   });
 
   final int created;
   final int exists;
+
+  /// 早就记过、照账单补准了付款账户的有几笔。
+  final int fixed;
   final List<ImportFailure> failures;
   final int learned;
   final String? learnError;
@@ -260,6 +280,9 @@ class ImportRepo {
   /// 与 `transactions.js` 的 MAX_BATCH 相同。
   static const int batchSize = 200;
 
+  /// 与 `transactions.js` 的 MAX_BULK 相同。
+  static const int bulkSize = 500;
+
   /// 与 `model.js` 的 MAX_SAMPLES 相同。
   static const int learnChunk = 500;
 
@@ -272,9 +295,10 @@ class ImportRepo {
   final ApiClient _api;
   final ApiClient _uploadApi;
 
-  static Map<String, dynamic> _previewBody(String filename, String data) => {
+  static Map<String, dynamic> _previewBody(String filename, String data, {String? password}) => {
     'filename': filename,
     'data': data,
+    if (password != null) 'password': password,
   };
 
   /// 真正发出去的请求体有多少字节。恰好 6MB 的文件 base64 后就是 8MB，
@@ -286,24 +310,29 @@ class ImportRepo {
   static bool fits(String filename, int fileBytes) =>
       requestBytes(filename, fileBytes) <= maxBodyBytes;
 
+  /// [password] 只有带密码的压缩包（支付宝、微信发到邮箱的那种）才要，服务端用完就丢。
+  /// 没给或给错时抛的 [ApiException.code] 是 `zip_password_required` / `zip_password_wrong`。
   Future<ImportPreview> preview({
     required String filename,
     required Uint8List bytes,
+    String? password,
   }) async {
     final res = await _uploadApi.post(
       '/import/preview',
-      _previewBody(filename, base64Encode(bytes)),
+      _previewBody(filename, base64Encode(bytes), password: password),
     );
     return ImportPreview.fromJson(res);
   }
 
   /// 分批提交；一批整个失败（断网、服务器挂了）就停下，余下的都记成没发出去 ——
   /// clientId 是稳定的，用户再导一次同一个文件就能接着补上，不会重复入账。
+  /// [accountFixes] = 早就记过的那几笔，付款账户该照账单改成哪个（流水 id → 账户 id）。
   Future<ImportResult> submit(
     List<ImportItem> items, {
+    Map<String, String> accountFixes = const {},
     required String channel,
     required String memberId,
-    bool learn = true,
+    String? bill,
     void Function(int done, int total)? onProgress,
   }) async {
     var created = 0;
@@ -320,7 +349,7 @@ class ImportRepo {
       final Map<String, dynamic> res;
       try {
         res = await _api.post('/transactions/batch', {
-          'items': [for (final item in chunk) item.toBatchJson()],
+          'items': [for (final item in chunk) item.toBatchJson(bill: bill)],
         });
       } on ApiException catch (e) {
         for (final item in items.sublist(start)) {
@@ -357,31 +386,54 @@ class ImportRepo {
       onProgress?.call(end, items.length);
     }
 
+    // 没补成的不拦着：账一笔没少，下次导同一份账单还会再补。只有这一件事要做的才报错。
+    var fixed = 0;
+    if (failures.isEmpty) {
+      try {
+        for (final accountId in accountFixes.values.toSet()) {
+          final ids = [
+            for (final e in accountFixes.entries)
+              if (e.value == accountId) e.key,
+          ];
+          for (var i = 0; i < ids.length; i += bulkSize) {
+            final chunk = ids.sublist(i, i + bulkSize > ids.length ? ids.length : i + bulkSize);
+            await _api.post('/transactions/bulk', {
+              'ids': chunk,
+              'patch': {'accountId': accountId},
+            });
+            fixed += chunk.length;
+          }
+        }
+      } on ApiException {
+        if (items.isEmpty) rethrow;
+      }
+    }
+
+    // 人改过类别、板块的那些拿去教自动识别，和别处改一笔流水一样，不用另外开关。
     var learned = 0;
     String? learnError;
-    if (learn) {
-      final samples = [
-        for (final item in landed)
-          if (item.teaches)
-            item.learnSample(channel: channel, memberId: memberId).toJson(),
-      ];
-      try {
-        for (var i = 0; i < samples.length; i += learnChunk) {
-          final end = i + learnChunk > samples.length
-              ? samples.length
-              : i + learnChunk;
-          await _api.post('/model/learn', {'samples': samples.sublist(i, end)});
-          learned = end;
-        }
-      } on ApiException catch (e) {
-        learnError = e.message;
+    final samples = [
+      for (final item in landed)
+        if (item.teaches)
+          item.learnSample(channel: channel, memberId: memberId).toJson(),
+    ];
+    try {
+      for (var i = 0; i < samples.length; i += learnChunk) {
+        final end = i + learnChunk > samples.length
+            ? samples.length
+            : i + learnChunk;
+        await _api.post('/model/learn', {'samples': samples.sublist(i, end)});
+        learned = end;
       }
+    } on ApiException catch (e) {
+      learnError = e.message;
     }
 
     return ImportResult(
       created: created,
       exists: exists,
       failures: failures,
+      fixed: fixed,
       learned: learned,
       learnError: learnError,
     );

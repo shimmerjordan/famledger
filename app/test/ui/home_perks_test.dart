@@ -14,9 +14,8 @@ import 'package:go_router/go_router.dart';
 import 'assets_harness.dart';
 import 'perks_fake.dart';
 
-// 首页的「会员权益」段（spec §5）：写法照预算提醒，只在有事时出现，最多 3 行，权益行直接点 ✓、续费行有「续了」，
-// 段头「全部 N 项」去会员权益 tab；窄屏在待确认之后，宽屏在右栏顶部。以及 P3 的验收：
-// 在首页点一下 ✓，本期计数和回本条跟着变。「今天」= 2026-09-23。
+// 首页「待处理」里的会员权益（spec §5）：只在有事时出现，一件一行，权益行直接点 ✓、续费行有「续了」；排在待确认后面，
+// 手机、宽屏都在主栏。以及 P3 的验收：在首页点一下 ✓，本期计数和回本条跟着变。「今天」= 2026-09-23。
 
 final Transaction pendingTx = Transaction(
   id: 'p1',
@@ -103,20 +102,31 @@ PerksFake busyFixture() => PerksFake(
 void main() {
   testWidgets('没有会员卡、没到提醒的时候：整段不出现', (tester) async {
     await pumpHomeAt(tester, AssetsBackend(perks: PerksFake(memberships: [membershipJson('vip', expiresOn: '2027-02-28')])));
-    expect(find.byKey(const ValueKey('home-perks')), findsNothing);
+    expect(find.byKey(const ValueKey('home-todo')), findsNothing);
   });
 
-  testWidgets('最多 3 行，过期待确认排最前；段头「全部 N 项」去会员权益 tab 的本期', (tester) async {
+  testWidgets('四件都露着，过期待确认排最前；到了五件就先露三件', (tester) async {
     await pumpHomeAt(tester, AssetsBackend(perks: busyFixture()));
-    expect(find.text('全部 4 项'), findsOneWidget);
-    expect(find.text('腾讯视频 应已自动续费，续上了吗？'), findsOneWidget);
-    expect(find.text('京东PLUS 快到期'), findsOneWidget);
-    expect(find.text('网盘 快到期'), findsOneWidget);
-    expect(find.text('优酷年卡 快到期'), findsNothing, reason: '第 4 件收在「全部」里');
+    double top(String text) => tester.getTopLeft(find.text(text)).dy;
+    final tops = [
+      top('腾讯视频 应已自动续费，续上了吗？'),
+      top('京东PLUS 快到期'),
+      top('网盘 快到期'),
+      top('优酷年卡 快到期'),
+    ];
+    expect(tops, [...tops]..sort());
     expect(find.byKey(const ValueKey('alert-renew-tv')), findsOneWidget, reason: '续费行有「续了」');
+    expect(find.byKey(const ValueKey('todo-more')), findsNothing);
 
-    await tapVisible(tester, find.text('全部 4 项'));
-    expect(find.text('要处理 · 4'), findsOneWidget, reason: '到了会员权益 tab 的本期');
+    final more = busyFixture();
+    more.memberships['iq'] = membershipJson('iq', name: '爱奇艺', autoRenew: 'no', expiresOn: '2026-09-29', sort: 4);
+    await tester.pumpWidget(const SizedBox());
+    await pumpHomeAt(tester, AssetsBackend(perks: more));
+    expect(find.text('网盘 快到期'), findsOneWidget);
+    expect(find.text('爱奇艺 快到期'), findsNothing);
+    await tapVisible(tester, find.text('还有 2 件'));
+    expect(find.text('爱奇艺 快到期'), findsOneWidget);
+    expect(find.text('优酷年卡 快到期'), findsOneWidget);
   });
 
   testWidgets('只看「我的」加上全家共用的：爸爸的京东PLUS 不上妈妈的首页', (tester) async {
@@ -130,12 +140,12 @@ void main() {
       ),
       session: await sessionAs('member'),
     );
-    expect(find.text('全部 3 项'), findsOneWidget);
+    expect(find.text('腾讯视频 应已自动续费，续上了吗？'), findsOneWidget);
     expect(find.text('京东PLUS 快到期'), findsNothing);
     expect(find.text('优酷年卡 快到期'), findsOneWidget);
   });
 
-  testWidgets('本机记着「全部」「全家」时点段头：照样落在「本期」、按「我」看，「要处理」和首页一样多（含「本期没领完」那一句）', (tester) async {
+  testWidgets('本机记着「全部」「全家」时点「本月没领完」：照样落在「本期」、按「我」看，「待处理」和首页一样多', (tester) async {
     final perks = busyFixture();
     // 本期 1/26 起的卡：按本期起算的这个月 8/26 ~ 9/25，券还没领 → 「本月还有 1 项没领」。
     perks.memberships['coupon'] = membershipJson('coupon', name: '购物卡', termStartOn: '2026-01-26', expiresOn: '2027-01-25', sort: 4);
@@ -154,16 +164,16 @@ void main() {
       session: await sessionAs('member'),
       store: store,
     );
-    expect(find.text('全部 4 项'), findsOneWidget, reason: '腾讯视频、网盘、优酷年卡、本月没领完；爸爸的京东PLUS 不算');
-    await tapVisible(tester, find.text('全部 4 项'));
-    expect(find.text('要处理 · 4'), findsOneWidget);
+    expect(find.text('京东PLUS 快到期'), findsNothing, reason: '首页是腾讯视频、网盘、优酷年卡、本月没领完；爸爸的不算');
+    await tapVisible(tester, find.text('本月还有 1 项没领'));
+    expect(find.text('待处理 · 4'), findsOneWidget);
     expect(find.text('本月还有 1 项没领'), findsOneWidget);
     expect(find.text('京东PLUS 快到期'), findsNothing, reason: '和首页一样按「我」看');
     expect(await store.read<Map<String, dynamic>>(PerkViewPrefsController.storeKey), {'view': 'all', 'scope': 'family'}, reason: '不改本机记的选择');
 
     // 在 tab 里点「本期没领完」那一行不再跳一层；动了分段就以用户的为准。
     await tapVisible(tester, find.text('本月还有 1 项没领'));
-    expect(find.text('要处理 · 4'), findsOneWidget);
+    expect(find.text('待处理 · 4'), findsOneWidget);
     await tapVisible(tester, find.byKey(const ValueKey('perk-view-all')));
     expect(find.byKey(const ValueKey('perk-grouping')), findsOneWidget);
     expect(await store.read<Map<String, dynamic>>(PerkViewPrefsController.storeKey), {'view': 'all', 'scope': 'mine', 'grouping': 'byMembership'});
@@ -175,22 +185,18 @@ void main() {
     await tapVisible(tester, find.byKey(const ValueKey('alert-renew-tv')));
     expect(backend.requests('POST', '/memberships/tv/renew'), hasLength(1));
     expect(find.text('腾讯视频 应已自动续费，续上了吗？'), findsNothing);
-    expect(find.text('全部 3 项'), findsOneWidget);
+    expect(find.text('京东PLUS 快到期'), findsOneWidget);
   });
 
-  testWidgets('位置（窄屏）：在待确认之后、资产之前', (tester) async {
-    await pumpHomeAt(tester, AssetsBackend(perks: acceptanceFixture()), pending: [pendingTx]);
-    final perks = tester.getTopLeft(find.byKey(const ValueKey('home-perks'))).dy;
-    expect(tester.getTopLeft(find.text('待确认 1')).dy, lessThan(perks));
-    expect(perks, lessThan(tester.getTopLeft(find.byKey(const ValueKey('assets-card'))).dy));
-  });
-
-  testWidgets('位置（宽屏）：在右栏顶部，基金余额上面', (tester) async {
-    await pumpHomeAt(tester, AssetsBackend(perks: acceptanceFixture()), size: const Size(1400, 1000));
-    final side = tester.getTopLeft(find.byKey(const ValueKey('home-perks')));
-    expect(side.dx, greaterThan(800), reason: '在右栏');
-    expect(side.dy, lessThan(tester.getTopLeft(find.text('财富余额')).dy));
-  });
+  for (final (name, size) in [('窄屏', const Size(400, 2000)), ('宽屏', const Size(1400, 1000))]) {
+    testWidgets('位置（$name）：在主栏，待确认之后、资产之前', (tester) async {
+      await pumpHomeAt(tester, AssetsBackend(perks: acceptanceFixture()), pending: [pendingTx], size: size);
+      final perks = tester.getTopLeft(find.text('优酷年卡 快到期'));
+      expect(perks.dx, lessThan(800));
+      expect(tester.getTopLeft(find.byKey(const ValueKey('todo-tx-p1'))).dy, lessThan(perks.dy));
+      expect(perks.dy, lessThan(tester.getTopLeft(find.byKey(const ValueKey('assets-card'))).dy));
+    });
+  }
 
   testWidgets('验收：在首页点一下 ✓，本期计数和回本条跟着变', (tester) async {
     final backend = AssetsBackend(perks: acceptanceFixture());
@@ -212,7 +218,7 @@ void main() {
     final body = backend.lastBody('POST', '/benefit-events');
     expect((body['benefitId'], body['kind'], body['count'], body['occurredOn']), ('b1', 'claim', 1, '2026-09-23'));
     expect(find.text('领了：优酷年卡'), findsOneWidget);
-    expect(find.byKey(const ValueKey('home-perks')), findsNothing, reason: '领过了，首页这段没事了');
+    expect(find.byKey(const ValueKey('home-todo')), findsNothing, reason: '领过了，首页没有要处理的事了');
 
     // 回到 tab：还记得上次看的是「全部」—— 回本条变了；切到「本期」，待领少了一项、已完成多了一项。
     router.push('/assets?tab=perks');
@@ -224,11 +230,11 @@ void main() {
   });
 
   for (final size in kWidths) {
-    testWidgets('${size.width.toInt()} 宽、字号 1.5 倍：首页的会员权益段不溢出', (tester) async {
+    testWidgets('${size.width.toInt()} 宽、字号 1.5 倍：首页的会员提醒行不溢出', (tester) async {
       tester.platformDispatcher.textScaleFactorTestValue = 1.5;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       await pumpHomeAt(tester, AssetsBackend(perks: busyFixture()), size: size);
-      expect(find.byKey(const ValueKey('home-perks')), findsOneWidget);
+      expect(find.byKey(const ValueKey('home-todo')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }

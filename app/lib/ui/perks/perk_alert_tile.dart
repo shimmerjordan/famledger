@@ -14,7 +14,7 @@ import 'perk_widgets.dart';
 /// 首页说几项，过去就看得到这几项（不改本机记的选择，用户一动分段才以用户的为准）。
 const String perkAgendaLocation = '/assets?tab=perks&view=current&scope=mine';
 
-/// 一条提醒（perkAgenda 的一项）：首页「会员权益」段和会员权益 tab 的「要处理」共用。
+/// 一条提醒（perkAgenda 的一项）：首页和会员权益 tab 的「待处理」共用。
 ///
 /// 权益快到期的行右边直接点 ✓ 打卡（N 选 1 是「挑一个」，弹层里点选项）；续费扣费、快到期、过期后待确认有「续了」；
 /// 过期后待确认还有「停了」（一次性、不收费的卡没有下一期，只有「归档」）。除了能续的「过期后待确认」（得答一句），
@@ -79,9 +79,15 @@ class PerkAlertTile extends ConsumerWidget {
     return ListTile(
       key: ValueKey('alert-${alert.key}'),
       contentPadding: padding ?? const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-      leading: Icon(
-        _icons[alert.kind],
-        color: alert.kind == PerkAlertKind.renewCheck || alert.daysLeft <= 1 ? LedgerColors.of(context).warning : null,
+      // 和会员卡、流水的图标底一样宽：几种行排在一起，文字才对得齐。
+      leading: SizedBox(
+        width: 40,
+        child: Icon(
+          _icons[alert.kind],
+          color: alert.kind == PerkAlertKind.renewCheck || alert.daysLeft <= 1
+              ? LedgerColors.of(context).warning
+              : null,
+        ),
       ),
       title: Text(alert.title, maxLines: 2, overflow: TextOverflow.ellipsis),
       subtitle: Text(alert.detail, maxLines: 2, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),

@@ -82,7 +82,7 @@ jobs:
       # analyze 与本地跑测试全绿，只有真正 build web 才会报错。
       - name: flutter build web --release
         working-directory: app
-        run: flutter build web --release
+        run: flutter build web --release --build-name="$(bash ../scripts/version.sh)"
 
       # 供下面的 docker job 直接下载使用，不必在那边重新装一遍 Flutter SDK
       # 再编一次——产物与 CPU 架构无关，编一次全流水线共用（deploy/Dockerfile

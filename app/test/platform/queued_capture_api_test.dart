@@ -95,8 +95,8 @@ void main() {
     await api.patchTransaction('t1', {'fundId': 'f3'});
     final bodies = seen.map((r) => '${r.method} ${r.url.path} ${r.body}').toList();
     expect(bodies, [
-      'PATCH /api/v1/transactions/t1 {"fundId":"f2"}',
-      'PATCH /api/v1/transactions/t1 {"fundId":"f3"}',
+      'PATCH /api/v1/transactions/t1 {"fundId":"f2","followDuplicate":true}',
+      'PATCH /api/v1/transactions/t1 {"fundId":"f3","followDuplicate":true}',
     ]);
     expect(store.ops.map((o) => o.id), ['q2']);
     expect(successes, 1);

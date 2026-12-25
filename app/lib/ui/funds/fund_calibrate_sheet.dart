@@ -8,7 +8,6 @@ import '../../data/models/models.dart';
 import '../add_tx/picker_field.dart';
 import '../assets/asset_providers.dart' show refreshMoneyViews;
 import '../widgets/widgets.dart';
-import 'fund_providers.dart';
 
 /// 校准板块余额：一种币一行，填「现在实际有多少」。服务端把差额记进期初余额（`PATCH /funds/:id`
 /// 的 `currentBalances`）——不多记一笔流水，不算进本月收支。没出现过的币也能加一行。
@@ -87,7 +86,6 @@ class _CalibrateSheetState extends ConsumerState<_CalibrateSheet> {
       await ref.read(ledgerRepoProvider).updateFund(widget.fund.id, {'currentBalances': changed});
       ref.invalidate(ledgerProvider);
       refreshMoneyViews(ref);
-      ref.invalidate(fundStatsProvider(widget.fund.id));
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('「${widget.fund.name}」的余额已校准')),

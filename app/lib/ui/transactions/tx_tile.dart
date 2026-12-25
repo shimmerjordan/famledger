@@ -6,7 +6,7 @@ import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
 import '../widgets/widgets.dart';
 
-/// 一行流水：类别图标（染基金色）+ 商户/类别 + 基金·时间 + 金额。
+/// 一行流水：类别图标（染板块色）+ 商户/类别 + 板块·账户·时间 + 金额。
 ///
 /// 故意不是 `ConsumerWidget`：名字由调用方从 [LedgerData] 里解出来传进来，
 /// 长列表里每行都去 watch 一次 provider 不划算，测试也能直接构造。
@@ -16,7 +16,8 @@ class TxTile extends StatelessWidget {
     required this.tx,
     this.ledger,
     this.onTap,
-    this.showTime = true,
+    this.dated = false,
+    this.aboutId,
     this.trailingBelow,
   });
 
@@ -27,8 +28,11 @@ class TxTile extends StatelessWidget {
 
   final VoidCallback? onTap;
 
-  /// 首页「最近流水」里显示时间，基金详情里也一样；关掉可省一行信息。
-  final bool showTime;
+  /// 这个列表没按天分组（首页最近流水、板块和账户的往来、挑一笔流水）：写上是哪天的，今天的写几点。
+  final bool dated;
+
+  /// 这一页说的就是它（板块或账户的 id），行里不再念一遍名字。
+  final String? aboutId;
 
   /// 金额下面再挂一行（例如「92% 可信 · 来自支付宝」）。
   final Widget? trailingBelow;
@@ -77,10 +81,10 @@ class TxTile extends StatelessWidget {
       ),
       subtitle: _Subtitle(
         tx: tx,
-        fundName: fund?.name,
+        fundName: fund?.id == aboutId ? null : fund?.name,
         fundColor: color,
-        accountName: account?.name,
-        showTime: showTime,
+        accountName: account?.id == aboutId ? null : account?.name,
+        dated: dated,
       ),
       trailing: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -135,7 +139,7 @@ class _Subtitle extends StatelessWidget {
   const _Subtitle({
     required this.tx,
     required this.fundColor,
-    required this.showTime,
+    required this.dated,
     this.fundName,
     this.accountName,
   });
@@ -144,15 +148,16 @@ class _Subtitle extends StatelessWidget {
   final String? fundName;
   final Color fundColor;
   final String? accountName;
-  final bool showTime;
+  final bool dated;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    // 一行放不下从后面省：按天分了组的，几点最不要紧；没分组的，哪天比哪个账户要紧。
     final parts = <String>[
+      if (dated) Dates.whenLabel(tx.occurredAt),
       if (accountName != null) accountName!,
-      if (showTime) Dates.timeLabel(tx.occurredAt),
-      if (tx.source != 'manual') tx.sourceLabel,
+      if (!dated) Dates.timeLabel(tx.occurredAt),
     ];
     final style = theme.textTheme.bodySmall;
     // 一整段富文本、一个省略号：之前基金名和「账户 · 时间」是两个 Flexible，各占一半宽，

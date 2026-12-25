@@ -1,3 +1,4 @@
+import '../../capture/pipeline.dart' show kTransferNote;
 import '../api/api_client.dart';
 import '../local/local_store.dart';
 import '../local/outbox.dart';
@@ -23,6 +24,11 @@ class OutboxFailure {
 
   /// 原始请求体：用户想重记的话还能照着填回去。
   final Map<String, dynamic> payload;
+
+  /// 没收下的是新记的一笔就还原出来，能照着再记一次；是对已有一笔的改动、删除就没有（null）。
+  Transaction? get draft => payload['amountCents'] is num && payload['type'] is String && payload['id'] == null
+      ? Transaction.fromJson({...payload, 'id': clientId})
+      : null;
 
   factory OutboxFailure.fromJson(Map<String, dynamic> json) => OutboxFailure(
     clientId: jsonString(json['clientId']),
@@ -112,6 +118,13 @@ class TransactionsRepo {
   /// 旧名，保留给已经写好的调用方。
   Future<void> clearFailedItems() => clearFailed();
 
+  /// 重新记好了的那一条，从被拒记录里去掉。
+  Future<void> dropFailed(String clientId) async {
+    await loadFailed();
+    _failed.removeWhere((e) => e.clientId == clientId);
+    await _store?.write(failedKey, _failed.map((e) => e.toJson()).toList());
+  }
+
   /// 列表的第一页（没带游标的请求）落一份到本机，断网时拿它顶上：首页的「最近流水」「待确认」、
   /// 账单页的首屏离线也有东西看（标成 [TxPage.stale]）。只存第一页：翻页的内容多，也没人离线翻。
   /// 每种筛选条件各存一份（key 带查询串），换了服务器、登出时随本机缓存一起清。
@@ -145,21 +158,25 @@ class TransactionsRepo {
     return '$listCachePrefix${keys.map((k) => '$k=${query[k]}').join('&')}';
   }
 
-  Future<Transaction> get(String id) async =>
-      _parse(await _api.get('/transactions/$id'));
+  /// 带上它属于哪条周期账单（[Transaction.recurringId]）。
+  Future<Transaction> get(String id) async {
+    final res = await _api.get('/transactions/$id');
+    return _parse(res).copyWith(recurringId: jsonStringOrNull(res['recurringId']));
+  }
 
   /// 记一笔。断网时返回一条本地乐观流水（`pendingSync: true`）。
   ///
-  /// 服务端判定疑似重复时，返回的流水带 `serverDuplicate: true`（顶层
-  /// `duplicate` 标志），调用方据此只提示、不再弹通知。
+  /// 早就记过的带 [Transaction.sameAs]，替下了自动记的那一笔的带 [Transaction.replaced]，由页面说一声。
   Future<Transaction> create(TransactionDraft draft) async {
     try {
       final res = await _api.post('/transactions', draft.toJson());
       final tx = _parse(res);
       await _flushQuietly();
-      return jsonBool(res['duplicate'])
-          ? tx.copyWith(serverDuplicate: true)
-          : tx;
+      return tx.copyWith(
+        sameAs: TxRef.of(res['sameAs']),
+        replaced: TxRef.of(res['replaced']),
+        balanceHeld: jsonBool(res['balanceHeld']),
+      );
     } on ApiException catch (e) {
       if (!e.isNetwork) rethrow;
       // 超时 = 请求可能已经到服务端了：标成「发过一次」，之后要删得先确认，
@@ -184,9 +201,10 @@ class TransactionsRepo {
     Transaction? current,
   }) async {
     try {
-      final tx = _parse(await _api.patch('/transactions/$id', patch));
+      final res = await _api.patch('/transactions/$id', patch);
+      final tx = _parse(res);
       await _flushQuietly();
-      return tx;
+      return tx.copyWith(balanceHeld: jsonBool(res['balanceHeld']));
     } on ApiException catch (e) {
       if (!e.isNetwork) rethrow;
       await _enqueue(id, OutboxItem.opPatch, {...patch, 'id': id}, attempted: e.maybeSent);
@@ -194,15 +212,45 @@ class TransactionsRepo {
     }
   }
 
-  Future<void> delete(String id) async {
+  /// 删一笔。返回账户余额是不是没跟着动（见 [Transaction.balanceHeld]）。
+  Future<bool> delete(String id) async {
     try {
-      await _api.delete('/transactions/$id');
+      final res = await _api.delete('/transactions/$id');
       await _flushQuietly();
+      return jsonBool(res['balanceHeld']);
     } on ApiException catch (e) {
       if (!e.isNetwork) rethrow;
       await _enqueue(id, OutboxItem.opDelete, {'id': id}, attempted: e.maybeSent);
+      return false;
     }
   }
+
+  /// 删一笔，给回「撤销」要做的事：已经删到服务端的叫它恢复；断网排着队的，把队列退回删之前的样子。
+  Future<({Future<void> Function() undo, bool balanceHeld})> deleteWithUndo(String id) async {
+    final before = await _queued(id);
+    final held = await delete(id);
+    final queued = await _queued(id);
+    return (
+      balanceHeld: held,
+      undo: () async {
+        // 还没发出去的新账，删除时就地丢掉了：撤销就是把它放回队列。
+        if (queued == null && before?.op == OutboxItem.opCreate) return _outbox.enqueue(before!);
+        if (queued != null && await _outbox.undoDelete(id, before)) return;
+        await restore(id);
+      },
+    );
+  }
+
+  Future<OutboxItem?> _queued(String id) async {
+    for (final item in await _outbox.pending()) {
+      if (item.clientId == id) return item;
+    }
+    return null;
+  }
+
+  /// 恢复一笔已经删掉的流水（`POST /transactions/:id/restore`）。断网不排队，直接抛。
+  Future<Transaction> restore(String id) async =>
+      _parse(await _api.post('/transactions/$id/restore', null));
 
   Future<void> confirm(String id) async {
     try {
@@ -237,6 +285,34 @@ class TransactionsRepo {
     });
     return jsonInt(res[delete ? 'deleted' : 'updated']);
   }
+
+  /// 把待确认的一次全确认掉。拿不准的留下来让人看：没类别的、疑似转账的。
+  /// 断网直接抛（和 [bulk] 一样不排队）。
+  Future<({int confirmed, int left})> confirmAll() async {
+    final ids = <String>[];
+    var left = 0;
+    String? cursor;
+    do {
+      final query = const TxFilter(status: 'pending', limit: 200).toQuery();
+      if (cursor != null) query['cursor'] = cursor;
+      final page = TxPage.fromJson(await _api.get('/transactions', query: query));
+      for (final tx in page.items) {
+        needsLook(tx) ? left++ : ids.add(tx.id);
+      }
+      cursor = page.nextCursor;
+    } while (cursor != null && cursor.isNotEmpty);
+    for (var i = 0; i < ids.length; i += maxBulk) {
+      final end = i + maxBulk > ids.length ? ids.length : i + maxBulk;
+      await bulk(ids.sublist(i, end), patch: const {'status': 'confirmed'});
+    }
+    return (confirmed: ids.length, left: left);
+  }
+
+  /// 不能闭着眼确认的：收支没有类别、识别成了「疑似转账」、或者是周期账单按上一期估的金额。
+  static bool needsLook(Transaction tx) =>
+      tx.note == kTransferNote ||
+      tx.source == 'recurring' ||
+      (!tx.isTransfer && tx.categoryId == null);
 
   /// 自动记账被人工改正后，把样本送去训练全家共享的模型。
   Future<void> learn(List<Map<String, dynamic>> samples) async {

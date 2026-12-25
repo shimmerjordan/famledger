@@ -10,11 +10,15 @@ import '../../data/models/models.dart';
 import '../../data/repos/ai_repo.dart';
 import '../widgets/widgets.dart';
 import 'ai_controls.dart';
+import 'ai_report_page.dart';
 import 'message_bubble.dart';
 
-/// 问 AI：带上「哪个月」的上下文和账本数据，流式回答。
+/// 问 AI：带上「哪个月」的上下文和账本数据，流式回答。月报也从这里写。
 class AiChatPage extends ConsumerStatefulWidget {
-  const AiChatPage({super.key});
+  const AiChatPage({super.key, this.month});
+
+  /// `YYYY-MM`，从哪个月的页面进来就问哪个月；null = 当月。
+  final String? month;
 
   /// 空态里给的三个例子，照着改就知道能问什么。
   static const List<String> examples = [
@@ -32,7 +36,7 @@ class _AiChatPageState extends ConsumerState<AiChatPage> {
   final TextEditingController _input = TextEditingController();
   final ScrollController _scroll = ScrollController();
 
-  String _month = Dates.currentMonth();
+  late String _month = widget.month ?? Dates.currentMonth();
   String? _providerId;
   StreamSubscription<String>? _sub;
   String _streaming = '';
@@ -162,48 +166,41 @@ class _AiChatPageState extends ConsumerState<AiChatPage> {
       appBar: AppBar(
         title: const Text('问 AI'),
         actions: [
-          IconButton(
-            tooltip: '月报',
-            onPressed: () => context.push('/ai/report'),
-            icon: const Icon(Icons.article_outlined),
-          ),
-          if (hasContent)
+          // 还没聊起来时，写月报就在页面中间那排里。
+          if (hasContent) ...[
+            IconButton(
+              tooltip: '月报',
+              onPressed: () => context.push('/ai/report?month=$_month'),
+              icon: const Icon(Icons.article_outlined),
+            ),
             IconButton(
               tooltip: '新对话',
               onPressed: _clear,
               icon: const Icon(Icons.add_comment_outlined),
             ),
+          ],
         ],
       ),
       // 对话、输入栏、顶上的月份/渠道都限宽 880：网页上一行字拉到 1400 宽没法读。
-      body: Column(
-        children: [
-          ReadableBox(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: LedgerLayout.pagePadding,
-              ),
-              child: Row(
-                children: [
-                  AiMonthChip(month: _month, onChanged: _changeMonth),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: AiProviderChip(
-                      providerId: _providerId,
-                      onChanged: (id) => setState(() => _providerId = id),
-                    ),
+      body: !hasContent && (usableAiProviders(ref)?.isEmpty ?? false)
+          ? ListView(children: const [AiNoChannel()])
+          : Column(
+              children: [
+                ReadableBox(
+                  child: AiContextBar(
+                    month: _month,
+                    onMonth: _changeMonth,
+                    providerId: _providerId,
+                    onProvider: (id) => setState(() => _providerId = id),
                   ),
-                ],
-              ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: hasContent ? _list() : _empty(context),
+                ),
+                _composer(theme, ledger),
+              ],
             ),
-          ),
-          const Divider(height: 1),
-          Expanded(
-            child: hasContent ? _list() : _empty(context),
-          ),
-          _composer(theme, ledger),
-        ],
-      ),
     );
   }
 
@@ -242,8 +239,7 @@ class _AiChatPageState extends ConsumerState<AiChatPage> {
       EmptyState(
         icon: Icons.auto_awesome_outlined,
         title: '问点什么',
-        message: '它看得到${Dates.monthLabel(_month)}的收支、板块余额和预算，'
-            '可以让它帮你找花超的地方、解释某个数字，或者给下个月的建议。',
+        message: '它看得到${Dates.monthLabel(_month)}的收支、板块余额和预算。',
       ),
       Padding(
         padding: const EdgeInsets.symmetric(
@@ -254,6 +250,12 @@ class _AiChatPageState extends ConsumerState<AiChatPage> {
           spacing: 8,
           runSpacing: 8,
           children: [
+            ActionChip(
+              avatar: const Icon(Icons.article_outlined, size: 18),
+              label: Text('写一份${Dates.monthLabel(_month)}的月报'),
+              // 「写」走 extra 不进地址：刷新、转发这个地址都不该再花一次钱。
+              onPressed: () => context.push('/ai/report?month=$_month', extra: AiReportPage.write),
+            ),
             for (final example in AiChatPage.examples)
               ActionChip(
                 label: Text(example),

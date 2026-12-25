@@ -9,7 +9,7 @@ import '../assets/asset_providers.dart';
 import 'perk_actions.dart';
 import 'perk_providers.dart';
 
-/// 会员权益 tab「要处理」里的一条扣费线索（spec §5）：「腾讯视频：已看到 9/21 扣 ¥25.00 → 续到 10/20」，
+/// 会员权益 tab「待处理」里的一条扣费线索（spec §5）：「腾讯视频：已看到 9/21 扣 ¥25.00 → 续到 10/20」，
 /// 右边「续上」（只关联那笔流水、不另记账，能撤销）和 ✕「不是这笔」（记在本机，和「知道了」一样）。
 /// 点行本身打开那张卡。请求还在路上时「续上」转圈、再点不做事（和「续了」占同一个键）。
 ///
@@ -54,7 +54,7 @@ class ChargeHintTile extends ConsumerWidget {
           final stacked = box.maxWidth < 360 * scale;
           return ListTile(
             contentPadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-            leading: const Icon(Icons.receipt_long_outlined),
+            leading: const SizedBox(width: 40, child: Icon(Icons.receipt_long_outlined)),
             title: Text('${m.title}：${chargeHintLine(hint, perkToday(ref))}', key: ValueKey('charge-line-${m.id}')),
             subtitle: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,

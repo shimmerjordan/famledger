@@ -24,6 +24,7 @@ class LedgerData {
     this.benefits = const [],
     this.benefitEvents = const [],
     this.debts = const [],
+    this.recurring = const [],
     this.seq = 0,
     this.index,
   });
@@ -42,8 +43,15 @@ class LedgerData {
   final List<BenefitEvent> benefitEvents;
   final List<Debt> debts;
 
+  /// 周期账单（到日子服务端自己记的那些），启用的在前、按下一次的日子排。
+  final List<Recurring> recurring;
+
   /// 已同步到的全局序号。
   final int seq;
+
+  /// 主数据一次都没同步下来过（刚登录、或者换了设备又连不上）。这时候什么都是空的，但那不是「还没有」。
+  /// 同步过的家庭至少有自己这个成员。
+  bool get neverSynced => seq == 0 && members.isEmpty && categories.isEmpty && accounts.isEmpty && funds.isEmpty;
 
   /// 见类注释；null = 没建索引，查找走线性。
   final LedgerIndex? index;
@@ -82,6 +90,20 @@ class LedgerData {
   Membership? membership(String? id) => _get(index?.memberships, memberships, id, (e) => e.id);
   Benefit? benefit(String? id) => _get(index?.benefits, benefits, id, (e) => e.id);
   Debt? debt(String? id) => _find(debts, id, (e) => e.id);
+  Recurring? recurringOf(String? id) => _find(recurring, id, (e) => e.id);
+
+  /// 预算表里 [month]（`YYYY-MM` 或 `'*'`）那一行的金额；没有这行是 null。
+  int? budgetRow(String scope, String refId, String month) {
+    for (final b in budgets) {
+      if (b.scope == scope && b.refId == refId && b.month == month) return b.amountCents;
+    }
+    return null;
+  }
+
+  /// 每月默认的上限：预算表里 `'*'` 那行优先，没有再看板块自己填的月预算（和服务端同一个次序）。
+  int? monthlyBudgetOf(String scope, String refId) =>
+      budgetRow(scope, refId, Budget.everyMonth) ??
+      (scope == Budget.scopeFund ? fund(refId)?.monthlyBudgetCents : null);
 
   /// 基金在 12 色盘里的位置（没设颜色时按顺序取色）。
   int fundIndex(String id) => index?.fundOrder[id] ?? funds.indexWhere((f) => f.id == id);
@@ -163,7 +185,7 @@ class LedgerIndex {
 
 /// 主数据缓存 + `GET /changes` 增量同步 + 各实体的增删改。
 ///
-/// 流水不在这里缓存（可能很多），只缓存成员/账户/基金/类别/规则/预算/物品/持仓，
+/// 流水不在这里缓存（可能很多），只缓存成员/账户/基金/类别/规则/预算/物品/持仓/债务/周期账单，
 /// 以及会员权益的平台/会员/权益/打卡事件。
 class LedgerRepo {
   LedgerRepo({required ApiClient api, required LocalStore store})
@@ -190,6 +212,7 @@ class LedgerRepo {
   List<Benefit> benefits = [];
   List<BenefitEvent> benefitEvents = [];
   List<Debt> debts = [];
+  List<Recurring> recurring = [];
   int seq = 0;
 
   /// 任何一次本地数据变化都会打一下（UI 重新取 [snapshot]）。
@@ -209,6 +232,7 @@ class LedgerRepo {
     benefits: List.unmodifiable(benefits),
     benefitEvents: List.unmodifiable(benefitEvents),
     debts: List.unmodifiable(debts),
+    recurring: List.unmodifiable(recurring),
     seq: seq,
     index: LedgerIndex.of(
       funds: funds,
@@ -238,6 +262,7 @@ class LedgerRepo {
     benefits = jsonList(cached['benefits'], Benefit.fromJson);
     benefitEvents = jsonList(cached['benefit_events'], BenefitEvent.fromJson);
     debts = jsonList(cached['debts'], Debt.fromJson);
+    recurring = jsonList(cached['recurring'], Recurring.fromJson);
     // 老版本不认识的表，服务端早就把它们的行发过、游标也走过去了，接着拉永远补不回来。
     final missesTables = _tablesAddedLater.any((key) => !cached.containsKey(key));
     seq = missesTables ? 0 : jsonInt(cached['seq']);
@@ -253,6 +278,7 @@ class LedgerRepo {
     'benefits',
     'benefit_events',
     'debts',
+    'recurring',
   ];
 
   /// 增量同步：`GET /changes?since=`，按 id 合并，软删的直接删掉。
@@ -274,6 +300,7 @@ class LedgerRepo {
       benefits = [];
       benefitEvents = [];
       debts = [];
+      recurring = [];
     }
     var more = true;
     var guard = 0;
@@ -295,6 +322,7 @@ class LedgerRepo {
       benefits = _merge(benefits, res['benefits'], Benefit.fromJson, (e) => e.id);
       benefitEvents = _merge(benefitEvents, res['benefit_events'], BenefitEvent.fromJson, (e) => e.id);
       debts = _merge(debts, res['debts'], Debt.fromJson, (e) => e.id);
+      recurring = _merge(recurring, res['recurring'], Recurring.fromJson, (e) => e.id);
       seq = jsonInt(res['next'], seq);
       more = jsonBool(res['more']);
     }
@@ -420,6 +448,12 @@ class LedgerRepo {
     return jsonList(res['items'], Budget.fromJson);
   }
 
+  /// `GET /budgets/suggestions`：按前三个月实际花的给每个板块、支出类别一个建议值（已取整，折基准币）。
+  Future<List<Budget>> budgetSuggestions(String month) async {
+    final res = await _api.get('/budgets/suggestions', query: {'month': month});
+    return jsonList(res['items'], Budget.fromJson);
+  }
+
   // —— 物品 / 持仓 ——
   // 增删改走 AssetsRepo / HoldingsRepo（接口不是纯 CRUD：卖出、加减仓、刷新行情），
   // 它们拿到服务端回的那一行后交给这里落本地，列表不用等下一次同步。
@@ -441,6 +475,11 @@ class LedgerRepo {
   Future<void> putDebt(Debt item) => _put(debts, item, (e) => e.id);
 
   Future<void> dropDebt(String id) => _drop(debts, id, (e) => e.id);
+
+  // 周期账单走 RecurringRepo（建一条可能连带把今天那期记上）。
+  Future<void> putRecurring(Recurring item) => _put(recurring, item, (e) => e.id);
+
+  Future<void> dropRecurring(String id) => _drop(recurring, id, (e) => e.id);
 
   // —— 会员权益 ——
   // 增删改走 PerksRepo（删除有级联、平台能合并），拿到服务端回的那一行后交给这里落本地。
@@ -615,6 +654,11 @@ class LedgerRepo {
     // 打卡事件新的在前（P3 的历史列表就这么画）。
     benefitEvents.sort((a, b) => b.occurredOn.compareTo(a.occurredOn));
     debts.sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    recurring.sort((a, b) {
+      if (a.enabled != b.enabled) return a.enabled ? -1 : 1;
+      final byDay = a.nextOn.compareTo(b.nextOn);
+      return byDay != 0 ? byDay : a.name.compareTo(b.name);
+    });
   }
 
   Future<void> _persist() async {
@@ -632,6 +676,7 @@ class LedgerRepo {
       'benefits': benefits.map((e) => e.toJson()).toList(),
       'benefit_events': benefitEvents.map((e) => e.toJson()).toList(),
       'debts': debts.map((e) => e.toJson()).toList(),
+      'recurring': recurring.map((e) => e.toJson()).toList(),
       'seq': seq,
     });
   }

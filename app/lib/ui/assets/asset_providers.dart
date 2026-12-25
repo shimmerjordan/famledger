@@ -4,7 +4,7 @@ import '../../app/providers.dart';
 import '../../data/repos/assets_repo.dart';
 import '../../data/repos/debts_repo.dart';
 import '../../data/repos/holdings_repo.dart';
-import '../transactions/tx_providers.dart';
+import '../transactions/tx_actions.dart';
 
 final assetsRepoProvider = Provider<AssetsRepo>(
   (ref) => AssetsRepo(
@@ -38,11 +38,7 @@ final assetClockProvider = Provider<DateTime Function()>((ref) => DateTime.now);
 final quoteRefreshProvider = StateProvider<QuoteRefresh?>((ref) => null);
 
 /// 「同时记一笔」会新建流水：统计、最近流水、账单列表都得重取。
-void refreshMoneyViews(WidgetRef ref) {
-  ref.invalidate(statsProvider);
-  ref.invalidate(recentTxProvider);
-  ref.invalidate(txListProvider);
-}
+void refreshMoneyViews(WidgetRef ref) => refreshTxViews(ProviderScope.containerOf(ref.context, listen: false));
 
 /// 物品、投资页下拉刷新（同步成功后）顺带刷资产页顶上的净资产：总览重取，家庭设置也重拉 ——
 /// 「实物计入净资产」的总开关不走 /changes，别的设备改了只能靠这一下。同步拉到新数据时总览

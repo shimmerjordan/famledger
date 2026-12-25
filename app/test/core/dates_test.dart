@@ -49,5 +49,23 @@ void main() {
       expect(Dates.dayLabel(now, now: now), '今天');
       expect(Dates.dayLabel(now.subtract(const Duration(days: 1)), now: now), '昨天');
     });
+
+    test('shortDay 不带周几，往年带年份；dayLabel 照旧带周几', () {
+      final now = DateTime(2026, 9, 12, 10);
+      expect(Dates.shortDay(DateTime(2026, 9, 12, 23, 59), now: now), '今天');
+      expect(Dates.shortDay(DateTime(2026, 9, 11, 0, 1), now: now), '昨天');
+      expect(Dates.shortDay(DateTime(2026, 9, 13), now: now), '明天');
+      expect(Dates.shortDay(DateTime(2026, 9, 4, 12, 9), now: now), '9月4日');
+      expect(Dates.shortDay(DateTime(2025, 12, 31), now: now), '2025年12月31日');
+      expect(Dates.dayLabel(DateTime(2026, 9, 4), now: now), '9月4日 周五');
+    });
+
+    test('whenLabel：今天的写几点，更早的写哪天', () {
+      final now = DateTime(2026, 9, 12, 10);
+      expect(Dates.whenLabel(DateTime(2026, 9, 12, 8, 5), now: now), '08:05');
+      expect(Dates.whenLabel(DateTime(2026, 9, 11, 23, 59), now: now), '昨天', reason: '不满一天也是昨天');
+      expect(Dates.whenLabel(DateTime(2026, 9, 1, 8, 5), now: now), '9月1日');
+      expect(Dates.whenLabel(DateTime(2025, 9, 12, 8, 5), now: now), '2025年9月12日');
+    });
   });
 }

@@ -234,7 +234,9 @@ void main() {
           isA<ApiException>()
               .having((e) => e.status, 'status', 0)
               .having((e) => e.code, 'code', 'network')
-              .having((e) => e.isNetwork, 'isNetwork', true),
+              .having((e) => e.isNetwork, 'isNetwork', true)
+              .having((e) => e.message, 'message', '连不上服务器')
+              .having((e) => '${e.details}', 'details', contains('connection refused')),
         ),
       );
     });

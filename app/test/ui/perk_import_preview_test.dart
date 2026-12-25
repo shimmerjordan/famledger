@@ -346,7 +346,7 @@ void main() {
     expect(find.text('还有 1 处要处理：「iPhone 16 Pro 256GB」缺价格'), findsOneWidget);
     await tapVisible(tester, tileOf('i1'));
     await tester.enterText(find.byKey(const ValueKey('node-money')), '8999');
-    expect(find.textContaining('这笔钱已经记过账就别选，免得记两遍'), findsOneWidget, reason: '找不到候选时选「同时记一笔」可能重复记账，先提醒（Review ⑮）');
+    expect(find.textContaining('已经记过这笔钱的，不会再记一遍'), findsOneWidget, reason: '没列出候选、又怕记两遍的人看得到：服务端先认账上那笔（Review ⑮）');
     await tester.tap(find.byKey(const ValueKey('node-link-record')));
     await tester.tap(find.text('好了'));
     await settle(tester);
@@ -355,6 +355,18 @@ void main() {
     expect((item['fields'] as Map)['priceCents'], 899900);
     expect(item['recordTransaction'], <String, dynamic>{});
     expect(item.containsKey('linkTransactionId'), isFalse);
+  });
+
+  testWidgets('选了「同时记一笔」、付款时其实已经记过：结果页说一声没有重复记', (tester) async {
+    final backend = previewBackend()..imports.paidAlready = true;
+    await openPreview(tester, backend, orderDraft());
+    await tapVisible(tester, tileOf('i1'));
+    await tester.tap(find.byKey(const ValueKey('node-link-record')));
+    await tester.tap(find.text('好了'));
+    await settle(tester);
+    await tapVisible(tester, find.byKey(const ValueKey('perk-import-submit')));
+    expect(find.text('1 笔支出之前已经在账上，没有重复记'), findsOneWidget);
+    expect(find.textContaining('同时记了'), findsNothing);
   });
 
   testWidgets('导入成功 → 结果页写新建了什么，「去看看」去会员权益的本期', (tester) async {

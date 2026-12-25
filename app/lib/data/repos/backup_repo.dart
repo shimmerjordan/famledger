@@ -177,8 +177,8 @@ final backupConfigProvider = FutureProvider<BackupConfig>(
   (ref) => ref.watch(backupRepoProvider).config(),
 );
 
-/// 远端已有的备份文件。
-final backupListProvider = FutureProvider<List<BackupItem>>(
+/// 网盘上已有的备份文件；离开备份页就丢，下次进来重新列。
+final backupListProvider = FutureProvider.autoDispose<List<BackupItem>>(
   (ref) => ref.watch(backupRepoProvider).list(),
 );
 

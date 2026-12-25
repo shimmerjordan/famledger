@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import '../capture/capture_types.dart';
+import '../capture/merchant_memory.dart';
 import '../capture/parser.dart';
 import '../capture/pipeline.dart';
 import '../data/api/api_client.dart';
@@ -11,6 +13,7 @@ import '../data/local/local_store.dart';
 import '../data/local/secure_store.dart';
 import '../data/models/models.dart';
 import '../data/repos/ledger_repo.dart';
+import '../data/repos/merchants_repo.dart';
 import '../data/repos/session_repo.dart';
 import '../data/repos/settings_repo.dart';
 import 'capture_adapters.dart';
@@ -74,8 +77,10 @@ class CaptureRuntime {
   ///
   /// 刚记下时一律「正确 / 修改… / 撤销」（自动入账的那笔点「正确」= 显式认可，也要学）；
   /// 用户操作过一次之后只剩「修改… / 撤销」，撤销掉的什么都不剩。
-  static List<String> actionsFor(CaptureDecision? decision, {bool afterAction = false}) =>
+  /// 「疑似转账」（[draft] 的备注是 [kTransferNote]）没有「正确」：说不清对的是「转账」还是「花掉了」。
+  static List<String> actionsFor(CaptureDecision? decision, {CaptureDraft? draft, bool afterAction = false}) =>
       switch (decision) {
+        CaptureDecision.pending when draft?.note == kTransferNote => const ['edit', 'undo'],
         CaptureDecision.pending => const ['confirm', 'edit', 'undo'],
         CaptureDecision.recorded => afterAction ? const ['edit', 'undo'] : const ['confirm', 'edit', 'undo'],
         _ => const <String>[],
@@ -126,7 +131,9 @@ class CaptureRuntime {
         'body': outcome.body,
         if (outcome.captureId != null) 'captureId': outcome.captureId,
         if (record?.transactionId != null) 'transactionId': record!.transactionId,
-        'actions': outcome.captureId == null ? const <String>[] : actionsFor(record?.decision ?? outcome.decision),
+        'actions': outcome.captureId == null
+            ? const <String>[]
+            : actionsFor(record?.decision ?? outcome.decision, draft: record?.draft ?? outcome.draft),
       };
     } catch (e, st) {
       debugPrint('handleNotification failed: $e\n$st');
@@ -163,7 +170,7 @@ class CaptureRuntime {
       }
       final after = await _store.loadCapture(captureId);
       final decision = after?.decision;
-      final actions = after == null ? const <String>[] : actionsFor(decision, afterAction: true);
+      final actions = after == null ? const <String>[] : actionsFor(decision, draft: after.draft, afterAction: true);
       await _store.updateLog(
         captureId,
         (e) => e.copyWith(
@@ -463,12 +470,15 @@ class CaptureRuntime {
       await ledger.load();
       final settingsRepo = SettingsRepo(api: client, store: overlay);
       final settings = await settingsRepo.cached() ?? const Settings();
+      final merchantsRepo = MerchantsRepo(api: client, store: overlay);
       final next = _Assembly(
         session: session,
         client: client,
         ledger: ledger,
         settingsRepo: settingsRepo,
         settings: settings,
+        merchantsRepo: merchantsRepo,
+        memory: await merchantsRepo.cached() ?? MerchantMemory.empty,
       );
       _reset();
       _assembly = next;
@@ -510,6 +520,11 @@ class CaptureRuntime {
       } catch (_) {
         a.settings = await a.settingsRepo.cached() ?? a.settings;
       }
+      try {
+        a.memory = await a.merchantsRepo.fetch();
+      } catch (_) {
+        // 老服务端没有这个接口，或者离线：手上那份接着用
+      }
     }
 
     final snapshot = a.ledger.snapshot;
@@ -518,6 +533,7 @@ class CaptureRuntime {
       a.session.me.id,
       snapshot.seq,
       jsonEncode(a.settings.capture.toJson()),
+      a.memory.fingerprint,
       _modelStamp,
     ].join('|');
     if (a.pipeline == null || fingerprint != a.fingerprint) {
@@ -536,6 +552,7 @@ class CaptureRuntime {
         ledger: snapshot,
         settings: a.settings.capture,
         memberId: a.session.me.id,
+        memory: a.memory,
         now: _now,
       );
       a.fingerprint = fingerprint;
@@ -603,6 +620,8 @@ class _Assembly {
     required this.ledger,
     required this.settingsRepo,
     required this.settings,
+    required this.merchantsRepo,
+    required this.memory,
   });
 
   Session session;
@@ -610,6 +629,8 @@ class _Assembly {
   final LedgerRepo ledger;
   final SettingsRepo settingsRepo;
   Settings settings;
+  final MerchantsRepo merchantsRepo;
+  MerchantMemory memory;
   DateTime? lastSync;
   CapturePipeline? pipeline;
   String? fingerprint;

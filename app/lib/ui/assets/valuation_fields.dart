@@ -288,7 +288,8 @@ class ValuationFields extends StatelessWidget {
         tilePadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
         expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
         title: const Text('估值'),
-        subtitle: Text(headline, key: const ValueKey('valuation-preview')),
+        // 折着时 ExpansionTile 会把标题的颜色也套给副标题：明着写（同 MoreSection）。
+        subtitle: Text(headline, key: const ValueKey('valuation-preview'), style: theme.textTheme.bodySmall),
         children: [
           PickerField(
             label: '方式',

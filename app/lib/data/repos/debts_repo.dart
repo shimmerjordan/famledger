@@ -21,6 +21,7 @@ class DebtsRepo {
   final LedgerRepo _ledger;
 
   /// [accountId] 非空 = 钱经这个账户走：借款类记一笔转账，人情记一笔支出 / 收入（类别「人情」）。
+  /// [accountGuessed] = 它是表单替人猜的，没人点过：付款通知说的是别的账户时，服务端听通知的。
   /// [transactionId] 非空 = 起始那笔钱已经记过流水了（自动记账 / 导入的那笔）：借款类把它改成真账户和内部账户之间的
   /// 转账，账户不会扣两次；人情不动那笔，只当钱那边已经记过。和 [accountId] 二选一（都给服务端 400）。
   /// [settledCents]：记账前已经收回 / 还掉的部分，服务端同一个事务里按不记流水收回一次（不用建完再点「收回」）。
@@ -36,6 +37,7 @@ class DebtsRepo {
     String? memberId,
     String? note,
     String? accountId,
+    bool accountGuessed = false,
     String? transactionId,
     int? settledCents,
     String? currency,
@@ -54,7 +56,9 @@ class DebtsRepo {
     putIfNotNull(body, 'counted', counted);
     putIfNotNull(body, 'memberId', memberId);
     if (note != null && note.isNotEmpty) body['note'] = note;
-    if (accountId != null) body['recordTransaction'] = {'accountId': accountId};
+    if (accountId != null) {
+      body['recordTransaction'] = {'accountId': accountId, if (accountGuessed) 'accountGuessed': true};
+    }
     if (transactionId != null) body['recordTransaction'] = {'transactionId': transactionId};
     if (settledCents != null && settledCents > 0) body['settledCents'] = settledCents;
     putIfNotNull(body, 'clientId', clientId);
@@ -148,7 +152,7 @@ class DebtsRepo {
   }
 
   Future<Debt> _apply(Map<String, dynamic> res) async {
-    final debt = Debt.fromJson(unwrap(res, 'debt'));
+    final debt = Debt.fromJson({...unwrap(res, 'debt'), 'alreadyRecorded': res['alreadyRecorded']});
     await _ledger.putDebt(debt);
     await _syncQuietly();
     return debt;

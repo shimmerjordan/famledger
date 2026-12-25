@@ -36,6 +36,9 @@ class ImportFake {
   /// apply 时「同时记一笔」记了几笔（验「没有重复记账」）。
   int recordedTransactions = 0;
 
+  /// 为真时「同时记一笔」的那些钱付款时就在账上了：和服务端一样，认那笔、不新记。
+  bool paidAlready = false;
+
   /// 下一次导入回 400 这个错误体（{code, message, details}），用一次就恢复。
   Map<String, dynamic>? applyError;
 
@@ -219,12 +222,15 @@ class ImportFake {
       ids[b['key'] as String] = id;
       created['benefits'] = created['benefits']! + 1;
     }
+    var alreadyRecorded = 0;
     for (final i in list('items')) {
       if (i['action'] != 'create') continue;
       final f = i['fields'] as Map<String, dynamic>;
       final id = 'a-imp-${i['key']}';
-      final record = i['recordTransaction'] != null;
+      final asked = i['recordTransaction'] != null;
+      final record = asked && !paidAlready;
       if (record) recordedTransactions++;
+      if (asked && paidAlready) alreadyRecorded++;
       backend.assets[id] = assetJson(
         id,
         name: f['name'] as String,
@@ -243,7 +249,14 @@ class ImportFake {
       created['items'] = created['items']! + 1;
       if (record) created['transactions'] = created['transactions']! + 1;
     }
-    return PerksFake.ok({'importId': body['importId'], 'created': created, 'updated': updated, 'autoMerged': <Object>[], 'ids': ids});
+    return PerksFake.ok({
+      'importId': body['importId'],
+      'created': created,
+      'updated': updated,
+      'autoMerged': <Object>[],
+      'ids': ids,
+      if (alreadyRecorded > 0) 'alreadyRecorded': alreadyRecorded,
+    });
   }
 
   http.Response _undo(String importId, AssetsBackend backend) {

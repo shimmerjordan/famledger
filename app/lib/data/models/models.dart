@@ -24,6 +24,7 @@ export 'perk_groups.dart';
 export 'perk_import.dart';
 export 'perk_math.dart';
 export 'perks.dart';
+export 'recurring.dart';
 export 'rule.dart';
 export 'settings.dart';
 export 'stats.dart';

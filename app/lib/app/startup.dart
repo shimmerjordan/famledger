@@ -4,13 +4,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../capture/pipeline.dart' show CaptureOutcome;
+import '../core/dates.dart';
+import '../data/repos/backup_repo.dart' show backupStatusProvider;
 import '../platform/capture_providers.dart';
 import '../platform/perk_reminders.dart';
 import '../platform/share_import.dart';
+import '../ui/assets/asset_providers.dart' show assetClockProvider;
+import '../ui/home/home_page.dart' show homeMonthProvider;
+import '../ui/transactions/tx_actions.dart';
 import '../ui/widgets/widgets.dart';
+import 'providers.dart';
 import 'router.dart';
 
-/// 外壳挂上时，把两条「没人拉一下就不会活」的平台接线接通：
+/// 外壳挂上时，把几条「没人拉一下就不会活」的接线接通：
 ///
 /// - [capturePlatformProvider]：读一次就够 —— 它在构造时注册 MethodChannel 处理器，
 ///   原生的 `onOpenCapture(captureId)` 从此由 Dart 接手（查本地捕获记录 →
@@ -22,6 +28,9 @@ import 'router.dart';
 /// - [perkReminderControllerProvider]：会员提醒（spec §5「Android 通知」）。挂上时 `start()`：初始化通知插件，
 ///   冷启动是点通知进来的就跳到会员权益 tab，然后排一次；回到前台 `request()` 重排（防抖 2 秒）；卸掉时收起
 ///   还没到点的防抖。数据变了的重排由 provider 自己听 ledger。
+/// - 离线时记下的账：打开应用、回到前台都自动补发一次，不用等下一次记账或去「服务器与账号」里点。
+/// - 离开这段时间里家里别人记的、自动记账和周期账单进来的：回到前台自己取下来，不用下拉。
+/// - 通知使用权：回到前台再查一次。系统更新、清理软件都可能把它关掉，首页和「我的」要说得出来。
 ///
 /// 两个服务在没有原生通道的平台（Web、桌面、测试）都自己吞 `MissingPluginException`
 /// 且一次 `invokeMethod` 都不发，这里不再判平台（通知调度器同样：插件初始化失败就当不支持）。
@@ -39,6 +48,9 @@ class _StartupWiringState extends ConsumerState<StartupWiring> with WidgetsBindi
   StreamSubscription<CaptureOutcome>? _outcomes;
   late final PerkReminderController _reminders;
 
+  /// 上次在前台时的「本月」。
+  late String _month;
+
   @override
   void initState() {
     super.initState();
@@ -51,13 +63,59 @@ class _StartupWiringState extends ConsumerState<StartupWiring> with WidgetsBindi
 
     _reminders = ref.read(perkReminderControllerProvider);
     unawaited(_reminders.start());
+    _month = _currentMonth();
+    unawaited(_sendQueued());
     WidgetsBinding.instance.addObserver(this);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
     // 回到前台：可能已经过了一天（窗口要往后挪），也可能别的设备改过数据。
-    if (state == AppLifecycleState.resumed) _reminders.request();
+    _reminders.request();
+    ref.invalidate(listenerEnabledProvider);
+    _followMonth();
+    unawaited(_catchUp());
+  }
+
+  String _currentMonth() => Dates.monthKey(ref.read(assetClockProvider)());
+
+  /// 跨月了：首页还停在那时的「本月」就跟过来；人自己翻到别的月份的不动。
+  void _followMonth() {
+    final now = _currentMonth();
+    if (now == _month) return;
+    final shown = ref.read(homeMonthProvider.notifier);
+    if (shown.state == _month) shown.state = now;
+    _month = now;
+  }
+
+  /// 先补发离线时记的，再增量同步，然后屏上从流水算出来的都重取。还是连不上就接着看手上的，不打扰人。
+  Future<void> _catchUp() async {
+    final container = ProviderScope.containerOf(context, listen: false);
+    try {
+      await container.read(transactionsRepoProvider).flushOutbox();
+      await container.read(ledgerProvider.notifier).sync();
+    } catch (_) {
+      return;
+    }
+    if (!mounted) return;
+    refreshTxLists(container);
+    container.invalidate(backupStatusProvider);
+  }
+
+  /// 补发离线时没发出去的操作；发出去了哪怕一条，流水和统计就都要重取。还是连不上就等下次。
+  Future<void> _sendQueued() async {
+    try {
+      final repo = ref.read(transactionsRepoProvider);
+      final before = await repo.pendingCount();
+      if (before == 0) return;
+      await repo.flushOutbox();
+      final left = await repo.pendingCount();
+      if (!mounted || left >= before) return;
+      refreshTxLists(ProviderScope.containerOf(context, listen: false));
+    } catch (_) {
+      // 补发失败不打扰人：没发出去的都还在队列里。
+    }
   }
 
   @override

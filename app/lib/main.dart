@@ -49,6 +49,7 @@ class FamLedgerApp extends ConsumerWidget {
     darkTheme: darkTheme,
     themeMode: ref.watch(themeModeProvider),
     routerConfig: ref.watch(routerProvider),
+    builder: (_, child) => SnackBarBounds(child: child!),
     locale: const Locale('zh', 'CN'),
     supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
     localizationsDelegates: const [

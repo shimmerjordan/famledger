@@ -4,9 +4,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../../app/providers.dart';
 import '../../data/repos/import_repo.dart';
-import '../transactions/tx_providers.dart';
+import '../transactions/tx_actions.dart';
 
 class PickedImportFile {
   const PickedImportFile({required this.name, required this.bytes});
@@ -17,7 +16,8 @@ class PickedImportFile {
 
 typedef ImportFilePicker = Future<PickedImportFile?> Function();
 
-const List<String> kImportExtensions = ['csv', 'xlsx'];
+/// zip = 支付宝、微信发到邮箱的那个压缩包，不用先解压。
+const List<String> kImportExtensions = ['csv', 'xlsx', 'zip'];
 
 /// 网页上拿不到路径，只能要字节。
 final importFilePickerProvider = Provider<ImportFilePicker>(
@@ -49,9 +49,4 @@ final pendingImportPreviewProvider = StateProvider.autoDispose<ImportPreview?>(
   (ref) => null,
 );
 
-void refreshAfterImport(WidgetRef ref) {
-  ref.invalidate(txListProvider);
-  ref.invalidate(recentTxProvider);
-  ref.invalidate(pendingTxProvider);
-  ref.invalidate(statsProvider);
-}
+void refreshAfterImport(WidgetRef ref) => refreshTxViews(ProviderScope.containerOf(ref.context, listen: false));

@@ -12,12 +12,13 @@ import '../../data/repos/ledger_repo.dart';
 import '../add_tx/account_picker.dart';
 import '../add_tx/picker_field.dart';
 import '../assets/asset_providers.dart';
-import '../analysis/month_picker.dart';
 import '../widgets/widgets.dart';
 import 'fund_providers.dart';
 import 'fund_template_sheet.dart';
 
-/// 新建 / 编辑基金。新建时可以先挑个模板（名字、图标、颜色、说明都带好）。
+/// 新建 / 编辑板块。新建时可以先挑个模板（名字、图标、颜色、说明都带好）。
+///
+/// 平时只要名字和类型，加一个月预算、一个每月固定进账的开关；其余都在「更多」里。
 class FundFormPage extends ConsumerStatefulWidget {
   const FundFormPage({super.key, this.id});
 
@@ -65,6 +66,9 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
   String? _incomeCategoryId;
   bool _isDefault = false;
   bool _archived = false;
+
+  /// 本来就有目标金额：不管什么类型都摆在外面。
+  bool _hadTarget = false;
   bool _bound = false;
   bool _busy = false;
   String? _error;
@@ -103,20 +107,17 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
   }
 
   /// 编辑时把已有基金灌进表单（只灌一次）。
-  void _bind(Fund fund) {
+  void _bind(Fund fund, LedgerData ledger) {
     if (_bound) return;
     _bound = true;
+    String input(int? cents) => cents == null ? '' : Money.input(cents);
     _name.text = fund.name;
     _description.text = fund.description ?? '';
-    _target.text = fund.targetCents == null
-        ? ''
-        : Money.plain(fund.targetCents!);
-    _budget.text = fund.monthlyBudgetCents == null
-        ? ''
-        : Money.plain(fund.monthlyBudgetCents!);
-    _monthlyIncome.text = fund.monthlyIncomeCents == null
-        ? ''
-        : Money.plain(fund.monthlyIncomeCents!);
+    _target.text = input(fund.targetCents);
+    _hadTarget = fund.targetCents != null;
+    // 预算页定过的话以那边为准，填的是真正生效的那个数。
+    _budget.text = input(ledger.monthlyBudgetOf(Budget.scopeFund, fund.id));
+    _monthlyIncome.text = input(fund.monthlyIncomeCents);
     _incomeStartMonth = fund.incomeStartMonth ?? Dates.currentMonth();
     _incomeOn = fund.hasMonthlyIncome;
     _incomeDay = fund.incomeDay ?? 10;
@@ -191,10 +192,16 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
     });
     try {
       final repo = ref.read(ledgerRepoProvider);
-      if (widget.id == null) {
+      final ledger = ref.read(ledgerProvider).valueOrNull;
+      final id = widget.id;
+      if (id == null) {
         await repo.createFund(body);
       } else {
-        await repo.updateFund(widget.id!, body);
+        await repo.updateFund(id, body);
+        // 预算页定过每月上限的话，那一行压着板块自己的数：不去掉，在这里改了等于没改。
+        if (ledger?.budgetRow(Budget.scopeFund, id, Budget.everyMonth) != null) {
+          await repo.setBudget(scope: Budget.scopeFund, refId: id, month: Budget.everyMonth, amountCents: null);
+        }
       }
       ref.invalidate(ledgerProvider);
       // 开着每月进账时服务端当场补记了该记的月份：账单、首页、净资产都要重取。
@@ -222,7 +229,7 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
     final ledger = ref.watch(ledgerProvider).valueOrNull;
     final editing = widget.id != null;
     final fund = editing ? ledger?.fund(widget.id) : null;
-    if (fund != null) _bind(fund);
+    if (fund != null) _bind(fund, ledger!);
 
     if (editing && ledger == null) {
       return Scaffold(
@@ -238,6 +245,21 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
     }
 
     final palette = LedgerColors.of(context).fundPalette;
+    final symbol = Money.symbolFor(ref.watch(baseCurrencyProvider));
+    // 攒钱用的才谈得上目标；平时花的板块把它收进「更多」。只看类型和原来有没有，不看正在打的字，免得输着输着跳位置。
+    final targetUpFront = Fund.savingKinds.contains(_kind) || _hadTarget;
+    final target = PickerField(
+      label: '目标金额',
+      trailing: Text('攒够就算达成', style: theme.textTheme.bodySmall),
+      child: TextField(
+        controller: _target,
+        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+        decoration: InputDecoration(prefixText: '$symbol ', hintText: '例如 50000'),
+      ),
+    );
+    // 当月在预算页单独定过的，这个月先按那个数：填在这儿的要下个月才看得出来。
+    final month = Dates.currentMonth();
+    final monthRow = editing ? ledger?.budgetRow(Budget.scopeFund, widget.id!, month) : null;
     return Scaffold(
       appBar: AppBar(
         title: Text(editing ? '编辑板块' : '新建板块'),
@@ -246,7 +268,7 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
             TextButton(onPressed: _pickTemplate, child: const Text('用模板')),
         ],
       ),
-      // 宽屏两列：左边名字、类型、颜色、图标，右边目标、预算、说明和开关。
+      // 宽屏两列：左边是要填的，右边是进账开关和「更多」。
       body: FormColumns(
         main: [
           PickerField(
@@ -272,62 +294,26 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
               ],
             ),
           ),
-          PickerField(
-            label: '颜色',
-            child: Wrap(
-              spacing: 10,
-              runSpacing: 10,
-              children: [
-                for (final color in palette)
-                  _Swatch(
-                    color: color,
-                    selected: hexColor(_color) == color,
-                    onTap: () => setState(() => _color = colorHex(color)),
-                  ),
-              ],
-            ),
-          ),
-          PickerField(
-            label: '图标',
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final name in _icons)
-                  _IconChoice(
-                    name: name,
-                    selected: _icon == name,
-                    color: hexColor(_color) ?? theme.colorScheme.primary,
-                    onTap: () => setState(() => _icon = name),
-                  ),
-              ],
-            ),
-          ),
-        ],
-        side: [
-          PickerField(
-            label: '目标金额（选填）',
-            trailing: Text('攒够就算达成', style: theme.textTheme.bodySmall),
-            child: TextField(
-              controller: _target,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              decoration: InputDecoration(prefixText: '${Money.symbolFor(ref.watch(baseCurrencyProvider))} ', hintText: '例如 50000'),
-            ),
-          ),
+          if (targetUpFront) target,
           PickerField(
             label: '月预算（选填）',
             trailing: Text('超了会在首页提醒', style: theme.textTheme.bodySmall),
             child: TextField(
+              key: const ValueKey('fund-budget'),
               controller: _budget,
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               decoration: InputDecoration(
-                prefixText: '${Money.symbolFor(ref.watch(baseCurrencyProvider))} ',
+                prefixText: '$symbol ',
                 hintText: '例如 3000',
-                helperText: '「我的 › 预算」里给某个月单独设过的，那个月以那边为准',
+                helperText: monthRow == null
+                    ? null
+                    : '${Dates.monthLabel(month)}单独定过 ${Money.format(monthRow, currency: ref.watch(baseCurrencyProvider))}，这个月先按它',
                 helperMaxLines: 2,
               ),
             ),
           ),
+        ],
+        side: [
           const SizedBox(height: LedgerLayout.itemGap),
           SwitchListTile(
             key: const ValueKey('fund-income-switch'),
@@ -337,28 +323,76 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
             subtitle: const Text('比如工资：每月到账那天自动记一笔收入'),
           ),
           if (_incomeOn) ..._incomeFields(theme, ledger),
-          PickerField(
-            label: '说明（选填）',
-            child: TextField(
-              controller: _description,
-              maxLines: 2,
-              decoration: const InputDecoration(hintText: '这个板块管哪些钱'),
-            ),
+          const SizedBox(height: 8),
+          MoreSection(
+            key: const ValueKey('fund-more'),
+            summary: [
+              if (!targetUpFront) '目标',
+              '颜色',
+              '图标',
+              '说明',
+              '默认板块',
+              if (editing) '归档',
+            ].join('、'),
+            initiallyExpanded: formIsTwoColumn(context) || _archived,
+            children: [
+              if (!targetUpFront) target,
+              PickerField(
+                label: '颜色',
+                topGap: targetUpFront ? 8 : LedgerLayout.groupGap,
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    for (final color in palette)
+                      _Swatch(
+                        color: color,
+                        selected: hexColor(_color) == color,
+                        onTap: () => setState(() => _color = colorHex(color)),
+                      ),
+                  ],
+                ),
+              ),
+              PickerField(
+                label: '图标',
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final name in _icons)
+                      _IconChoice(
+                        name: name,
+                        selected: _icon == name,
+                        color: hexColor(_color) ?? theme.colorScheme.primary,
+                        onTap: () => setState(() => _icon = name),
+                      ),
+                  ],
+                ),
+              ),
+              PickerField(
+                label: '说明',
+                child: TextField(
+                  controller: _description,
+                  maxLines: 2,
+                  decoration: const InputDecoration(hintText: '这个板块管哪些钱'),
+                ),
+              ),
+              const SizedBox(height: LedgerLayout.itemGap),
+              SwitchListTile(
+                value: _isDefault,
+                onChanged: (v) => setState(() => _isDefault = v),
+                title: const Text('设为默认板块'),
+                subtitle: const Text('自动记账认不出归属时就放这里'),
+              ),
+              if (editing)
+                SwitchListTile(
+                  value: _archived,
+                  onChanged: (v) => setState(() => _archived = v),
+                  title: const Text('归档'),
+                  subtitle: const Text('不再出现在选择列表里，历史流水还在'),
+                ),
+            ],
           ),
-          const SizedBox(height: LedgerLayout.itemGap),
-          SwitchListTile(
-            value: _isDefault,
-            onChanged: (v) => setState(() => _isDefault = v),
-            title: const Text('设为默认板块'),
-            subtitle: const Text('自动记账认不出归属时就放这里'),
-          ),
-          if (editing)
-            SwitchListTile(
-              value: _archived,
-              onChanged: (v) => setState(() => _archived = v),
-              title: const Text('归档'),
-              subtitle: const Text('不再出现在选择列表里，历史流水还在'),
-            ),
         ],
         bottom: [
           if (_error != null)
@@ -396,7 +430,7 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
     );
   }
 
-  /// 每月固定进账的几栏：多少、几号、进哪个账户、记成什么、从哪个月起，外加一句提醒别再手记。
+  /// 每月固定进账的几栏：多少、几号、进哪个账户、记成什么、从哪个月起，外加一句说明不用再手记。
   List<Widget> _incomeFields(ThemeData theme, LedgerData? ledger) {
     final accounts = ledger?.activeAccounts ?? const <Account>[];
     final account = ledger?.account(_incomeAccountId);
@@ -448,16 +482,21 @@ class _FundFormPageState extends ConsumerState<FundFormPage> {
       PickerField(
         label: '从哪个月起',
         trailing: Text('选以前的月份会补记，最多 24 个月', style: theme.textTheme.bodySmall),
-        child: MonthPicker(
-          month: _incomeStartMonth,
-          onChanged: (m) => setState(() => _incomeStartMonth = m),
+        // 箭头按钮自带 12 的内边距，往左让一让，箭头才和上面的字对齐。
+        contentPadding: const EdgeInsets.only(left: 4),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: MonthSwitcher(
+            month: _incomeStartMonth,
+            onChanged: (m) => setState(() => _incomeStartMonth = m),
+          ),
         ),
       ),
       Padding(
         padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 8, LedgerLayout.pagePadding, 0),
         child: Text(
-          '记的是真流水：账户余额、这个板块、本月收入都会涨，账单里能改能删。'
-          '开了就别再手记这份工资，不然会记重；改金额只影响以后的月份。',
+          '记的是真流水：账户余额、这个板块、本月收入都会涨（补记的以前几个月，不动已经填准的账户余额），账单里能改能删。'
+          '不用再手记这份工资，真到账的那笔来了会自动顶上。改金额只影响以后的月份。',
           key: const ValueKey('fund-income-note'),
           style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
         ),

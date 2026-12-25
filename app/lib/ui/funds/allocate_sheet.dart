@@ -8,8 +8,8 @@ import '../../core/money.dart';
 import '../../data/models/models.dart';
 import '../add_tx/fund_picker.dart';
 import '../add_tx/picker_field.dart';
+import '../assets/asset_providers.dart' show refreshMoneyViews;
 import '../assets/asset_widgets.dart' show DayButton, pickPastDay;
-import '../transactions/tx_providers.dart';
 import '../widgets/widgets.dart';
 
 /// 拨款：把钱从一个板块挪到另一个板块（账户不动）。能拨出去也能拨进来，能补记以前的日子，能选币种
@@ -91,9 +91,7 @@ class _AllocateSheetState extends ConsumerState<_AllocateSheet> {
               note: _note.text.trim().isEmpty ? null : _note.text.trim(),
             ),
           );
-      ref.invalidate(recentTxProvider);
-      ref.invalidate(txListProvider);
-      ref.invalidate(statsProvider);
+      refreshMoneyViews(ref);
       if (!mounted) return;
       // 断网时 create 不抛异常，只是先记在本地队列里 —— 不说一声就关掉弹层，
       // 用户会以为钱已经拨过去了。

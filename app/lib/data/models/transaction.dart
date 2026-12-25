@@ -35,7 +35,10 @@ class Transaction {
     this.seq,
     this.offBalance = false,
     this.pendingSync = false,
-    this.serverDuplicate = false,
+    this.sameAs,
+    this.replaced,
+    this.balanceHeld = false,
+    this.recurringId,
   });
 
   static const String typeExpense = 'expense';
@@ -108,10 +111,18 @@ class Transaction {
   /// 仅客户端：还在 outbox 里等着发给服务端。
   final bool pendingSync;
 
-  /// 仅本次响应：服务端判定这笔疑似重复（`POST /transactions` 顶层
-  /// `duplicate: true`）。不入 JSON —— 它是一次性的提示，不是行的属性；
-  /// 需要持久判断重复看 `status == 'duplicate'`。
-  final bool serverDuplicate;
+  /// 仅本次响应：这笔钱登记物品、借还的时候已经记过了，手记的这条标成重复、没有再算（`POST /transactions` 顶层
+  /// `sameAs`）。不入 JSON —— 它是一次性的提示，不是行的属性；需要持久判断重复看 `status == 'duplicate'`。
+  final TxRef? sameAs;
+
+  /// 仅本次响应：手记的这笔替下了自动记的那一笔 —— 周期账单到日子记的，或者付款时抓到的（顶层 `replaced`）。不入 JSON。
+  final TxRef? replaced;
+
+  /// 仅本次响应：账户余额是后来照实填过的，早把这笔旧账算在里面了，没再动它（顶层 `balanceHeld`）。不入 JSON。
+  final bool balanceHeld;
+
+  /// 仅本次响应：这笔属于哪条周期账单（`GET /transactions/:id` 顶层 `recurringId`）。不入 JSON。
+  final String? recurringId;
 
   bool get isExpense => type == typeExpense;
   bool get isIncome => type == typeIncome;
@@ -224,7 +235,10 @@ class Transaction {
     DateTime? deletedAt,
     bool? offBalance,
     bool? pendingSync,
-    bool? serverDuplicate,
+    TxRef? sameAs,
+    TxRef? replaced,
+    bool? balanceHeld,
+    String? recurringId,
   }) => Transaction(
     id: id ?? this.id,
     clientId: clientId,
@@ -257,8 +271,35 @@ class Transaction {
     seq: seq,
     offBalance: offBalance ?? this.offBalance,
     pendingSync: pendingSync ?? this.pendingSync,
-    serverDuplicate: serverDuplicate ?? this.serverDuplicate,
+    sameAs: sameAs ?? this.sameAs,
+    replaced: replaced ?? this.replaced,
+    balanceHeld: balanceHeld ?? this.balanceHeld,
+    recurringId: recurringId ?? this.recurringId,
   );
+}
+
+/// 回应里提到的另一笔：被替下的（[Transaction.replaced]）、早就记过的（[Transaction.sameAs]）。
+class TxRef {
+  const TxRef({required this.id, this.recurringId, this.name = ''});
+
+  final String id;
+
+  /// 它是哪条周期账单记的；不是就没有。
+  final String? recurringId;
+
+  /// 周期账单、物品的名字（「房贷」「洗衣机」），或者商户。
+  final String name;
+
+  static TxRef? of(Object? raw) {
+    final json = jsonMap(raw);
+    final id = jsonStringOrNull(json['id']);
+    if (id == null) return null;
+    return TxRef(
+      id: id,
+      recurringId: jsonStringOrNull(json['recurringId']),
+      name: jsonString(json['name']),
+    );
+  }
 }
 
 /// 记一笔的请求体（`POST /transactions`，带 clientId 幂等）。
@@ -287,6 +328,8 @@ class TransactionDraft {
     this.sourceApp,
     this.captureId,
     this.offBalance = false,
+    this.accountGuessed = false,
+    this.toAccountGuessed = false,
   });
 
   final String clientId;
@@ -317,6 +360,11 @@ class TransactionDraft {
   /// 不计入账户余额（见 [Transaction.offBalance]）；只在为真时写进请求体。
   final bool offBalance;
 
+  /// 账户（转账是转出、转入那边各说各的）是替人猜的，没人点过；只在为真时写进请求体。
+  /// 付款通知说的是别的账户时，服务端就知道该听通知的，还认得出是同一笔。
+  final bool accountGuessed;
+  final bool toAccountGuessed;
+
   Map<String, dynamic> toJson() {
     final json = <String, dynamic>{
       'clientId': clientId,
@@ -344,6 +392,8 @@ class TransactionDraft {
     putIfNotNull(json, 'captureId', captureId);
     json['tags'] = tags;
     if (offBalance) json['offBalance'] = true;
+    if (accountGuessed) json['accountGuessed'] = true;
+    if (toAccountGuessed) json['toAccountGuessed'] = true;
     return json;
   }
 
@@ -371,6 +421,8 @@ class TransactionDraft {
     sourceApp: jsonStringOrNull(json['sourceApp']),
     captureId: jsonStringOrNull(json['captureId']),
     offBalance: jsonBool(json['offBalance']),
+    accountGuessed: jsonBool(json['accountGuessed']),
+    toAccountGuessed: jsonBool(json['toAccountGuessed']),
   );
 
   /// 离线记账时先给 UI 一条「本地存在」的流水，id 借用 clientId。

@@ -1,3 +1,4 @@
+import 'package:famledger/core/dates.dart';
 import 'package:famledger/data/models/models.dart';
 import 'package:famledger/ui/assets/invest_tab.dart' show holdingSubtitle;
 import 'package:flutter/material.dart';
@@ -45,10 +46,10 @@ void main() {
       expect(find.text('¥112,366.16'), findsOneWidget);
     });
 
-    testWidgets('只有定期活期、没有基金股票：不出「刷新行情」和今日涨跌', (tester) async {
+    testWidgets('只有定期活期、没有基金股票：不出刷新行情的按钮，也不写今日涨跌', (tester) async {
       await pumpAssetsAt(tester, bootAssets(AssetsBackend(holdings: mixed().sublist(1))), '/assets?tab=invest');
-      expect(find.text('刷新行情'), findsNothing);
-      expect(find.textContaining('今日涨跌'), findsNothing);
+      expect(find.byTooltip('刷新行情'), findsNothing);
+      expect(find.textContaining('今日'), findsNothing);
     });
   });
 
@@ -57,12 +58,16 @@ void main() {
       final backend = AssetsBackend();
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/holdings/new');
 
+      // 第一笔理财：品类一上来就摊开；挑完收起来，说明留在下面。
       await tapVisible(tester, find.byKey(const ValueKey('holding-kind-fixed')));
+      expect(find.byKey(const ValueKey('holding-kind-fixed')), findsNothing);
+      expect(rowText(tester, 'holding-kind'), '品类 定期存款');
       expect(find.text(Holding.kindHints[Holding.kindFixed]!), findsOneWidget);
       expect(find.byKey(const ValueKey('holding-code')), findsNothing, reason: '定期没有代码、份额、现价');
       expect(find.byKey(const ValueKey('holding-quantity')), findsNothing);
 
       await tester.enterText(find.byKey(const ValueKey('holding-name')), '招行三年定期');
+      await tapVisible(tester, find.byKey(const ValueKey('holding-more')));
       await tester.enterText(find.byKey(const ValueKey('holding-institution')), '招商银行');
       await tester.enterText(find.byKey(const ValueKey('holding-cost')), '50000');
       await tester.enterText(find.byKey(const ValueKey('holding-rate')), '2.75');
@@ -86,10 +91,10 @@ void main() {
       expect(body['priceSource'], 'manual');
     });
 
-    testWidgets('活期：本金 + 当前金额（选填）；结构性存款要两个年化、最高不能低于保底', (tester) async {
+    testWidgets('活期：填本金就行，当前金额和年化在「更多」里；结构性存款要两个年化、最高不能低于保底', (tester) async {
       final backend = AssetsBackend();
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/holdings/new');
-      await tapVisible(tester, find.byKey(const ValueKey('holding-kind-structured')));
+      await pickKind(tester, 'structured');
       await tester.enterText(find.byKey(const ValueKey('holding-name')), '结构性');
       await tester.enterText(find.byKey(const ValueKey('holding-cost')), '10000');
       await tester.enterText(find.byKey(const ValueKey('holding-rate')), '3');
@@ -99,9 +104,11 @@ void main() {
       await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
       expect(find.text('最高年化不能低于保底'), findsOneWidget);
 
-      await tapVisible(tester, find.byKey(const ValueKey('holding-kind-demand')));
+      await pickKind(tester, 'demand');
       expect(find.byKey(const ValueKey('holding-rate-max')), findsNothing);
       await tester.enterText(find.byKey(const ValueKey('holding-name')), '余额宝');
+      expect(find.byKey(const ValueKey('holding-value')), findsNothing);
+      await tapVisible(tester, find.byKey(const ValueKey('holding-more')));
       await tester.enterText(find.byKey(const ValueKey('holding-value')), '10023.5');
       await tester.enterText(find.byKey(const ValueKey('holding-rate')), '');
       await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
@@ -149,19 +156,34 @@ void main() {
       expect(find.text('全部 ¥10,200.00'), findsOneWidget);
     });
 
-    testWidgets('基金：多一个「分红」，只填金额，记一笔收入到选的账户', (tester) async {
+    testWidgets('活期：当前金额和更新日期只在抬头说一遍；一次没更新过的说清楚先按本金', (tester) async {
+      final backend = AssetsBackend(holdings: mixed());
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets/holdings/h6');
+      expect(find.text('¥10,100.00'), findsOneWidget);
+      expect(find.text(Dates.dayLabel(DateTime(2026, 9, 1))), findsOneWidget);
+
+      backend.holdings['h6']!
+        ..['valueCents'] = null
+        ..['valueOn'] = null;
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets/holdings/h6');
+      expect(find.text('没更新过，先按本金'), findsOneWidget);
+    });
+
+    testWidgets('基金：多一个「分红」，只填金额，记一笔收入到投资账户', (tester) async {
       final backend = AssetsBackend(holdings: mixed());
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/holdings/h1');
       await tapVisible(tester, find.widgetWithText(OutlinedButton, '分红'));
       expect(find.byKey(const ValueKey('trade-quantity')), findsNothing);
       expect(tester.widget<SwitchListTile>(find.byKey(const ValueKey('trade-record'))).value, isTrue);
       await tester.enterText(find.byKey(const ValueKey('trade-amount')), '12');
-      await tapVisible(tester, find.byKey(const ValueKey('trade-account-inv')));
+      // 分红多半落回投资账户，先替人选好收成一行。
+      expect(rowText(tester, 'trade-account'), '收款账户 证券户');
+      expect(find.byKey(const ValueKey('trade-account-bank')), findsNothing);
       await tapVisible(tester, find.descendant(of: find.byType(BottomSheet), matching: find.widgetWithText(FilledButton, '分红')));
       final body = backend.lastBody('POST', '/holdings/h1/trade');
       expect(body['side'], 'income');
       expect(body['amountCents'], 1200);
-      expect(body['recordTransaction'], {'accountId': 'inv'});
+      expect(body['recordTransaction'], {'accountId': 'inv', 'accountGuessed': true});
     });
   });
 
@@ -206,7 +228,7 @@ void main() {
 
       testWidgets('添加定期 @${size.width.toInt()}', (tester) async {
         await pumpAssetsAt(tester, bootAssets(AssetsBackend()), '/assets/holdings/new', size: size);
-        await tapVisible(tester, find.byKey(const ValueKey('holding-kind-structured')));
+        await pickKind(tester, 'structured');
         expect(tester.takeException(), isNull);
       });
 

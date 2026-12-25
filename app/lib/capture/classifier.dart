@@ -1,13 +1,19 @@
 import 'dart:math' as math;
 
 import 'capture_types.dart';
+import 'merchant_memory.dart';
 import 'naive_bayes.dart';
 import 'parser.dart';
 import 'seed_dataset.dart';
+import 'source_profiles.dart';
 
 /// 模型还太薄（单类 / 样本不足）却又必须给个答案时，置信度的上限。
 /// 低于默认阈值 0.75 → 一定进待确认，由用户来教。
 const double kThinModelConfidenceCap = 0.5;
+
+/// 模型猜类别，把握低于这条线就空着，等人来挑：那多半是错的（小馆 → 育儿），「全部确认」会原样记下。
+/// 和导账单同一条线（server/src/modules/imports.js 的 MIN_GUESS）。
+const double kMinGuess = 0.2;
 
 /// 可被分类到的候选项（类别或基金）。
 class ClassifierCandidate {
@@ -15,11 +21,18 @@ class ClassifierCandidate {
     required this.id,
     required this.name,
     this.aliases = const <String>[],
+    this.kind,
   });
 
   final String id;
   final String name;
   final List<String> aliases;
+
+  /// 支出的类别还是收入的类别（expense | income）；板块不分，是 null。
+  final String? kind;
+
+  /// [type] 这种流水能不能归到这里：支出只归支出的类别，收入只归收入的。
+  bool fits(String type) => kind == null || kind == type;
 
   /// 名称 + 别名，长的排前面，匹配时先长后短。
   List<String> get allNames =>
@@ -121,6 +134,7 @@ class ClassifyResult {
     this.categoryId,
     this.fundId,
     this.accountId,
+    this.accountGuessed = false,
     required this.confidence,
     required this.reason,
   });
@@ -128,6 +142,9 @@ class ClassifyResult {
   final String? categoryId;
   final String? fundId;
   final String? accountId;
+
+  /// 账户是照习惯、照哪个应用推的填的：通知里没写，也没有规则说过。
+  final bool accountGuessed;
   final double confidence;
 
   /// `rule:<id>` | `nb` | `ai` | `default`
@@ -144,12 +161,13 @@ class ClassifyResult {
         categoryId: categoryId ?? this.categoryId,
         fundId: fundId ?? this.fundId,
         accountId: accountId ?? this.accountId,
+        accountGuessed: accountId == null && accountGuessed,
         confidence: confidence ?? this.confidence,
         reason: reason ?? this.reason,
       );
 }
 
-/// 规则 → 朴素贝叶斯 → 默认值。
+/// 规则 → 商户记忆 → 朴素贝叶斯 → 默认值。
 class Classifier {
   Classifier({
     required this.categoryModel,
@@ -160,6 +178,7 @@ class Classifier {
     required this.accounts,
     this.defaultFundId,
     this.defaultAccountId,
+    this.memory,
   }) : rules = List<CaptureRule>.unmodifiable(
           <CaptureRule>[...rules]..sort((a, b) {
             final byPriority = b.priority.compareTo(a.priority);
@@ -178,6 +197,9 @@ class Classifier {
   final String? defaultFundId;
   final String? defaultAccountId;
 
+  /// 同一家店以前记在哪；没有（老服务端、还没拉到）就跳过这一步。
+  final MerchantMemory? memory;
+
   /// NB 特征：商户、方向、渠道、金额桶、小时、星期、成员。
   static List<String> featureExtras(ClassifyInput input) =>
       CaptureFeatures.of(input).extras;
@@ -192,7 +214,11 @@ class Classifier {
     return 'b4';
   }
 
+  /// 这个类别是另一边的：支出挂到「转账收入」、收入挂到「餐饮」。不认得的 id 不算。
+  bool isWrongSide(String? categoryId, String type) => categories.any((c) => c.id == categoryId && !c.fits(type));
+
   ClassifyResult classify(ClassifyInput input) {
+    final type = input.payment.type;
     String? categoryId;
     String? fundId;
     String? accountId;
@@ -207,7 +233,7 @@ class Classifier {
         continue;
       }
       ruleId ??= rule.id;
-      categoryId ??= rule.categoryId;
+      if (!isWrongSide(rule.categoryId, type)) categoryId ??= rule.categoryId;
       fundId ??= rule.fundId;
       accountId ??= rule.accountId;
     }
@@ -219,27 +245,49 @@ class Classifier {
     var categoryConfidence = categoryId == null ? 0.0 : 1.0;
     var fundConfidence = 1.0;
     var usedModel = false;
+    var usedMemory = false;
+
+    // 这家店以前一直记在哪：都一致就直接信；不一致的只当个参考，模型更有把握时让给模型。
+    final habit = _habit(input);
+    final trust = habit == null || !habit.stable ? MerchantMemory.unstableConfidence : MerchantMemory.stableConfidence;
 
     // 薄模型（单类 / 样本不足）的后验没有意义，宁可不分类让用户来确认，
     // 也不能让一个常量分类器把每一笔都「满信」塞进同一个类别/基金。
-    if (categoryId == null && categoryModel.isReliable) {
-      final preds = categoryModel.predict(tokens);
-      if (preds.isNotEmpty) {
-        categoryId = preds.first.label;
+    if (input.payment.direction == PayDirection.transfer) {
+      // 疑似转账等人来选转到哪，没有类别可猜。规则写了的照旧。
+      categoryConfidence = 1.0;
+    } else if (categoryId == null) {
+      final known = _known(habit?.categoryId, categories.where((c) => c.fits(type)));
+      final preds = [
+        if (categoryModel.isReliable)
+          for (final p in categoryModel.predict(tokens))
+            if (!isWrongSide(p.label, type)) p,
+      ];
+      if (known != null && (habit!.stable || preds.isEmpty || preds.first.p <= trust)) {
+        categoryId = known;
+        categoryConfidence = trust;
+        usedMemory = true;
+      } else if (preds.isNotEmpty) {
         categoryConfidence = preds.first.p;
-        usedModel = true;
+        if (preds.first.p >= kMinGuess) {
+          categoryId = preds.first.label;
+          usedModel = true;
+        }
       }
     }
     if (fundId == null) {
-      if (fundModel.isReliable) {
-        final preds = fundModel.predict(tokens);
-        if (preds.isNotEmpty) {
-          fundId = preds.first.label;
-          fundConfidence = preds.first.p;
-          usedModel = true;
-        } else {
-          fundId = defaultFundId;
-        }
+      final known = _known(habit?.fundId, funds);
+      final preds = fundModel.isReliable ? fundModel.predict(tokens) : const <Prediction>[];
+      if (known != null && (habit!.stable || preds.isEmpty || preds.first.p <= trust)) {
+        fundId = known;
+        fundConfidence = trust;
+        usedMemory = true;
+      } else if (preds.isNotEmpty) {
+        fundId = preds.first.label;
+        fundConfidence = preds.first.p;
+        usedModel = true;
+      } else if (fundModel.isReliable) {
+        fundId = defaultFundId;
       } else {
         fundId = defaultFundId;
         if (_thinModelWouldDisagree(fundModel, defaultFundId)) {
@@ -248,7 +296,15 @@ class Classifier {
       }
     }
     // 账户选错不影响「这笔记得对不对」，不进 min。
-    accountId ??= _matchAccount(input) ?? defaultAccountId;
+    // 说得准的：规则写了的、通知里写着的（卡尾号、关键词）、银行自家 App 推的（说的只会是自家的卡）。
+    // 都没有就猜，记忆排在前面：微信付的钱也可能走银行卡，改过一次之后该听记忆的。猜的要跟服务端说一声：
+    // 同一笔钱银行也推了一条、或者人自己登记过，账户就听那边的，不会两个账户各扣一次。
+    // 猜也不乱猜：写着一张没登记过的卡，就空着，收支照记，哪个余额都不动。
+    final ofApp = _accountOfApp(input);
+    accountId ??= _accountNamed(input) ?? (input.payment.channel == 'bank_app' ? ofApp : null);
+    final accountKnown = accountId != null;
+    final usual = accounts.any((a) => a.id == habit?.accountId) ? habit!.accountId : null;
+    accountId ??= [usual, ofApp, defaultAccountId].where((id) => id != null && !_ruledOut(id, input.payment)).firstOrNull;
 
     final confidence = <double>[
       input.payment.parseConfidence,
@@ -258,6 +314,7 @@ class Classifier {
 
     final reasons = <String>[
       if (ruleId != null) 'rule:$ruleId',
+      if (usedMemory) 'memory',
       if (usedModel) 'nb',
     ];
 
@@ -265,10 +322,22 @@ class Classifier {
       categoryId: categoryId,
       fundId: fundId,
       accountId: accountId,
+      accountGuessed: !accountKnown && accountId != null,
       confidence: (confidence * 1000).round() / 1000,
       reason: reasons.isEmpty ? 'default' : reasons.join('+'),
     );
   }
+
+  /// 转账不查：通知里只看得到一头，「以前记在哪个类别」帮不上忙。
+  MerchantHabit? _habit(ClassifyInput input) => switch (input.payment.direction) {
+    PayDirection.transfer => null,
+    PayDirection.income => memory?.find('income', input.payment.merchant),
+    _ => memory?.find('expense', input.payment.merchant),
+  };
+
+  /// 缓存里的记忆可能比主数据旧：指向的类别 / 板块已经归档、删掉了就当没有。
+  static String? _known(String? id, Iterable<ClassifierCandidate> among) =>
+      id != null && among.any((c) => c.id == id) ? id : null;
 
   /// 薄模型是否「指着另一个地方」。
   ///
@@ -286,22 +355,34 @@ class Classifier {
     return true;
   }
 
-  /// 卡尾号 → 文本关键词 → 来源包名（由具体到笼统）。
-  String? _matchAccount(ClassifyInput input) {
+  /// 钱包说的转账，点名的银行、信用卡是另一头：「提现到招商银行」「信用卡还款 招商银行(3377)」。
+  static bool _namesOtherEnd(ParsedPayment payment) =>
+      payment.direction == PayDirection.transfer && SourceProfile.forPackage(payment.sourceApp).isWallet;
+
+  /// 通知里写明的账户：卡尾号 → 文本关键词（由具体到笼统）。
+  String? _accountNamed(ClassifyInput input) {
+    final otherEnd = _namesOtherEnd(input.payment);
     final tail = input.payment.cardTail;
     if (tail != null) {
       for (final a in accounts) {
-        if (a.cardTails.contains(tail)) return a.id;
+        if (a.cardTails.contains(tail) && !(otherEnd && a.kind == 'credit')) return a.id;
       }
     }
+    if (otherEnd) return null;
     for (final a in accounts) {
       if (a.keywords.any(input.rawText.contains)) return a.id;
     }
-    for (final a in accounts) {
-      if (a.packages.contains(input.payment.sourceApp)) return a.id;
-    }
     return null;
   }
+
+  /// 说的是一张卡上的钱（[ParsedPayment.onCard]），就不会是它：钱包余额、现金，登记着别的尾号的卡。
+  bool _ruledOut(String accountId, ParsedPayment payment) => payment.onCard && !_namesOtherEnd(payment) && accounts.any((a) =>
+      a.id == accountId &&
+      (const {'alipay', 'wechat', 'cash'}.contains(a.kind) || (payment.cardTail != null && a.cardTails.isNotEmpty)));
+
+  /// 说好「这个应用的通知都算它」的账户。
+  String? _accountOfApp(ClassifyInput input) =>
+      accounts.where((a) => a.packages.contains(input.payment.sourceApp)).firstOrNull?.id;
 
   /// 喂给 NB 的文本：有商户就只用商户。
   ///

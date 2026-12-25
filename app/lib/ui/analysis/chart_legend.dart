@@ -1,8 +1,5 @@
 import 'package:flutter/material.dart';
 
-import '../../app/theme.dart';
-import '../widgets/widgets.dart';
-
 /// 图表里的一份：名字、金额、颜色，外加可选的图标与上月金额（算环比用）。
 class AnalysisSlice {
   const AnalysisSlice({
@@ -42,89 +39,6 @@ class ChartSwatch extends StatelessWidget {
       borderRadius: BorderRadius.circular(2),
     ),
   );
-}
-
-/// 图例的一行：色块 + 名称 + 金额（+ 可选的占比/环比）。
-class LegendRow extends StatelessWidget {
-  const LegendRow({
-    super.key,
-    required this.color,
-    required this.label,
-    required this.cents,
-    this.share,
-    this.trailingNote,
-    this.leading,
-    this.trailing,
-    this.onTap,
-  });
-
-  final Color color;
-  final String label;
-  final int cents;
-
-  /// 0..1，占比。null 就不显示。
-  final double? share;
-
-  /// 右下角的小字，例如「环比 +12%」。
-  final String? trailingNote;
-
-  /// 色块之外还想放个图标时用。
-  final Widget? leading;
-
-  /// 金额右边的收起/展开箭头之类。
-  final Widget? trailing;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final share = this.share;
-    final note = trailingNote;
-
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(
-          horizontal: LedgerLayout.pagePadding,
-          vertical: 10,
-        ),
-        child: Row(
-          children: [
-            ChartSwatch(color),
-            const SizedBox(width: 10),
-            if (leading != null) ...[leading!, const SizedBox(width: 8)],
-            Expanded(
-              child: Text(
-                label,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodyMedium,
-              ),
-            ),
-            if (share != null) ...[
-              SizedBox(
-                width: 44,
-                child: Text(
-                  '${(share * 100).round()}%',
-                  textAlign: TextAlign.right,
-                  style: theme.textTheme.bodySmall,
-                ),
-              ),
-              const SizedBox(width: 8),
-            ],
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                MoneyText(cents),
-                if (note != null)
-                  Text(note, style: theme.textTheme.bodySmall),
-              ],
-            ),
-            if (trailing != null) ...[const SizedBox(width: 4), trailing!],
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 /// 环比文案：`null` 表示上个月没数据，不硬凑一个百分比。

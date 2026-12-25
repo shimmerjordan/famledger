@@ -8,9 +8,7 @@ import 'package:famledger/data/local/secure_store.dart';
 import 'package:famledger/data/models/models.dart';
 import 'package:famledger/data/repos/import_repo.dart';
 import 'package:famledger/data/repos/session_repo.dart';
-import 'package:famledger/ui/import/import_page.dart';
 import 'package:famledger/ui/import/import_preview_page.dart';
-import 'package:famledger/ui/settings/settings_page.dart';
 import 'package:famledger/ui/transactions/tx_detail_page.dart';
 import 'package:famledger/ui/transactions/tx_providers.dart';
 import 'package:famledger/ui/transactions/tx_tile.dart';
@@ -169,7 +167,7 @@ void main() {
       final harness = await pumpImport(tester, preview: imp.preview, size: const Size(800, 1400));
 
       expect(balanceSwitch(tester).value, isFalse);
-      expect(find.text('这批只进收支统计，不改账户余额；余额在账户里直接校准'), findsOneWidget);
+      expect(find.text('只进收支统计，余额在账户里直接校准'), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('import-submit')));
       await tester.pumpAndSettle();
@@ -227,7 +225,7 @@ void main() {
       await tapVisible(tester, toggle);
       expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
       expect(find.text('不计入'), findsOneWidget);
-      await tapVisible(tester, find.text('保存修改'));
+      await tapVisible(tester, find.byKey(const ValueKey('tx-submit')));
 
       expect(repo.lastPatch!['offBalance'], isTrue);
     });
@@ -236,8 +234,12 @@ void main() {
       final repo = await pumpDetail(tester, offTx());
 
       expect(find.text('不计入'), findsOneWidget);
-      await tapVisible(tester, find.text('保存修改'));
+      await tapVisible(tester, find.byKey(const ValueKey('tx-section-note')));
+      await tester.enterText(find.widgetWithText(TextField, '备注'), '改个备注');
+      await tester.pumpAndSettle();
+      await tapVisible(tester, find.byKey(const ValueKey('tx-submit')));
 
+      expect(repo.lastPatch!['note'], '改个备注');
       expect(repo.lastPatch!.containsKey('offBalance'), isFalse);
     });
 
@@ -284,9 +286,5 @@ void main() {
       expect(find.text('这 2 笔不再计入账户余额'), findsOneWidget);
       expect(find.textContaining('已选'), findsNothing, reason: '改完清空选择');
     });
-  });
-
-  test('「我的 › 智能与数据」的导入入口在宽屏右栏嵌的是导入页', () {
-    expect(settingsPageFor('/import'), isA<ImportPage>());
   });
 }

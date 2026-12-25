@@ -7,6 +7,29 @@ import '../../data/repos/ledger_repo.dart';
 import '../add_tx/picker_field.dart';
 import '../widgets/widgets.dart';
 
+/// 日期范围怎么写：整个月写成月份，其他写起止两天；没限就是「不限」。
+String txRangeLabel(DateTime? from, DateTime? to) {
+  if (from == null) return to == null ? '不限' : '截至 ${Dates.isoDate(to)}';
+  if (to == null) return '${Dates.isoDate(from)} 起';
+  final month = Dates.monthKey(from);
+  final lastDay = Dates.monthEnd(month).subtract(const Duration(hours: 12)).day;
+  if (from.day == 1 && to.day == lastDay && Dates.monthKey(to) == month) return Dates.monthLabel(month);
+  return '${Dates.isoDate(from)} 至 ${Dates.isoDate(to)}';
+}
+
+/// 现在在看哪些账：「2026年12月・支出・餐饮」。什么都没筛（搜索词在搜索框里，不算）就是空串。
+String describeTxFilter(TxFilter filter, LedgerData? ledger) => [
+  if (filter.from != null || filter.to != null) txRangeLabel(filter.from, filter.to),
+  if (filter.type != null) Transaction.typeLabels[filter.type] ?? filter.type!,
+  if (filter.status != null) Transaction.statusLabels[filter.status] ?? filter.status!,
+  if (filter.source != null) Transaction.sourceLabels[filter.source] ?? filter.source!,
+  if (filter.offBalance != null) filter.offBalance! ? '不计入余额' : '计入余额',
+  if (filter.fundId != null) ledger?.fund(filter.fundId)?.name ?? '某个板块',
+  if (filter.accountId != null) ledger?.account(filter.accountId)?.name ?? '某个账户',
+  if (filter.categoryId != null) ledger?.category(filter.categoryId)?.name ?? '某个类别',
+  if (filter.memberId != null) ledger?.member(filter.memberId)?.label ?? '某个成员',
+].join('・');
+
 /// 账单页的筛选底部弹层。返回 null = 用户没改主意。
 Future<TxFilter?> showTxFilterSheet(
   BuildContext context, {
@@ -193,11 +216,7 @@ class _TxFilterSheetState extends State<_TxFilterSheet> {
                           child: OutlinedButton.icon(
                             onPressed: _pickRange,
                             icon: const Icon(Icons.date_range_outlined, size: 18),
-                            label: Text(
-                              _from == null || _to == null
-                                  ? '不限'
-                                  : '${Dates.isoDate(_from!)} 至 ${Dates.isoDate(_to!)}',
-                            ),
+                            label: Text(txRangeLabel(_from, _to)),
                           ),
                         ),
                         if (_from != null || _to != null) ...[

@@ -19,41 +19,26 @@ import 'perk_progress.dart';
 import 'perk_providers.dart';
 import 'perk_widgets.dart';
 
-/// 会员详情（`/assets/memberships/:id`）：头部信息、本期回本（回本条、潜在额度）、权益列表（「去优酷领」、限制条件、
-/// 有效期、面值、领取链接、本期进度）、收起来的「已归档」权益、「AI 补充权益」（粘贴说明，识别出的都归到这张卡）、
-/// 打卡记录（点开能改、可删、能撤销）、加权益、续了一期、编辑、归档、删除。字段旁的「AI 推断」小点点一下能确认或去改。
-class MembershipDetailPage extends ConsumerWidget {
+/// 会员详情（`/assets/memberships/:id`）：还有几天到期、续了一期 / 归档、明细、本期回本（回本条、潜在额度）、
+/// 权益列表（「去优酷领」、限制条件、有效期、面值、领取链接、本期进度）、收起来的「已归档」权益、
+/// 「AI 补充权益」（粘贴说明，识别出的都归到这张卡）、打卡记录（点开能改、可删、能撤销）；编辑和删除在右上角。
+/// 字段旁的「AI 推断」小点点一下能确认或去改。
+class MembershipDetailPage extends StatelessWidget {
   const MembershipDetailPage(this.id, {super.key});
 
   final String id;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final m = ref.watch(ledgerProvider).valueOrNull?.membership(id);
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(m?.title ?? '会员', maxLines: 1, overflow: TextOverflow.ellipsis),
-        actions: [
-          if (m != null)
-            IconButton(
-              tooltip: '编辑',
-              icon: const Icon(Icons.edit_outlined),
-              onPressed: () => context.push('/assets/memberships/$id/edit'),
-            ),
-        ],
-      ),
-      body: MembershipDetailView(
-        id: id,
-        onDeleted: () {
-          if (!context.mounted) return;
-          context.canPop() ? context.pop() : context.go('/assets?tab=perks');
-        },
-      ),
-    );
-  }
+  Widget build(BuildContext context) => MembershipDetailView(
+    id: id,
+    onDeleted: () {
+      if (!context.mounted) return;
+      context.canPop() ? context.pop() : context.go('/assets?tab=perks');
+    },
+  );
 }
 
-/// 会员详情的内容：手机上是整页，宽屏是会员权益 tab 的右栏（[embedded]，顶上自带一行名字和「编辑」）。
+/// 会员详情本身：手机上是整页，宽屏是会员权益 tab 的右栏（[embedded]：没有标题栏，名字和右上角的按钮在第一行）。
 class MembershipDetailView extends ConsumerStatefulWidget {
   const MembershipDetailView({super.key, required this.id, required this.onDeleted, this.embedded = false});
 
@@ -75,6 +60,9 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
 
   /// 打卡记录默认只列最近这么多条。
   static const int _historyPreview = 10;
+
+  /// 行首、行尾的文字按钮：字和这一页别的内容对齐。
+  static const double _buttonEdge = LedgerLayout.pagePadding - LedgerLayout.textButtonPadding;
   bool _allHistory = false;
 
   Future<void> _archive(Membership m) async {
@@ -175,8 +163,37 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
     final live = data?.membership(widget.id);
     if (live != null) _last = live;
     final m = live ?? (_deleting ? _last : null);
-    if (data == null) return const SkeletonList(rows: 5);
-    if (m == null) return const InlineError(message: '这张卡已经不在了。');
+    final actions = data == null || m == null ? const <Widget>[] : _actions(context, data, m);
+    final body = data == null
+        ? const SkeletonList(rows: 5)
+        : m == null
+        ? const InlineError(message: '这张卡已经不在了。')
+        : _content(context, data, m, actions);
+    if (widget.embedded) return body;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(m?.title ?? '会员', maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: actions,
+      ),
+      body: body,
+    );
+  }
+
+  List<Widget> _actions(BuildContext context, LedgerData data, Membership m) => [
+    IconButton(
+      tooltip: '编辑',
+      icon: const Icon(Icons.edit_outlined),
+      onPressed: () => context.push('/assets/memberships/${m.id}/edit'),
+    ),
+    IconButton(
+      key: const ValueKey('membership-delete'),
+      tooltip: '删除',
+      icon: const Icon(Icons.delete_outline),
+      onPressed: _busy ? null : () => _delete(data, m),
+    ),
+  ];
+
+  Widget _content(BuildContext context, LedgerData data, Membership m, List<Widget> actions) {
     final now = ref.watch(assetClockProvider)();
     final today = localDay(now);
     final platform = data.platform(m.platformId);
@@ -189,25 +206,84 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
     // 已经提前续上了下一期（还没开始）就不再给「续了一期」：再点就是一口气续两期，还在跑的这一期也跟着算不出来。
     final renewable = !m.archived && renewPeriodMonths.containsKey(m.feePeriod) && term.nextStart == null;
     final renewing = ref.watch(perkBusyProvider).contains(perkCardBusyKey(m.id));
+    final about = [
+      platformLabel(platform),
+      m.kindLabel,
+      holderLabel(data, m),
+      if (m.archived) '已归档',
+    ].join(' · ');
+    final info = _info(context, data, m, term);
 
     return LayoutBuilder(
       builder: (context, box) => ListView(
         padding: (widget.embedded ? EdgeInsets.zero : readableInsets(box.maxWidth, maxWidth: 720)).copyWith(bottom: 96),
         children: [
-          ListTile(
-            contentPadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding, vertical: 8),
-            leading: PlatformAvatar(platform, muted: m.archived),
-            title: Text(m.title, style: theme.textTheme.titleMedium),
-            subtitle: Text('${platformLabel(platform)} · ${m.kindLabel}${m.archived ? ' · 已归档' : ''}'),
-            trailing: widget.embedded
-                ? IconButton(
-                    tooltip: '编辑',
-                    icon: const Icon(Icons.edit_outlined),
-                    onPressed: () => context.push('/assets/memberships/${m.id}/edit'),
-                  )
-                : null,
+          if (widget.embedded)
+            ListTile(
+              contentPadding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 8, 4, 0),
+              leading: PlatformAvatar(platform, muted: m.archived),
+              title: Text(m.title, style: theme.textTheme.titleMedium),
+              subtitle: Text(about),
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: actions),
+            )
+          else
+            Padding(
+              padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, LedgerLayout.pagePadding, LedgerLayout.pagePadding, 0),
+              child: Row(
+                children: [
+                  PlatformAvatar(platform, muted: m.archived),
+                  const SizedBox(width: LedgerLayout.itemGap),
+                  Expanded(child: Text(about, style: theme.textTheme.bodyMedium)),
+                ],
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              LedgerLayout.pagePadding,
+              LedgerLayout.itemGap,
+              LedgerLayout.pagePadding,
+              LedgerLayout.groupGap,
+            ),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                _withDot(m, Text(expiryLabel(m, now), style: theme.textTheme.headlineMedium), const ['expiresOn']),
+                if (m.isTrial) const TagLabel('试用中'),
+              ],
+            ),
           ),
-          ..._info(context, data, m, now, term),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (renewable)
+                  FilledButton.tonal(
+                    key: const ValueKey('membership-renew'),
+                    onPressed: _busy || renewing ? null : () => renewNow(context, ref, m),
+                    child: const Text('续了一期'),
+                  ),
+                OutlinedButton(
+                  key: const ValueKey('membership-archive'),
+                  onPressed: _busy ? null : () => _archive(m),
+                  child: Text(m.archived ? '取消归档' : '归档'),
+                ),
+              ],
+            ),
+          ),
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, LedgerLayout.itemGap, LedgerLayout.pagePadding, 0),
+              child: Text(_error!, style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.error)),
+            ),
+          if (info.isNotEmpty) ...[
+            const SizedBox(height: LedgerLayout.groupGap),
+            const SectionHeader('明细'),
+            ...info,
+          ],
           if (paybackWorthShowing(payback) || payback.potentialCents > 0) ...[
             const SizedBox(height: LedgerLayout.groupGap),
             ..._payback(context, payback),
@@ -221,11 +297,11 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
           if (tree.isEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-              child: Text('还没记权益：年卡、券、贵宾厅……每一样记一项，写清去哪领。', style: theme.textTheme.bodySmall),
+              child: Text('还没有权益：年卡、券、贵宾厅……每一样记一项，写清去哪领。', style: theme.textTheme.bodySmall),
             ),
           if (statuses.values.any((st) => st.anchorFallback) || (term.guessedStart && tree.isNotEmpty))
             Padding(
-              padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 0, 8, 0),
+              padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 0, _buttonEdge, 0),
               child: Row(
                 children: [
                   Expanded(
@@ -248,7 +324,7 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
             BenefitTile(data: data, node: node, membership: m, detailed: true, status: statuses[node.benefit.id]),
             if (node.benefit.isChoice)
               Padding(
-                padding: const EdgeInsets.only(left: LedgerLayout.pagePadding),
+                padding: const EdgeInsets.only(left: _buttonEdge),
                 child: Align(
                   alignment: Alignment.centerLeft,
                   child: TextButton.icon(
@@ -262,14 +338,14 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
           ],
           if (!m.archived)
             Padding(
-              padding: const EdgeInsets.only(left: 8),
+              padding: const EdgeInsets.only(left: _buttonEdge),
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: TextButton.icon(
                   key: const ValueKey('membership-ai-import'),
                   onPressed: () => context.push(perkImportLocation(membershipId: m.id)),
                   icon: const Icon(Icons.auto_awesome_outlined, size: 18),
-                  label: const Text('AI 补充权益（归到这张卡）'),
+                  label: const Text('AI 补充权益'),
                 ),
               ),
             ),
@@ -289,37 +365,6 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
               ],
             ),
           ..._history(context, data, m),
-          const SizedBox(height: LedgerLayout.groupGap),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                if (renewable)
-                  FilledButton.tonal(
-                    key: const ValueKey('membership-renew'),
-                    onPressed: _busy || renewing ? null : () => renewNow(context, ref, m),
-                    child: const Text('续了一期'),
-                  ),
-                FilledButton.tonal(
-                  key: const ValueKey('membership-archive'),
-                  onPressed: _busy ? null : () => _archive(m),
-                  child: Text(m.archived ? '取消归档' : '归档'),
-                ),
-                OutlinedButton(
-                  key: const ValueKey('membership-delete'),
-                  onPressed: _busy ? null : () => _delete(data, m),
-                  child: const Text('删除'),
-                ),
-              ],
-            ),
-          ),
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, LedgerLayout.itemGap, LedgerLayout.pagePadding, 0),
-              child: Text(_error!, style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.error)),
-            ),
         ],
       ),
     );
@@ -368,7 +413,7 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
       for (final e in shown) _eventTile(context, e, byId[e.benefitId]!, byId),
       if (!_allHistory && history.length > _historyPreview)
         Padding(
-          padding: const EdgeInsets.only(left: 8),
+          padding: const EdgeInsets.only(left: _buttonEdge),
           child: Align(
             alignment: Alignment.centerLeft,
             child: TextButton(
@@ -413,8 +458,27 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
     );
   }
 
-  List<Widget> _info(BuildContext context, LedgerData data, Membership m, DateTime now, PerkTerm effective) {
-    final fee = feeLabel(m);
+  /// 值后面跟一个「AI 推断」小点（这几个字段里有还没确认的时候）。
+  Widget _withDot(Membership m, Widget value, List<String> fields) {
+    final pending = inferredOf(m.origin, fields);
+    if (pending.isEmpty) return value;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(child: value),
+        AiInferredDot(
+          key: ValueKey('ai-dot-${pending.first}'),
+          fields: pending,
+          origin: m.origin,
+          onConfirm: (ref, origin) => ref.read(perksRepoProvider).updateMembership(m.id, {'origin': origin}),
+          onEdit: () => context.push('/assets/memberships/${m.id}/edit'),
+        ),
+      ],
+    );
+  }
+
+  /// 明细：只列填过的、抬头没说过的。
+  List<Widget> _info(BuildContext context, LedgerData data, Membership m, PerkTerm effective) {
     String? span(String? from, String? until) => switch ((from, until)) {
       (null, null) => null,
       (final from?, null) => '$from 起',
@@ -428,57 +492,36 @@ class _MembershipDetailViewState extends ConsumerState<MembershipDetailView> {
         : span(m.termStartOn, m.expiresOn);
     final source = data.benefit(m.sourceBenefitId);
     final sourceCard = source == null ? null : data.membership(source.membershipId);
-    final remind = switch (m.remindDays) {
-      null => '默认',
-      0 => '不提醒',
-      final d => '提前 $d 天',
-    };
-    /// 值后面跟一个「AI 推断」小点（这几个字段里有还没确认的时候）。
-    Widget withDot(Widget value, List<String> fields) {
-      final pending = inferredOf(m.origin, fields);
-      if (pending.isEmpty) return value;
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Flexible(child: value),
-          AiInferredDot(
-            key: ValueKey('ai-dot-${pending.first}'),
-            fields: pending,
-            origin: m.origin,
-            onConfirm: (ref, origin) => ref.read(perksRepoProvider).updateMembership(m.id, {'origin': origin}),
-            onEdit: () => context.push('/assets/memberships/${m.id}/edit'),
-          ),
-        ],
-      );
-    }
+    final fee = feeLabel(m);
+    final renewal = m.autoRenew == 'unknown' ? null : Membership.autoRenewLabels[m.autoRenew];
+    final paid = m.termPaidCents;
 
     return [
-      InfoRow('持有人', InfoText(holderLabel(data, m))),
-      InfoRow('到期', withDot(InfoText(expiryLabel(m, now)), const ['expiresOn'])),
-      if (term != null) InfoRow('本期', withDot(InfoText(term), const ['termStartOn'])),
+      if (term != null) InfoRow('本期', _withDot(m, InfoText(term), const ['termStartOn'])),
       if (running) InfoRow('下一期', InfoText(span(m.termStartOn, m.expiresOn)!), key: const ValueKey('membership-next-term')),
-      if (fee != null) InfoRow('续费价', withDot(PerkMoneyText(fee), const ['feeCents', 'feePeriod'])),
-      if (m.termPaidCents != null)
-        InfoRow('本期实付', PerkMoneyText(m.termPaidCents == 0 ? '免费' : Money.format(m.termPaidCents!))),
-      InfoRow('续费', withDot(InfoText(Membership.autoRenewLabels[m.autoRenew] ?? '不确定'), const ['autoRenew'])),
-      if (m.isTrial) const InfoRow('试用', InfoText('试用中')),
-      InfoRow('到期提醒', InfoText(remind)),
+      if (fee != null || renewal != null)
+        InfoRow(
+          fee == null ? '续费' : '费用',
+          _withDot(m, InfoText([?fee, ?renewal].join(' · ')), const ['feeCents', 'feePeriod', 'autoRenew']),
+        ),
+      // 和续费价一样就不用再说一遍。
+      if (paid != null && paid != m.feeCents) InfoRow('本期实付', InfoText(paid == 0 ? '免费' : Money.format(paid))),
+      if (m.remindDays case final days?) InfoRow('到期提醒', InfoText(days == 0 ? '不提醒' : '提前 $days 天')),
       if (m.kind == 'credit_card' && m.accountId != null)
         InfoRow('关联账户', InfoText(data.account(m.accountId)?.name ?? '账户已删除')),
       if (source != null)
-        InfoRow(
-          '来自',
-          TextButton(
+        if (sourceCard == null)
+          InfoRow('来自', InfoText('已删除的卡 · ${source.name}'))
+        else
+          InfoLinkRow(
+            '来自',
             key: const ValueKey('membership-source'),
+            text: '${sourceCard.title} · ${source.name}',
             // 宽屏右栏里就地换成那张卡，不盖一整页上来。
-            onPressed: sourceCard == null
-                ? null
-                : () => widget.embedded
-                      ? ref.read(selectedMembershipProvider.notifier).state = sourceCard.id
-                      : context.push('/assets/memberships/${sourceCard.id}'),
-            child: Text('${sourceCard?.title ?? '已删除的卡'} · ${source.name}'),
+            onTap: () => widget.embedded
+                ? ref.read(selectedMembershipProvider.notifier).state = sourceCard.id
+                : context.push('/assets/memberships/${sourceCard.id}'),
           ),
-        ),
       if (m.note != null) InfoRow('备注', InfoText(m.note!)),
     ];
   }

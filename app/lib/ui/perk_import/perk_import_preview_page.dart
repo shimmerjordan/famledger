@@ -741,6 +741,7 @@ class _ResultViewState extends ConsumerState<_ResultView> {
       Text(created.isEmpty ? '没有新建的' : '新建：$created', key: const ValueKey('perk-import-created'), style: theme.textTheme.bodyLarge),
       if (updated.isNotEmpty) Text('更新：$updated', style: theme.textTheme.bodyLarge),
       if (result.createdOf('transactions') > 0) Text('同时记了 ${result.createdOf('transactions')} 笔支出', style: theme.textTheme.bodyMedium),
+      if (result.alreadyRecorded > 0) Text('${result.alreadyRecorded} 笔支出之前已经在账上，没有重复记', style: theme.textTheme.bodyMedium),
       if (result.autoMerged.isNotEmpty) ...[
         const SizedBox(height: 8),
         // 原因不止「家里别人刚建了」：同名多张卡选定后卡里已有的权益、并入已有平台后那边已有的卡也会走到这里。

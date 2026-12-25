@@ -10,6 +10,12 @@ void main() {
       expect(accuracySourceOfReason('rule:r1+nb'), AccuracySource.nb);
       expect(accuracySourceOfReason('default'), AccuracySource.fallback);
     });
+
+    test('商户记忆排在规则前、模型后：类别是谁定的就算谁的', () {
+      expect(accuracySourceOfReason('memory'), AccuracySource.memory);
+      expect(accuracySourceOfReason('rule:r1+memory'), AccuracySource.memory);
+      expect(accuracySourceOfReason('memory+nb'), AccuracySource.nb);
+    });
   });
 
   group('AccuracyStats', () {

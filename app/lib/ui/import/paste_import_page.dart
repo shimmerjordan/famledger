@@ -9,10 +9,9 @@ import '../../capture/pipeline.dart' show CaptureDecision, CaptureOutcome;
 import '../../core/dates.dart';
 import '../../platform/share_import.dart';
 import '../widgets/widgets.dart';
-import 'import_layout.dart';
 import 'import_providers.dart';
 
-/// 粘贴导入：空行分开的每一段当一笔，走自动记账同一条管线。
+/// 粘贴文字：空行分开的每一段当一笔，走自动记账同一条管线。
 class PasteImportPage extends ConsumerStatefulWidget {
   const PasteImportPage({super.key});
 
@@ -106,22 +105,16 @@ class _PasteImportPageState extends ConsumerState<PasteImportPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final width = MediaQuery.sizeOf(context).width;
-    final side = importPagePad(width) + importGutter(width, 720);
     final results = _results;
     final error = _error;
     final offline = results?.where((e) => e.outcome.offline).length ?? 0;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('粘贴导入')),
-      body: ListView(
-        padding: EdgeInsets.fromLTRB(side, 8, side, 32),
+      appBar: AppBar(title: const Text('粘贴文字')),
+      body: ReadableListView(
+        maxWidth: 720,
+        padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 8, LedgerLayout.pagePadding, 32),
         children: [
-          Text(
-            '把付款短信、通知粘在下面，多笔之间空一行。认得准的直接记下，'
-            '拿不准的放进首页「待确认」。没写日期的按今天记。',
-            style: theme.textTheme.bodyMedium,
-          ),
-          const SizedBox(height: LedgerLayout.itemGap),
           TextField(
             key: const ValueKey('paste-text'),
             controller: _text,
@@ -132,19 +125,34 @@ class _PasteImportPageState extends ConsumerState<PasteImportPage> {
               hintText: '你有一笔35.00元的支出，来自美团\n\n您尾号1234的卡消费58.00元',
             ),
           ),
-          const SizedBox(height: 8),
-          ValueListenableBuilder<TextEditingValue>(
-            valueListenable: _text,
-            builder: (context, value, _) {
-              final n = ShareImportService.splitPasted(value.text).length;
-              return Text(
-                n == 0 ? '还没有内容' : '分成了 $n 段，一段记一笔',
-                style: theme.textTheme.bodySmall,
-              );
-            },
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Expanded(
+                child: ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _text,
+                  builder: (context, value, _) {
+                    final n = ShareImportService.splitPasted(value.text).length;
+                    return Text(
+                      n == 0 ? '多笔之间空一行' : '分成了 $n 段，一段记一笔',
+                      style: theme.textTheme.bodySmall,
+                    );
+                  },
+                ),
+              ),
+              // 往右让出按钮自带的内边距，字的右边和上面输入框对齐。
+              Transform.translate(
+                offset: const Offset(16, 0),
+                child: TextButton.icon(
+                  onPressed: _busy ? null : _pasteClipboard,
+                  icon: const Icon(Icons.content_paste_outlined),
+                  label: const Text('从剪贴板粘贴'),
+                ),
+              ),
+            ],
           ),
           if (error != null) ...[
-            const SizedBox(height: 8),
+            const SizedBox(height: 4),
             Text(
               error,
               style: theme.textTheme.bodyMedium?.copyWith(
@@ -153,21 +161,18 @@ class _PasteImportPageState extends ConsumerState<PasteImportPage> {
             ),
           ],
           const SizedBox(height: LedgerLayout.itemGap),
-          Wrap(
-            spacing: 12,
-            runSpacing: 8,
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          Column(
+            crossAxisAlignment: LedgerLayout.isExpanded(width) ? CrossAxisAlignment.start : CrossAxisAlignment.stretch,
             children: [
-              TextButton.icon(
-                onPressed: _busy ? null : _pasteClipboard,
-                icon: const Icon(Icons.content_paste_outlined),
-                label: const Text('从剪贴板粘贴'),
-              ),
               FilledButton(
                 key: const ValueKey('paste-run'),
                 onPressed: _busy ? null : _run,
                 child: Text(_busy ? '正在识别…' : '识别并记账'),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '拿不准的放进首页「待确认」，没写日期的按今天记。',
+                style: theme.textTheme.bodySmall,
               ),
             ],
           ),

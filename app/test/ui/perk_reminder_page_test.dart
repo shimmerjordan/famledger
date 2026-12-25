@@ -122,7 +122,7 @@ void main() {
     expect(tester.widget<SwitchListTile>(find.byKey(const ValueKey('perk-reminder-enabled'))).value, isTrue);
     expect(find.text('09:00'), findsOneWidget);
     expect(find.text('会员权益 · 88VIP 快到期'), findsNWidgets(2));
-    expect(find.text('每天最多一条，和「要处理」同一套：续费、到期、试用结束、权益快到期、本期没领完的'), findsOneWidget);
+    expect(find.text('每天最多一条，和「待处理」同一套：续费、到期、试用结束、权益快到期、本期没领完的'), findsOneWidget);
     expect(find.text('未允许 · 收不到会员提醒（自动记账的结果通知也要它）。拒绝过的话，点「允许」会打开系统的通知设置，在那里打开'), findsOneWidget,
         reason: '连着拒绝两次后系统不再弹框：说清楚下一步');
     await tester.tap(find.text('允许'));
@@ -146,7 +146,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('perk-reminder-enabled')));
     await tester.pump();
     expect(await page.store.read<Map<String, dynamic>>(PerkReminderPrefsController.storeKey), {'enabled': false, 'hour': 9, 'minute': 0});
-    expect(find.text('已关闭：不发通知（首页和「要处理」照常提醒）'), findsOneWidget);
+    expect(find.text('已关闭：不发通知（首页和「待处理」照常提醒）'), findsOneWidget);
     expect(find.text('会员权益 · 88VIP 快到期'), findsNothing);
   });
 
@@ -176,7 +176,7 @@ void main() {
       await pumpPage(tester, scheduler: scheduler);
       expect(find.text(title), findsOneWidget);
       expect(find.textContaining(why), findsOneWidget);
-      expect(find.textContaining('「要处理」照样会提醒'), findsOneWidget);
+      expect(find.textContaining('「待处理」照样会提醒'), findsOneWidget);
       expect(find.text('网页版不能推送'), title == '网页版不能推送' ? findsOneWidget : findsNothing, reason: '不在网页上就别说「网页版」');
       expect(find.byKey(const ValueKey('perk-reminder-enabled')), findsNothing);
     }

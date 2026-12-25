@@ -18,11 +18,25 @@ import 'package:famledger/ui/ai/simple_markdown.dart';
 import 'package:famledger/ui/settings/ai_provider_form.dart';
 import 'package:famledger/ui/settings/ai_providers_page.dart';
 import 'package:famledger/ui/settings/backup_page.dart';
+import 'package:famledger/ui/widgets/widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+
+/// 配好了一个渠道：问 AI、月报能用的前提。
+const oneChannel = [
+  AiProvider(
+    id: 'p1',
+    name: '硅基流动',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    model: 'deepseek-ai/DeepSeek-V3',
+    isDefault: true,
+    hasKey: true,
+  ),
+];
 
 /// 假的 AI 仓库：对话走测试自己控制的流，渠道/预设给固定几条。
 class FakeAiRepo extends AiRepo {
@@ -46,7 +60,9 @@ class FakeAiRepo extends AiRepo {
   final List<AiPreset> presetList;
   final AiProviderTest? testResult;
   final Stream<String>? reportStream;
-  final List<AiReport> reportList;
+
+  /// 服务端存着的月报；写完一份之后测试自己换掉它。
+  List<AiReport> reportList;
 
   /// 看图探测回什么；带着 provider 时，之后的渠道列表换成它（像服务端写进了 extra.vision）。
   final AiVisionTest? visionResult;
@@ -128,6 +144,70 @@ class FakeBackupRepo extends BackupRepo {
   /// 最近一次「测试连接」收到的表单值。
   Map<String, String>? tested;
 
+  /// 每次「保存」收到的表单值。
+  final List<Map<String, Object?>> saves = [];
+  BackupConfig? _saved;
+
+  /// 「备份」跑了几次；[runFails] 给了就照它失败，[recordsFailure] = 服务器有没有把失败记进状态。
+  int runs = 0;
+  ApiException? runFails;
+
+  /// 「网盘上的备份」拉不下来时的原因。
+  ApiException? listFails;
+  bool recordsFailure = true;
+  BackupStatus? _afterRun;
+
+  @override
+  Future<BackupConfig> saveConfig({
+    required String url,
+    required String username,
+    required String password,
+    required String remoteDir,
+    required bool scheduleEnabled,
+    required int hour,
+    required int keep,
+    required bool encryptionEnabled,
+    required String passphrase,
+  }) async {
+    saves.add({
+      'url': url,
+      'username': username,
+      'password': password,
+      'remoteDir': remoteDir,
+      'scheduleEnabled': scheduleEnabled,
+      'hour': hour,
+      'keep': keep,
+      'encryptionEnabled': encryptionEnabled,
+      'passphrase': passphrase,
+    });
+    return _saved = BackupConfig(
+      webdav: WebdavConfig(
+        url: url,
+        username: username,
+        remoteDir: remoteDir,
+        hasPassword: password.isNotEmpty || (_saved ?? config_).webdav.hasPassword,
+      ),
+      schedule: BackupSchedule(enabled: scheduleEnabled, hour: hour, keep: keep),
+      encryption: BackupEncryption(enabled: encryptionEnabled, hasPassphrase: encryptionEnabled),
+    );
+  }
+
+  @override
+  Future<BackupRunResult> run() async {
+    runs++;
+    final failure = runFails;
+    if (failure != null) {
+      if (recordsFailure) {
+        final run = BackupRun(id: 'r$runs', ok: false, finishedAt: DateTime.now(), message: '手动备份失败：${failure.message}');
+        _afterRun = BackupStatus(lastRun: run, history: [run, ...?status_?.history]);
+      }
+      throw failure;
+    }
+    final run = BackupRun(id: 'r$runs', ok: true, finishedAt: DateTime.now(), bytes: 2048, message: '手动备份成功');
+    _afterRun = BackupStatus(lastRun: run, history: [run]);
+    return const BackupRunResult(name: 'famledger-now.db.gz', bytes: 2048, tookMs: 1200);
+  }
+
   @override
   Future<BackupTestResult> test({
     required String url,
@@ -141,13 +221,13 @@ class FakeBackupRepo extends BackupRepo {
 
   @override
   Future<BackupConfig> config() async =>
-      restored == null ? config_ : (configAfterRestore ?? config_);
+      restored == null ? (_saved ?? config_) : (configAfterRestore ?? config_);
 
   @override
-  Future<List<BackupItem>> list() async => items;
+  Future<List<BackupItem>> list() async => listFails == null ? items : throw listFails!;
 
   @override
-  Future<BackupStatus> status() async => status_ ?? const BackupStatus();
+  Future<BackupStatus> status() async => _afterRun ?? status_ ?? const BackupStatus();
 
   @override
   Future<BackupRestoreResult> restore(String name) async {
@@ -202,7 +282,7 @@ Future<void> pumpIn(
 void main() {
   group('问 AI', () {
     testWidgets('空态说清楚能问什么，并给三个例子', (tester) async {
-      final repo = FakeAiRepo();
+      final repo = FakeAiRepo(providerList: oneChannel);
       await tester.pumpWidget(
         wrap(const AiChatPage(), overrides: [aiRepoProvider.overrideWithValue(repo)]),
       );
@@ -219,7 +299,7 @@ void main() {
       addTearDown(() async {
         if (!controller.isClosed) await controller.close();
       });
-      final repo = FakeAiRepo(chatStream: controller.stream);
+      final repo = FakeAiRepo(providerList: oneChannel, chatStream: controller.stream);
       await tester.pumpWidget(
         wrap(const AiChatPage(), overrides: [aiRepoProvider.overrideWithValue(repo)]),
       );
@@ -253,7 +333,7 @@ void main() {
       addTearDown(() async {
         if (!controller.isClosed) await controller.close();
       });
-      final repo = FakeAiRepo(chatStream: controller.stream);
+      final repo = FakeAiRepo(providerList: oneChannel, chatStream: controller.stream);
       await tester.pumpWidget(
         wrap(const AiChatPage(), overrides: [aiRepoProvider.overrideWithValue(repo)]),
       );
@@ -282,6 +362,7 @@ void main() {
 
     testWidgets('出错时行内说明 + 重试', (tester) async {
       final repo = FakeAiRepo(
+        providerList: oneChannel,
         chatStream: Stream<String>.error(
           const ApiException(0, 'ai_error', '渠道余额不足'),
         ),
@@ -297,6 +378,80 @@ void main() {
 
       expect(find.text('渠道余额不足'), findsOneWidget);
       expect(find.text('重试'), findsOneWidget);
+    });
+
+    testWidgets('从哪个月进来就问哪个月；只有一个渠道时不摆渠道选择', (tester) async {
+      final repo = FakeAiRepo(providerList: oneChannel);
+      await tester.pumpWidget(
+        wrap(const AiChatPage(month: '2026-09'), overrides: [aiRepoProvider.overrideWithValue(repo)]),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(AiProviderChip), findsNothing);
+      expect(find.text('它看得到2026年9月的收支、板块余额和预算。'), findsOneWidget);
+      await tester.tap(find.text(AiChatPage.examples.first));
+      await tester.pump();
+      expect(repo.lastMonth, '2026-09');
+    });
+
+    testWidgets('「写一份月报」：带着月份过去，直接写', (tester) async {
+      final repo = FakeAiRepo(providerList: oneChannel);
+      final container = await boot(overrides: [aiRepoProvider.overrideWithValue(repo)]);
+      addTearDown(container.dispose);
+      final router = GoRouter(
+        initialLocation: '/ai/chat',
+        routes: [
+          GoRoute(path: '/ai/chat', builder: (_, _) => const AiChatPage(month: '2026-09')),
+          GoRoute(
+            path: '/ai/report',
+            builder: (_, state) => Scaffold(
+              body: Text('月报 ${state.uri.queryParameters['month']} ${state.extra}'),
+            ),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp.router(theme: buildTheme(Brightness.light), routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('写一份2026年9月的月报'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('月报 2026-09 ${AiReportPage.write}'), findsOneWidget);
+    });
+
+    testWidgets('一个渠道都没有：整页说一句，管理员直接去加；不摆没用的输入框', (tester) async {
+      final repo = FakeAiRepo();
+      await pumpIn(
+        tester,
+        await boot(overrides: [aiRepoProvider.overrideWithValue(repo)]),
+        const AiChatPage(),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('还没有 AI 渠道'), findsOneWidget);
+      expect(find.text('添加渠道'), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
+      expect(find.text(AiChatPage.examples.first), findsNothing);
+    });
+
+    testWidgets('一个渠道都没有、又不是管理员：说清楚该找谁，不给按了会被拒的按钮', (tester) async {
+      final repo = FakeAiRepo();
+      await pumpIn(
+        tester,
+        await boot(role: 'member', overrides: [aiRepoProvider.overrideWithValue(repo)]),
+        const AiChatPage(),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('让管理员'), findsOneWidget);
+      expect(find.text('添加渠道'), findsNothing);
     });
   });
 
@@ -602,7 +757,128 @@ void main() {
   });
 
   group('AI 月报', () {
-    testWidgets('历史报告的时间按本地时区显示，不是服务端的 UTC', (tester) async {
+    /// 打开月报页，等列表和渠道都回来。
+    Future<void> pumpReport(WidgetTester tester, FakeAiRepo repo, {bool writeNow = false, String? month}) async {
+      await pumpIn(
+        tester,
+        await boot(overrides: [aiRepoProvider.overrideWithValue(repo)]),
+        AiReportPage(month: month, writeNow: writeNow),
+      );
+      // 正在写时光标一直闪，pumpAndSettle 等不到头，按帧推。
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    final saved = AiReport(
+      id: 'r1',
+      month: '2026-09',
+      content: '本月支出 3,210 元。',
+      createdAt: DateTime(2026, 9, 30, 20, 5),
+    );
+
+    testWidgets('打开就是写好的那份，以前写的折在下面', (tester) async {
+      await pumpReport(
+        tester,
+        FakeAiRepo(
+          providerList: oneChannel,
+          reportList: [
+            saved,
+            AiReport(id: 'r0', month: '2026-09', content: '头一版。', createdAt: DateTime(2026, 9, 29, 9)),
+          ],
+        ),
+        month: '2026-09',
+      );
+
+      expect(find.text('本月支出 3,210 元。'), findsOneWidget);
+      expect(find.text('重新写'), findsOneWidget);
+      expect(find.text('写一份'), findsNothing);
+      expect(find.text('以前写的'), findsOneWidget);
+      expect(find.text('头一版。'), findsOneWidget, reason: '折叠着也给一行摘要');
+    });
+
+    testWidgets('这个月还没写过：一句话加一个「写一份」', (tester) async {
+      final repo = FakeAiRepo(providerList: oneChannel);
+      await pumpReport(tester, repo, month: '2026-09');
+
+      expect(find.text('2026年9月还没有月报'), findsOneWidget);
+      expect(repo.lastReportMonth, isNull, reason: '光打开不写，写一份要花钱');
+      await tester.tap(find.text('写一份'));
+      await tester.pump();
+      expect(repo.lastReportMonth, '2026-09');
+    });
+
+    testWidgets('点「写一份…的月报」进来就开始写；写完换成存下来的那份', (tester) async {
+      final controller = StreamController<String>();
+      addTearDown(() async {
+        if (!controller.isClosed) await controller.close();
+      });
+      final repo = FakeAiRepo(providerList: oneChannel, reportStream: controller.stream);
+      await pumpReport(tester, repo, month: '2026-09', writeNow: true);
+
+      expect(repo.lastReportMonth, '2026-09');
+      expect(find.text('正在写…'), findsOneWidget);
+      controller.add(saved.content);
+      await tester.pump();
+      expect(find.textContaining(saved.content), findsOneWidget);
+
+      repo.reportList = [saved];
+      await controller.close();
+      await tester.pumpAndSettle();
+
+      expect(find.text('${Dates.dateTimeLabel(saved.createdAt!)} 写的'), findsOneWidget);
+      expect(find.text(saved.content), findsOneWidget, reason: '不能手里一份、存下来的又一份');
+      expect(find.text('以前写的'), findsNothing);
+    });
+
+    testWidgets('已经写过了：进来给看那份，不再花一次钱', (tester) async {
+      final repo = FakeAiRepo(providerList: oneChannel, reportList: [saved]);
+      await pumpReport(tester, repo, month: '2026-09', writeNow: true);
+
+      expect(repo.lastReportMonth, isNull);
+      expect(find.text(saved.content), findsOneWidget);
+    });
+
+    testWidgets('写到一半断了：写出来的留着，说清楚，只给一个「重试」', (tester) async {
+      final controller = StreamController<String>();
+      addTearDown(() async {
+        if (!controller.isClosed) await controller.close();
+      });
+      await pumpReport(
+        tester,
+        FakeAiRepo(providerList: oneChannel, reportStream: controller.stream),
+        month: '2026-09',
+      );
+      await tester.tap(find.text('写一份'));
+      await tester.pump();
+      controller.add('开头几句');
+      await tester.pump();
+      controller.addError(const ApiException(0, 'ai_error', '渠道余额不足'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('渠道余额不足'), findsOneWidget);
+      expect(find.text('开头几句'), findsOneWidget);
+      expect(find.text('没写完'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+      expect(find.text('重新写'), findsNothing);
+    });
+
+    testWidgets('没有渠道：以前写的照样能看，只是写不了新的', (tester) async {
+      await pumpReport(tester, FakeAiRepo(reportList: [saved]), month: '2026-09');
+
+      expect(find.text(saved.content), findsOneWidget);
+      expect(tester.widget<TextButton>(find.widgetWithText(TextButton, '重新写')).onPressed, isNull);
+      expect(find.text('还没有 AI 渠道'), findsNothing);
+    });
+
+    testWidgets('没有渠道也没有月报：说该先加渠道', (tester) async {
+      await pumpReport(tester, FakeAiRepo(), month: '2026-09');
+
+      expect(find.text('还没有 AI 渠道'), findsOneWidget);
+      expect(find.text('写一份'), findsNothing);
+    });
+
+    testWidgets('月报的时间按本地时区显示，不是服务端的 UTC', (tester) async {
       final createdAt = DateTime.utc(2026, 9, 30, 20, 5);
       final repo = FakeAiRepo(
         reportList: [
@@ -622,10 +898,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text(Dates.dateTimeLabel(createdAt.toLocal())), findsOneWidget);
+      expect(find.text('${Dates.dateTimeLabel(createdAt.toLocal())} 写的'), findsOneWidget);
       if (DateTime.now().timeZoneOffset != Duration.zero) {
         expect(
-          find.text(Dates.dateTimeLabel(createdAt)),
+          find.text('${Dates.dateTimeLabel(createdAt)} 写的'),
           findsNothing,
           reason: '直接读 UTC 的小时会差出一个时区（东八区差 8 小时、还会串到前一天）',
         );
@@ -637,7 +913,7 @@ void main() {
       addTearDown(() async {
         if (!controller.isClosed) await controller.close();
       });
-      final repo = FakeAiRepo(reportStream: controller.stream);
+      final repo = FakeAiRepo(providerList: oneChannel, reportStream: controller.stream);
       await tester.pumpWidget(
         wrap(
           const AiReportPage(),
@@ -646,7 +922,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('生成本月报告'));
+      await tester.tap(find.text('写一份'));
       await tester.pump();
       controller.add('九月：支出 3,210 元。');
       await tester.pump();
@@ -665,7 +941,7 @@ void main() {
 
       expect(find.textContaining('九月：支出 3,210 元。'), findsNothing);
       expect(find.textContaining('八月：这段属于上一次请求'), findsNothing);
-      expect(find.text('生成${Dates.monthLabel(previous)}报告'), findsOneWidget);
+      expect(find.text('${Dates.monthLabel(previous)}还没有月报'), findsOneWidget);
     });
   });
 
@@ -704,63 +980,224 @@ void main() {
       encryption: BackupEncryption(enabled: true, hasPassphrase: true),
     );
 
-    testWidgets('回填表单，口令写明「不填则保持不变」，远端列表带锁与大小', (tester) async {
-      tester.view.physicalSize = const Size(400, 1600);
+    /// 昨天夜里备成过一次。
+    final fine = BackupStatus(
+      lastRun: BackupRun(id: 'b1', ok: true, bytes: 1258291, finishedAt: DateTime(2026, 9, 12, 3)),
+      nextRun: DateTime(2026, 9, 13, 3),
+      history: [BackupRun(id: 'b1', ok: true, bytes: 1258291, finishedAt: DateTime(2026, 9, 12, 3))],
+    );
+
+    Finder field(String label) => find.ancestor(of: find.text(label), matching: find.byType(TextField));
+
+    Future<void> open(WidgetTester tester, FakeBackupRepo repo, {String role = 'admin', Size size = const Size(400, 1600)}) async {
+      tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-
-      final repo = FakeBackupRepo(
-        config_: config,
-        items: [
-          BackupItem(
-            name: 'famledger-20260913-030000.db.gz.enc',
-            bytes: 1258291,
-            modifiedAt: DateTime.now(),
-            encrypted: true,
-          ),
-        ],
-      );
       await pumpIn(
         tester,
-        await boot(overrides: [backupRepoProvider.overrideWithValue(repo)]),
+        await boot(role: role, overrides: [backupRepoProvider.overrideWithValue(repo)]),
         const BackupPage(),
       );
       await tester.pumpAndSettle();
+    }
 
-      final url = tester.widget<TextField>(
-        find.ancestor(of: find.text('地址'), matching: find.byType(TextField)),
-      );
-      expect(url.controller?.text, 'https://dav.jianguoyun.com/dav');
+    Future<void> openSettings(WidgetTester tester) async {
+      await tester.tap(find.text('备份设置'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('没配过：只问地址、用户名、口令，其余收着；存完当场备第一份', (tester) async {
+      final repo = FakeBackupRepo(config_: const BackupConfig());
+      await open(tester, repo);
+
+      expect(find.byType(TextField), findsNWidgets(3));
+      expect(find.text('每天 03:00 · 保留 14 份 · 不加密'), findsOneWidget);
+      expect(find.text('网盘上的备份'), findsNothing);
+
+      // 地址没填就按：说缺什么，不往外发
+      await tester.tap(find.text('保存并备份'));
+      await tester.pumpAndSettle();
+      expect(find.text('先填网盘的 WebDAV 地址。'), findsOneWidget);
+      expect(repo.saves, isEmpty);
+
+      await tester.enterText(field('地址'), 'https://dav.jianguoyun.com/dav/');
+      await tester.enterText(field('用户名'), 'mama@example.com');
+      await tester.enterText(field('口令'), 'app-pass');
+      await tester.tap(find.text('保存并备份'));
+      await tester.pumpAndSettle();
+
+      expect(repo.saves.single, {
+        'url': 'https://dav.jianguoyun.com/dav/',
+        'username': 'mama@example.com',
+        'password': 'app-pass',
+        'remoteDir': '',
+        'scheduleEnabled': true,
+        'hour': 3,
+        'keep': 14,
+        'encryptionEnabled': false,
+        'passphrase': '',
+      });
+      expect(repo.runs, 1);
+      expect(find.textContaining('上次备份：今天'), findsOneWidget);
+      expect(find.text('备份设置'), findsOneWidget);
+      expect(find.byType(TextField), findsNothing, reason: '备好了，设置就收起来');
+    });
+
+    testWidgets('「每天自动备份」是替人先开着的，关掉就听人的', (tester) async {
+      final repo = FakeBackupRepo(config_: const BackupConfig());
+      await open(tester, repo);
+      await tester.tap(find.text('更多'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('每天自动备份'));
+      await tester.pumpAndSettle();
+      expect(find.text('时间'), findsNothing, reason: '不自动备份就没有几点');
+
+      await tester.enterText(field('地址'), 'https://nas.example.com/dav');
+      await tester.tap(find.text('保存并备份'));
+      await tester.pumpAndSettle();
+      expect(repo.saves.single['scheduleEnabled'], isFalse);
+    });
+
+    testWidgets('第一份就没备成：说清原因，设置摊开着好改；改好再存又备一次', (tester) async {
+      const denied = ApiException(502, 'webdav_error', '用户名或口令不对（401）');
+      final repo = FakeBackupRepo(config_: const BackupConfig())
+        ..runFails = denied
+        ..listFails = denied;
+      await open(tester, repo);
+      await tester.enterText(field('地址'), 'https://nas.example.com/dav');
+      await tester.enterText(field('口令'), 'wrong');
+      await tester.tap(find.text('保存并备份'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('没备份成'), findsOneWidget);
+      expect(find.textContaining('用户名或口令不对'), findsOneWidget, reason: '原因只说一遍，列表不再报一次');
+      expect(find.text('网盘上的备份'), findsNothing);
+      expect(field('口令'), findsOneWidget);
+      expect(find.text('保存并备份'), findsOneWidget);
+
+      repo
+        ..runFails = null
+        ..listFails = null;
+      await tester.enterText(field('口令'), 'right');
+      await tester.tap(find.text('保存并备份'));
+      await tester.pumpAndSettle();
+      expect(repo.runs, 2);
+      expect(find.textContaining('上次备份：今天'), findsOneWidget);
+      expect(find.text('网盘上的备份'), findsOneWidget);
+    });
+
+    testWidgets('备份好好的、只是列表拉不下来：在列表那儿说，能重试', (tester) async {
+      final repo = FakeBackupRepo(config_: config, status_: fine)
+        ..listFails = const ApiException(502, 'webdav_error', '连接 WebDAV 失败：请求超时');
+      await open(tester, repo);
+
+      expect(find.text('网盘上的备份'), findsOneWidget);
+      expect(find.textContaining('请求超时'), findsOneWidget);
+
+      repo.listFails = null;
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('请求超时'), findsNothing);
+    });
+
+    testWidgets('配好了：先说备得怎么样，设置收着，只写要紧的几项', (tester) async {
+      await open(tester, FakeBackupRepo(config_: config, status_: fine));
+
+      expect(find.text('上次备份：${Dates.dateTimeLabel(DateTime(2026, 9, 12, 3))}'), findsOneWidget);
+      expect(find.text('1.2 MB · 下次：${Dates.dateTimeLabel(DateTime(2026, 9, 13, 3))}'), findsOneWidget);
+      expect(find.text('dav.jianguoyun.com · 每天 03:00 · 保留 14 份 · 加密'), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
+
+      await openSettings(tester);
+      expect(tester.widget<TextField>(field('地址')).controller?.text, 'https://dav.jianguoyun.com/dav');
       expect(find.text('已保存，不填则保持不变'), findsNWidgets(2));
-      expect(find.text('famledger-20260913-030000.db.gz.enc'), findsOneWidget);
-      expect(find.textContaining('1.2 MB'), findsOneWidget);
-      expect(find.byIcon(Icons.lock_outline), findsOneWidget);
+    });
+
+    testWidgets('备成过、这次没成：说原因和上一次成功，设置不自己摊开', (tester) async {
+      final failed = BackupRun(id: 'b2', ok: false, finishedAt: DateTime(2026, 9, 13, 3), message: '定时备份失败：网盘空间不够');
+      await open(
+        tester,
+        FakeBackupRepo(
+          config_: config,
+          status_: BackupStatus(lastRun: failed, nextRun: DateTime(2026, 9, 14, 3), history: [failed, ...fine.history]),
+        ),
+      );
+
+      expect(find.text('${Dates.dateTimeLabel(DateTime(2026, 9, 13, 3))} 没备份成'), findsOneWidget);
+      expect(find.textContaining('网盘空间不够'), findsOneWidget);
+      expect(find.textContaining('定时备份失败'), findsNothing);
+      expect(find.textContaining('上次成功：${Dates.dateTimeLabel(DateTime(2026, 9, 12, 3))}'), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
+    });
+
+    testWidgets('改时间、份数只是保存；改了连到哪儿才当场再备一份', (tester) async {
+      final repo = FakeBackupRepo(config_: config, status_: fine);
+      await open(tester, repo);
+      await openSettings(tester);
+
+      await tester.enterText(field('保留份数'), '30');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('保存设置'));
+      await tester.pumpAndSettle();
+      expect(repo.saves.single['keep'], 30);
+      expect(find.text('已保存'), findsOneWidget);
+      expect(repo.runs, 0);
+
+      await tester.enterText(field('网盘里的目录'), '/fam');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('保存并备份'));
+      await tester.pumpAndSettle();
+      expect(repo.saves.last['remoteDir'], '/fam');
+      expect(repo.runs, 1);
+    });
+
+    testWidgets('立即备份没连上：服务器没记到的失败也要说出来', (tester) async {
+      final repo = FakeBackupRepo(config_: config, status_: fine)
+        ..runFails = const ApiException(0, 'network', '连不上服务器')
+        ..recordsFailure = false;
+      await open(tester, repo);
+      await tester.tap(find.text('立即备份'));
+      await tester.pumpAndSettle();
+      expect(find.text(describeError(repo.runFails!)), findsOneWidget);
+      expect(find.textContaining('上次备份：'), findsOneWidget, reason: '上次备成的还是那一次');
+    });
+
+    testWidgets('备份列表按时间说，先列 5 份', (tester) async {
+      await open(
+        tester,
+        FakeBackupRepo(
+          config_: config,
+          status_: fine,
+          items: [
+            for (var day = 12; day > 4; day--)
+              BackupItem(
+                name: 'famledger-202609${day.toString().padLeft(2, '0')}-030000.db.gz.enc',
+                bytes: 1258291,
+                modifiedAt: DateTime(2026, 9, day, 3),
+                encrypted: true,
+              ),
+          ],
+        ),
+      );
+
+      expect(find.text(Dates.dateTimeLabel(DateTime(2026, 9, 12, 3))), findsOneWidget);
+      expect(find.text('1.2 MB · 已加密'), findsNWidgets(5));
+      expect(find.textContaining('famledger-'), findsNothing);
+      await tester.tap(find.text('再看 3 份'));
+      await tester.pumpAndSettle();
+      expect(find.text('恢复'), findsNWidgets(8));
+      expect(find.textContaining('再看'), findsNothing);
     });
 
     testWidgets('测试连接用表单里现在填的值，不用先保存；口令框留空就传空', (tester) async {
-      tester.view.physicalSize = const Size(400, 1600);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      final repo = FakeBackupRepo(config_: config, status_: fine);
+      await open(tester, repo);
+      await openSettings(tester);
 
-      final repo = FakeBackupRepo(config_: config);
-      await pumpIn(
-        tester,
-        await boot(overrides: [backupRepoProvider.overrideWithValue(repo)]),
-        const BackupPage(),
-      );
-      await tester.pumpAndSettle();
-
-      // 改了地址和远端目录，不点「保存设置」直接测
-      await tester.enterText(
-        find.ancestor(of: find.text('地址'), matching: find.byType(TextField)),
-        '  https://nas-webdav.example.com/Web/  ',
-      );
-      await tester.enterText(
-        find.ancestor(of: find.text('远端目录'), matching: find.byType(TextField)),
-        '/fam',
-      );
+      // 改了地址和目录，不保存直接测
+      await tester.enterText(field('地址'), '  https://nas-webdav.example.com/Web/  ');
+      await tester.enterText(field('网盘里的目录'), '/fam');
       await tester.tap(find.text('测试连接'));
       await tester.pumpAndSettle();
 
@@ -773,51 +1210,36 @@ void main() {
       expect(find.text('连接成功：/famledger 下已有 0 个备份'), findsOneWidget);
 
       // 这次填了口令就一起带上
-      await tester.enterText(
-        find.ancestor(of: find.text('口令'), matching: find.byType(TextField)),
-        'app-pass',
-      );
+      await tester.enterText(field('口令'), 'app-pass');
       await tester.tap(find.text('测试连接'));
       await tester.pumpAndSettle();
       expect(repo.tested?['password'], 'app-pass');
+      expect(repo.saves, isEmpty);
     });
 
     testWidgets('恢复前先说清楚会留一份 pre-restore 副本', (tester) async {
-      tester.view.physicalSize = const Size(400, 1600);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
       final repo = FakeBackupRepo(
         config_: config,
-        items: [
-          const BackupItem(name: 'famledger-20260913-030000.db.gz', bytes: 1024),
-        ],
+        status_: fine,
+        items: [BackupItem(name: 'famledger-20260913-030000.db.gz', bytes: 1024, modifiedAt: DateTime(2026, 9, 13, 3))],
       );
-      await pumpIn(
-        tester,
-        await boot(overrides: [backupRepoProvider.overrideWithValue(repo)]),
-        const BackupPage(),
-      );
-      await tester.pumpAndSettle();
+      await open(tester, repo);
 
       await tester.tap(find.text('恢复'));
       await tester.pumpAndSettle();
 
+      expect(find.text('用「${Dates.dateTimeLabel(DateTime(2026, 9, 13, 3))}」这份备份换掉现在的数据？'), findsOneWidget);
       expect(find.textContaining('pre-restore-*.db'), findsOneWidget);
+      expect(find.textContaining('famledger-20260913-030000.db.gz'), findsOneWidget);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
       expect(repo.restored, isNull);
     });
 
     testWidgets('恢复成功后表单按恢复出来的那个库重填', (tester) async {
-      tester.view.physicalSize = const Size(400, 1600);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
       final repo = FakeBackupRepo(
         config_: config,
+        status_: fine,
         items: [
           const BackupItem(name: 'famledger-20260913-030000.db.gz', bytes: 1024),
         ],
@@ -832,12 +1254,7 @@ void main() {
           encryption: BackupEncryption(),
         ),
       );
-      await pumpIn(
-        tester,
-        await boot(overrides: [backupRepoProvider.overrideWithValue(repo)]),
-        const BackupPage(),
-      );
-      await tester.pumpAndSettle();
+      await open(tester, repo);
 
       await tester.tap(find.text('恢复'));
       await tester.pumpAndSettle();
@@ -846,27 +1263,28 @@ void main() {
 
       expect(repo.restored, 'famledger-20260913-030000.db.gz');
       expect(find.textContaining('pre-restore-20260913-101500.db'), findsOneWidget);
-      final url = tester.widget<TextField>(
-        find.ancestor(of: find.text('地址'), matching: find.byType(TextField)),
+      // 备份配置就存在被换掉的那个库里，摘要和表单都得跟着换
+      expect(find.text('dav.other.com · 不自动备份 · 保留 7 份 · 不加密'), findsOneWidget);
+      await openSettings(tester);
+      expect(tester.widget<TextField>(field('地址')).controller?.text, 'https://dav.other.com/dav');
+    });
+
+    testWidgets('窄屏大字号不溢出', (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final repo = FakeBackupRepo(
+        config_: config,
+        status_: fine,
+        items: [BackupItem(name: 'a.db.gz.enc', bytes: 1024, modifiedAt: DateTime(2026, 9, 13, 3), encrypted: true)],
       );
-      expect(
-        url.controller?.text,
-        'https://dav.other.com/dav',
-        reason: '备份配置就存在被换掉的那个库里，表单得跟着换',
-      );
+      await open(tester, repo, size: const Size(320, 3200));
+      await openSettings(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.text('测试连接'), findsOneWidget);
     });
 
     testWidgets('不是管理员就直说「只有管理员能配置备份」', (tester) async {
-      final repo = FakeBackupRepo(config_: config);
-      await pumpIn(
-        tester,
-        await boot(
-          role: 'member',
-          overrides: [backupRepoProvider.overrideWithValue(repo)],
-        ),
-        const BackupPage(),
-      );
-      await tester.pumpAndSettle();
+      await open(tester, FakeBackupRepo(config_: config), role: 'member');
 
       expect(find.text('只有管理员能配置备份'), findsOneWidget);
       expect(find.text('保存设置'), findsNothing);

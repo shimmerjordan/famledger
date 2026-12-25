@@ -4,7 +4,7 @@ import 'json_utils.dart';
 import 'perk_math.dart';
 import 'perks.dart';
 
-// 扣费特征与扣费线索（spec §2 pay_pattern、§4 GET /memberships/charge-hints、§5「要处理」）。
+// 扣费特征与扣费线索（spec §2 pay_pattern、§4 GET /memberships/charge-hints、§5「待处理」）。
 // 服务端 lib/perks_schema.js payPatternOf 规整写入、lib/charge_hints.js 找线索；这里是 App 端的形状和说法。
 
 /// 会员的扣费特征：商户或备注里含任一关键词、金额落在 [minCents, maxCents]（缺哪头哪头不设限）的确认支出，
@@ -83,7 +83,7 @@ const int chargeHintExpiredDays = 15;
 const int chargeHintAheadDays = 7;
 
 /// 这张卡可能有扣费线索：设了扣费特征、没归档、能续费、到期日在线索窗口里（服务端 chargeHints 的同一组条件）。
-/// 线索第一次还没取回来时，「要处理」里这张卡的「续了 / 停了」先等一等，免得线索一到整行换掉、手快点错。
+/// 线索第一次还没取回来时，「待处理」里这张卡的「续了 / 停了」先等一等，免得线索一到整行换掉、手快点错。
 bool mayHaveChargeHint(Membership m, DateTime today) {
   final end = parseDay(m.expiresOn);
   if (m.archived || end == null || !renewPeriodMonths.containsKey(m.feePeriod)) return false;
@@ -138,6 +138,6 @@ String perkSlashDay(String iso, DateTime today) {
   return d.year == today.year ? '${d.month}/${d.day}' : '${d.year}/${d.month}/${d.day}';
 }
 
-/// 「已看到 9/3 扣 ¥30.00 → 续到 10/3」（spec §5「要处理」）。
+/// 「已看到 9/3 扣 ¥30.00 → 续到 10/3」（spec §5「待处理」）。
 String chargeHintLine(ChargeHint hint, DateTime today) =>
     '已看到 ${perkSlashDay(hint.occurredOn, today)} 扣 ${Money.format(hint.amountCents)} → 续到 ${perkSlashDay(hint.renewTo, today)}';

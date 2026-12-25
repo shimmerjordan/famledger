@@ -15,51 +15,49 @@ AssetsBackend worthBackend({List<Map<String, dynamic>> assets = const []}) =>
       ..investMarketCents = 52000
       ..physical = {'valueCents': 881999, 'includedCents': 589588, 'count': 2};
 
-Future<void> expand(WidgetTester tester) async {
-  await tester.tap(find.byKey(const ValueKey('net-worth-strip')));
-  await settle(tester);
-}
-
 SwitchListTile switchTile(WidgetTester tester) =>
     tester.widget<SwitchListTile>(find.byKey(const ValueKey('net-worth-switch')));
 
-Finder get _breakdown => find.byKey(const ValueKey('net-worth-breakdown'));
-
-String breakdownText(WidgetTester tester) => tester.widget<Text>(_breakdown).data!;
-
 void main() {
   group('资产页的净资产总览', () {
-    testWidgets('折叠：净资产 + 一行分项（标签说清口径）；点开是现金流、可支配、投资、实物各一行带说明，和开关', (tester) async {
+    testWidgets('折叠：只有净资产一行；点开是现金流、理财、实物各一行带短说明，和开关', (tester) async {
       await pumpAssetsAt(tester, bootAssets(worthBackend()), '/assets?tab=items');
 
       expect(find.text('净资产'), findsOneWidget);
       expect(find.text('¥16,215.88'), findsOneWidget);
-      // 没有目标/储备模块攒着钱：可支配就是现金流，折叠行不重复写。
-      expect(breakdownText(tester), '现金流 ¥9,800.00 · 理财 ¥520.00 · 实物计入 ¥5,895.88');
+      expect(worthFigures(tester), isEmpty, reason: '分项点开才列，不在一行里挤成省略号');
       expect(find.byKey(const ValueKey('net-worth-details')), findsNothing);
+      expect(
+        tester.getSize(find.byKey(const ValueKey('net-worth-strip'))).height,
+        inInclusiveRange(48, 56),
+        reason: '一行高，又够手指点',
+      );
       expect(
         tester.getBottomLeft(find.byKey(const ValueKey('net-worth-strip'))).dy,
         lessThanOrEqualTo(tester.getTopLeft(find.byType(TabBar)).dy),
         reason: 'Tab 在总览下面',
       );
 
-      await expand(tester);
+      await expandWorth(tester);
       expect(find.byKey(const ValueKey('net-worth-details')), findsOneWidget);
-      expect(find.text('现金流'), findsOneWidget);
-      expect(find.text('现金、银行卡、支付宝……已减信用卡欠款'), findsOneWidget);
-      expect(find.text('可支配现金流'), findsOneWidget);
-      expect(find.text('目标、储备板块没攒着钱，和现金流一样'), findsOneWidget);
-      expect(find.text('¥9,800.00'), findsNWidgets(2), reason: '现金流、可支配各一个');
-      expect(find.text('理财'), findsWidgets);
-      expect(find.text('¥520.00'), findsOneWidget);
-      expect(find.text('各品类估值合计 ¥520.00'), findsOneWidget, reason: '没挂账户：估值就是这个数');
-      expect(find.text('实物计入'), findsOneWidget);
-      expect(find.text('¥5,895.88'), findsOneWidget);
-      expect(find.text('估值 ¥8,819.99，按类别计入'), findsOneWidget);
+      // 没有目标/储备板块攒着钱：可支配就是现金流，不重复列。
+      expect(worthFigures(tester), ['现金流 ¥9,800.00', '理财 ¥520.00', '实物计入 ¥5,895.88']);
+      expect(find.text('已减信用卡欠款'), findsOneWidget);
+      expect(find.text('各品类估值合计'), findsOneWidget, reason: '没挂账户：估值就是这个数');
+      expect(find.text('总估值 ¥8,819.99'), findsOneWidget);
       expect(switchTile(tester).value, isTrue);
     });
 
-    testWidgets('目标/储备基金攒着钱：可支配 = 现金流 − 专款，折叠行、展开的说明都写出来', (tester) async {
+    testWidgets('只有账户：点开只有现金流一行，没记过的理财、债务、实物不占行', (tester) async {
+      final backend = AssetsBackend()
+        ..accountBalances = {'bank': 500000}
+        ..physical = {'valueCents': 0, 'includedCents': 0, 'count': 0};
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
+      await expandWorth(tester);
+      expect(worthFigures(tester), ['现金流 ¥5,000.00']);
+    });
+
+    testWidgets('目标/储备基金攒着钱：可支配 = 现金流 − 专款，单列一行带说明', (tester) async {
       final backend = worthBackend()
         ..extraFunds = [
           {'id': 'f3', 'name': '应急', 'kind': 'reserve', 'sortOrder': 2},
@@ -69,13 +67,9 @@ void main() {
         ..fundBalances = {'f1': 200000, 'f3': 300000, 'f4': -50000};
       await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
 
-      expect(
-        breakdownText(tester),
-        '现金流 ¥9,800.00 · 可支配 ¥6,800.00 · 理财 ¥520.00 · 实物计入 ¥5,895.88',
-      );
-      await expand(tester);
-      expect(find.text('¥6,800.00'), findsOneWidget);
-      expect(find.text('已扣目标、储备板块攒着的 ¥3,000.00'), findsOneWidget);
+      await expandWorth(tester);
+      expect(worthFigures(tester), ['现金流 ¥9,800.00', '可支配现金流 ¥6,800.00', '理财 ¥520.00', '实物计入 ¥5,895.88']);
+      expect(find.text('已扣目标、储备里攒的'), findsOneWidget);
     });
 
     testWidgets('宽屏（≥ 840）：总览和下面的四段一样宽，分项排成一行格子带口径，不用展开；展开只剩动作', (tester) async {
@@ -91,14 +85,18 @@ void main() {
         size: const Size(1400, 900),
       );
 
-      for (final key in ['total', 'cash', 'disposable', 'invest', 'physical']) {
+      for (final key in ['total', 'cash', 'invest', 'physical']) {
         expect(find.byKey(ValueKey('net-worth-figure-$key')), findsOneWidget, reason: key);
       }
-      expect(find.byKey(const ValueKey('net-worth-breakdown')), findsNothing, reason: '格子代替了那一行小字');
+      expect(
+        find.byKey(const ValueKey('net-worth-figure-disposable')),
+        findsNothing,
+        reason: '没有专款攒着，和现金流一样就不单列',
+      );
       expect(find.text('现金流 + 理财 + 实物计入'), findsOneWidget);
-      expect(find.text('现金、银行卡、支付宝……已减信用卡欠款'), findsOneWidget);
-      expect(find.text('各品类估值合计 ¥15,120.00'), findsOneWidget);
-      expect(find.text('估值 ¥8,819.99，按类别计入'), findsOneWidget);
+      expect(find.text('已减信用卡欠款'), findsOneWidget);
+      expect(find.text('各品类估值合计'), findsOneWidget);
+      expect(find.text('总估值 ¥8,819.99'), findsOneWidget);
       expect(find.byKey(const ValueKey('net-worth-details')), findsNothing);
       // 整行：第一格和 Tab 一样靠左，箭头顶在右边，不是收窄居中。
       final strip = find.byKey(const ValueKey('net-worth-strip'));
@@ -114,7 +112,7 @@ void main() {
         greaterThan(tester.getTopRight(tabs).dx - 40),
       );
 
-      await expand(tester);
+      await expandWorth(tester);
       expect(find.byKey(const ValueKey('net-worth-details')), findsOneWidget);
       expect(find.byKey(const ValueKey('net-worth-accounts')), findsOneWidget);
       // 宽屏的开关是行内的：说明紧挨着开关，整块顶在右边；「管理账户」顶在左边（两端对齐）。
@@ -145,25 +143,25 @@ void main() {
         ..accountBalances['inv'] = 1460000;
       await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
 
-      expect(breakdownText(tester), '现金流 ¥9,800.00 · 理财 ¥15,120.00 · 实物计入 ¥5,895.88');
       expect(find.text('¥30,815.88'), findsOneWidget, reason: '9800 + 15120 + 5895.88');
-      await expand(tester);
-      expect(find.text('各品类估值合计 ¥15,120.00'), findsOneWidget);
+      await expandWorth(tester);
+      expect(worthFigures(tester), ['现金流 ¥9,800.00', '理财 ¥15,120.00', '实物计入 ¥5,895.88']);
+      expect(find.text('各品类估值合计'), findsOneWidget);
     });
 
     testWidgets('老服务端没有分项：现金流是全部账户、理财只剩补差，照样能看', (tester) async {
       final backend = worthBackend()..legacyOverview = true;
       await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
-      expect(breakdownText(tester), '现金流 ¥9,800.00 · 理财 ¥520.00 · 实物计入 ¥5,895.88');
-      await expand(tester);
-      expect(find.text('账户余额合计，已减信用卡欠款'), findsOneWidget);
+      await expandWorth(tester);
+      expect(worthFigures(tester), ['现金流 ¥9,800.00', '理财 ¥520.00', '实物计入 ¥5,895.88']);
+      expect(find.text('全部账户，已减信用卡欠款'), findsOneWidget);
       expect(find.text('账户余额以外的那部分'), findsOneWidget);
     });
 
     testWidgets('管理员关掉「实物计入净资产」：开关先翻、等总览回来才放开；净资产和分项跟着变', (tester) async {
       final backend = worthBackend();
       await pumpAssetsAt(tester, bootAssets(backend, session: await sessionAs('admin')), '/assets?tab=items');
-      await expand(tester);
+      await expandWorth(tester);
 
       backend.delayNext['GET /stats/overview'] = const Duration(seconds: 2);
       final toggle = find.byKey(const ValueKey('net-worth-switch'));
@@ -184,9 +182,8 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
       await settle(tester);
       expect(find.text('¥10,320.00'), findsOneWidget);
-      expect(breakdownText(tester), '现金流 ¥9,800.00 · 理财 ¥520.00 · 不含实物');
-      expect(find.text('实物估值'), findsOneWidget);
-      expect(find.text('不计入净资产，打开开关后计入 ¥5,895.88'), findsOneWidget);
+      expect(worthFigures(tester), ['现金流 ¥9,800.00', '理财 ¥520.00', '实物估值 ¥8,819.99']);
+      expect(find.text('没计入净资产'), findsOneWidget);
       expect(switchTile(tester).value, isFalse);
       expect(switchTile(tester).onChanged, isNotNull);
     });
@@ -194,7 +191,7 @@ void main() {
     testWidgets('成员：开关是灰的，写明只有管理员能改，不发请求', (tester) async {
       final backend = worthBackend();
       await pumpAssetsAt(tester, bootAssets(backend, session: await sessionAs('member')), '/assets?tab=items');
-      await expand(tester);
+      await expandWorth(tester);
 
       expect(switchTile(tester).onChanged, isNull);
       expect(find.text('只有管理员能改这个开关。'), findsOneWidget);
@@ -207,7 +204,7 @@ void main() {
       final backend = worthBackend()
         ..failNext['PATCH /settings'] = (500, 'boom', '服务器开小差了');
       await pumpAssetsAt(tester, bootAssets(backend, session: await sessionAs('admin')), '/assets?tab=items');
-      await expand(tester);
+      await expandWorth(tester);
 
       await tapVisible(tester, find.byKey(const ValueKey('net-worth-switch')));
       expect(find.text('服务器开小差了'), findsOneWidget);
@@ -221,8 +218,8 @@ void main() {
       await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
 
       expect(find.text('¥10,320.00'), findsOneWidget);
-      expect(breakdownText(tester), '现金流 ¥9,800.00 · 理财 ¥520.00');
-      await expand(tester);
+      await expandWorth(tester);
+      expect(worthFigures(tester), ['现金流 ¥9,800.00', '理财 ¥520.00']);
       expect(find.byKey(const ValueKey('net-worth-switch')), findsNothing);
     });
 
@@ -246,7 +243,7 @@ void main() {
       final backend = worthBackend(assets: [assetJson('a1')]);
       await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
       await tapVisible(tester, find.byKey(const ValueKey('asset-a1')));
-      expect(find.text('计入（跟随类别）'), findsOneWidget);
+      expect(find.text('计入 · 跟随类别'), findsOneWidget);
       await tester.pageBack();
       await settle(tester);
 
@@ -259,7 +256,6 @@ void main() {
 
       expect(backend.requests('GET', '/stats/overview').length, greaterThan(before));
       expect(find.text('¥10,320.00'), findsOneWidget);
-      expect(breakdownText(tester), endsWith('不含实物'));
       await tapVisible(tester, find.byKey(const ValueKey('asset-a1')));
       expect(find.text('暂不计入（总开关已关）'), findsOneWidget);
     });
@@ -318,7 +314,7 @@ void main() {
       for (final size in kWidths) {
         testWidgets('@${size.width.toInt()}', (tester) async {
           await pumpAssetsAt(tester, bootAssets(worthBackend()..investMarketCents = 1512000), '/assets?tab=items', size: size);
-          await expand(tester);
+          await expandWorth(tester);
           expect(find.byKey(const ValueKey('net-worth-details')), findsOneWidget);
           expect(tester.takeException(), isNull);
         });
@@ -334,7 +330,7 @@ void main() {
       );
       // 从第一帧（总览和物品页都是骨架）起就不许有溢出。
       expect(tester.takeException(), isNull);
-      await expand(tester);
+      await expandWorth(tester);
       expect(tester.takeException(), isNull);
       expect(find.byType(TabBar), findsOneWidget);
       // 明细在总览自己的区域里滚，开关照样够得着。
@@ -369,23 +365,6 @@ void main() {
       await settle(tester);
       expect(tester.getSize(find.byType(AnimatedSize)).height, full);
     });
-  });
-
-  test('netWorthBreakdown：没有持仓影响不写投资；没有在用的物品不写实物', () {
-    const accountsOnly = StatsOverview(
-      netWorthCents: 500000,
-      assetsCents: 500000,
-      liabilitiesCents: 0,
-      month: MonthStats(),
-      accounts: [AccountBalance(accountId: 'bank', balanceCents: 500000)],
-      netWorthExPhysicalCents: 500000,
-      physical: PhysicalSummary(counted: true),
-    );
-    expect(netWorthBreakdown(accountsOnly), '现金流 ¥5,000.00');
-    expect(
-      netWorthBreakdown(accountsOnly, reserved: const CurrencyAmounts({'CNY': 100000})),
-      '现金流 ¥5,000.00 · 可支配 ¥4,000.00',
-    );
   });
 
   test('可支配现金流 = 账户净额 − 目标/储备基金的正余额；超支的、日常的基金都不扣', () {
@@ -433,6 +412,5 @@ void main() {
     );
     expect(cashFlowAmounts(o), const CurrencyAmounts({'CNY': 1000000, 'USD': 50000}));
     expect(disposableAmounts(o, funds), const CurrencyAmounts({'CNY': 1000000, 'USD': 30000}), reason: '人民币超支不扣，美元攒着的 200 扣美元');
-    expect(netWorthBreakdown(o, reserved: reservedAmounts(o, funds)), '现金流 ¥10,000.00 + \$500.00 · 可支配 ¥10,000.00 + \$300.00');
   });
 }

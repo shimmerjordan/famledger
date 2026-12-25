@@ -4,9 +4,9 @@ import '../../app/theme.dart';
 import '../../core/colors.dart';
 import '../widgets/widgets.dart';
 
-/// 设置各页共用的小零件：编辑弹层、颜色/图标/emoji 选择、破坏性确认。
+/// 管理类页面（「我的」各子页、周期账单）共用的小零件：编辑弹层、颜色/图标/emoji 选择、破坏性确认。
 ///
-/// 只服务 `lib/ui/settings/` 内部，不往 `ui/widgets/` 里塞（那是全局组件的地方）。
+/// 只给这类页面用，不往 `ui/widgets/` 里塞（那是全局组件的地方）。
 
 /// 打开一个编辑表单。编辑一律用底部弹层，对话框只留给破坏性确认（DESIGN.md）。
 Future<T?> showManageSheet<T>(BuildContext context, WidgetBuilder builder) =>

@@ -142,8 +142,8 @@ final aiPresetsProvider = FutureProvider<List<AiPreset>>(
   (ref) => ref.watch(aiRepoProvider).presets(),
 );
 
-/// 某月已生成的月报（新的在前）。
-final aiReportsProvider = FutureProvider.family<List<AiReport>, String>(
+/// 某月已生成的月报（新的在前）。离开页面就丢掉：别的设备可能刚写了一份，下次进来重取。
+final aiReportsProvider = FutureProvider.autoDispose.family<List<AiReport>, String>(
   (ref, month) => ref.watch(aiRepoProvider).reports(month: month),
 );
 

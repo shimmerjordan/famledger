@@ -246,18 +246,14 @@ class _AiProviderFormSheetState extends ConsumerState<AiProviderFormSheet> {
         ),
         ManageField(
           label: '密钥',
-          child: TextField(
+          child: PasswordField(
             controller: _apiKey,
-            obscureText: true,
-            autocorrect: false,
-            enableSuggestions: false,
-            decoration: InputDecoration(
-              helperText: _isNew
-                  ? '只会存在你自己的服务器上，之后只看得到尾号'
-                  : (provider!.hasKey && tail != null
-                        ? '已保存 …$tail，留空表示不修改'
-                        : '还没填过密钥'),
-            ),
+            what: '密钥',
+            helperText: _isNew
+                ? '只会存在你自己的服务器上，之后只看得到尾号'
+                : (provider!.hasKey && tail != null
+                      ? '已保存 …$tail，留空表示不修改'
+                      : '还没填过密钥'),
           ),
         ),
         ManageField(

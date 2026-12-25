@@ -480,6 +480,7 @@ class PerkImportResult {
     this.updated = const {},
     this.autoMerged = const [],
     this.ids = const {},
+    this.alreadyRecorded = 0,
     this.replayed = false,
   });
 
@@ -495,6 +496,9 @@ class PerkImportResult {
 
   /// 草稿里的 key → 落库后的 id
   final Map<String, String> ids;
+
+  /// 选了「同时记一笔」、其实付款时就在账上的有几笔：认的是那几笔，没有再记。
+  final int alreadyRecorded;
   final bool replayed;
 
   int createdOf(String kind) => created[kind] ?? 0;
@@ -505,6 +509,7 @@ class PerkImportResult {
     updated: jsonMap(json['updated']).map((k, v) => MapEntry(k, jsonInt(v))),
     autoMerged: jsonMapList(json['autoMerged']),
     ids: jsonMap(json['ids']).map((k, v) => MapEntry(k, jsonString(v))),
+    alreadyRecorded: jsonInt(json['alreadyRecorded']),
     replayed: jsonBool(json['replayed']),
   );
 }

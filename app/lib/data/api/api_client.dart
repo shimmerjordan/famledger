@@ -269,8 +269,9 @@ class ApiClient {
     return ApiException(
       0,
       'network',
-      '连不上服务器：${_short(e)}',
+      '连不上服务器',
       maybeSent: maybeSent(e),
+      details: {'cause': _short(e)}, // 异常原文留给排查用，不往界面上糊
     );
   }
 

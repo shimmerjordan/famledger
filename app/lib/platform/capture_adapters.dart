@@ -1,5 +1,6 @@
 import '../capture/capture_types.dart';
 import '../capture/classifier.dart';
+import '../capture/merchant_memory.dart';
 import '../capture/pipeline.dart';
 import '../data/models/models.dart';
 import '../data/repos/ledger_repo.dart';
@@ -8,7 +9,7 @@ import '../data/repos/ledger_repo.dart';
 
 List<ClassifierCandidate> categoryCandidates(Iterable<Category> categories) => [
   for (final c in categories)
-    if (!c.archived) ClassifierCandidate(id: c.id, name: c.name),
+    if (!c.archived) ClassifierCandidate(id: c.id, name: c.name, kind: c.kind),
 ];
 
 List<ClassifierCandidate> fundCandidates(Iterable<Fund> funds) => [
@@ -76,12 +77,14 @@ CapturePipelineConfig pipelineConfig({
 );
 
 /// 用一份主数据 + 家庭设置装配管线（模型来自 [store]，没有就种子训练并落盘）。
+/// [memory] 是这家人记过的商户，拿不到就不给。
 Future<CapturePipeline> buildPipeline({
   required CaptureStore store,
   required CaptureApi api,
   required LedgerData ledger,
   required CaptureSettings settings,
   required String memberId,
+  MerchantMemory? memory,
   DateTime Function()? now,
 }) => CapturePipeline.bootstrap(
   store: store,
@@ -93,5 +96,6 @@ Future<CapturePipeline> buildPipeline({
   rules: captureRules(ledger.rules),
   defaultFundId: resolveDefaultFundId(ledger, settings),
   defaultAccountId: resolveDefaultAccountId(ledger, settings),
+  memory: memory,
   now: now,
 );

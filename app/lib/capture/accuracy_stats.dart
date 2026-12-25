@@ -8,6 +8,9 @@ enum AccuracySource {
   /// 命中了一条用户自己写的规则。
   rule,
 
+  /// 商户记忆给的：这家店以前一直这么记。
+  memory,
+
   /// 本地朴素贝叶斯给的。
   nb,
 
@@ -20,12 +23,13 @@ enum AccuracySource {
 
 /// [ClassifyResult.reason] → [AccuracySource]。
 ///
-/// `reason`可能是 `rule:xxx`、`nb`、`rule:xxx+nb`（规则只定了账户，类别仍
-/// 来自 NB）、`ai`、或 `default`。归类时 ai 优先于 nb 优先于 rule ——
+/// `reason`可能是 `rule:xxx`、`memory`、`nb`、`rule:xxx+nb`（规则只定了账户，类别仍
+/// 来自 NB）、`ai`、或 `default`。归类时 ai 优先于 nb 优先于 memory 优先于 rule ——
 /// 这反映的是「这一次类别/基金的判断到底信了谁」，不是「有没有任何规则命中」。
 AccuracySource accuracySourceOfReason(String reason) {
   if (reason.contains('ai')) return AccuracySource.ai;
   if (reason.contains('nb')) return AccuracySource.nb;
+  if (reason.contains('memory')) return AccuracySource.memory;
   if (reason.startsWith('rule:')) return AccuracySource.rule;
   return AccuracySource.fallback;
 }

@@ -35,6 +35,7 @@ String formatAmounts(
 ///   后面注一句「不含 X（缺汇率）」。
 ///
 /// 第一个币种用 [size]，后面的小一号，读的时候主次分明。
+/// 放在窄格子里用 [stacked]：一种币一行，太长的那一行自己缩小，不连累别的。
 class CurrencyTotal extends ConsumerStatefulWidget {
   const CurrencyTotal(
     this.amounts, {
@@ -44,6 +45,7 @@ class CurrencyTotal extends ConsumerStatefulWidget {
     this.color,
     this.muted = false,
     this.alignEnd = false,
+    this.stacked = false,
   });
 
   final CurrencyAmounts amounts;
@@ -54,6 +56,9 @@ class CurrencyTotal extends ConsumerStatefulWidget {
 
   /// 放在行尾（列表右边）时右对齐。
   final bool alignEnd;
+
+  /// 一种币一行，放不下就缩小而不是截断。
+  final bool stacked;
 
   @override
   ConsumerState<CurrencyTotal> createState() => _CurrencyTotalState();
@@ -78,6 +83,25 @@ class _CurrencyTotalState extends ConsumerState<CurrencyTotal> {
     muted: widget.muted,
   );
 
+  Widget _lay(List<Widget> parts, {double spacing = 10}) {
+    if (!widget.stacked) {
+      return parts.length == 1
+          ? parts.single
+          : Wrap(
+              spacing: spacing,
+              runSpacing: 2,
+              alignment: widget.alignEnd ? WrapAlignment.end : WrapAlignment.start,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: parts,
+            );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: widget.alignEnd ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+      children: [for (final part in parts) FittedBox(fit: BoxFit.scaleDown, child: part)],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -85,31 +109,24 @@ class _CurrencyTotalState extends ConsumerState<CurrencyTotal> {
     final base = fx.base;
     final target = ref.watch(displayCurrencyOverrideProvider);
     final nonZero = widget.amounts.nonZero;
-    final align = widget.alignEnd ? WrapAlignment.end : WrapAlignment.start;
 
     if (target != null) {
       final r = widget.amounts.convert(fx, target);
-      final main = _money(r.cents, target, widget.size);
-      if (r.missing.isEmpty) return main;
-      return Wrap(
-        spacing: 6,
-        alignment: align,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          main,
+      return _lay(spacing: 6, [
+        _money(r.cents, target, widget.size),
+        if (r.missing.isNotEmpty)
           Text(
             '不含 ${r.missing.join('、')}（缺汇率）',
             key: const ValueKey('currency-missing'),
             style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
           ),
-        ],
-      );
+      ]);
     }
 
-    if (nonZero.isEmpty) return _money(0, base, widget.size);
+    if (nonZero.isEmpty) return _lay([_money(0, base, widget.size)]);
     if (nonZero.length == 1) {
       final only = nonZero.entries.first;
-      return _money(only.value, only.key, widget.size);
+      return _lay([_money(only.value, only.key, widget.size)]);
     }
 
     // 排序：基准币、显示币种（按设置里的顺序）、其余按代码。
@@ -128,29 +145,23 @@ class _CurrencyTotalState extends ConsumerState<CurrencyTotal> {
       hidden = const [];
     }
     final small = _smaller(widget.size);
-    return Wrap(
-      spacing: 10,
-      runSpacing: 2,
-      alignment: align,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        for (var i = 0; i < visible.length; i++) _money(nonZero[visible[i]]!, visible[i], i == 0 ? widget.size : small),
-        if (_expanded) for (final c in hidden) _money(nonZero[c]!, c, small),
-        if (hidden.isNotEmpty)
-          InkWell(
-            key: const ValueKey('currency-more'),
-            borderRadius: BorderRadius.circular(8),
-            onTap: () => setState(() => _expanded = !_expanded),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-              child: Text(
-                _expanded ? '收起' : '+${hidden.length} 种',
-                semanticsLabel: _expanded ? '收起其他币种' : '还有 ${hidden.length} 种外币，点开看',
-                style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.primary),
-              ),
+    return _lay([
+      for (var i = 0; i < visible.length; i++) _money(nonZero[visible[i]]!, visible[i], i == 0 ? widget.size : small),
+      if (_expanded) for (final c in hidden) _money(nonZero[c]!, c, small),
+      if (hidden.isNotEmpty)
+        InkWell(
+          key: const ValueKey('currency-more'),
+          borderRadius: BorderRadius.circular(8),
+          onTap: () => setState(() => _expanded = !_expanded),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            child: Text(
+              _expanded ? '收起' : '+${hidden.length} 种',
+              semanticsLabel: _expanded ? '收起其他币种' : '还有 ${hidden.length} 种外币，点开看',
+              style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.primary),
             ),
           ),
-      ],
-    );
+        ),
+    ]);
   }
 }

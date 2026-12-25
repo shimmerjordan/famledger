@@ -11,7 +11,12 @@ import 'perk_import_draft.dart';
 // 预览里长按多选后的批量操作（spec §6）：设领取平台、设周期、设价值、移到另一张卡下（取消勾选直接在底栏做）。
 // 都只改草稿，不往库里写。
 
-Future<T?> _sheet<T>(BuildContext context, String title, List<Widget> children) => showModalBottomSheet<T>(
+/// [children] 里点中一项就调 `pick`：弹层开在最外层，拿页面自己的 context 去 pop，关掉的是预览页、草稿就没了。
+Future<T?> _sheet<T>(
+  BuildContext context,
+  String title,
+  List<Widget> Function(ValueChanged<T> pick) children,
+) => showModalBottomSheet<T>(
   useRootNavigator: true,
   context: context,
   isScrollControlled: true,
@@ -27,7 +32,7 @@ Future<T?> _sheet<T>(BuildContext context, String title, List<Widget> children) 
           padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 0, LedgerLayout.pagePadding, 8),
           child: Text(title, style: Theme.of(context).textTheme.titleMedium),
         ),
-        ...children,
+        ...children((value) => Navigator.of(context).pop(value)),
       ],
     ),
   ),
@@ -36,18 +41,18 @@ Future<T?> _sheet<T>(BuildContext context, String title, List<Widget> children) 
 /// 设领取平台：草稿里的平台、账本里已有的平台，或「会员本平台」。
 Future<void> showBatchClaimSheet(BuildContext context, {required PerkImportDraft draft, required List<String> keys, required LedgerData ledger}) async {
   const self = '__self__';
-  final picked = await _sheet<String>(context, '这 ${keys.length} 项去哪领', [
-    ListTile(key: const ValueKey('batch-claim-self'), title: const Text('就在会员本平台领'), onTap: () => Navigator.of(context).pop(self)),
+  final picked = await _sheet<String>(context, '这 ${keys.length} 项去哪领', (pick) => [
+    ListTile(key: const ValueKey('batch-claim-self'), title: const Text('就在会员本平台领'), onTap: () => pick(self)),
     for (final p in draft.platforms)
       ListTile(
         key: ValueKey('batch-claim-key:${p.key}'),
         title: Text(p.name),
         subtitle: Text(p.action == 'merge' ? '账本里已有' : '这次新建'),
-        onTap: () => Navigator.of(context).pop('key:${p.key}'),
+        onTap: () => pick('key:${p.key}'),
       ),
     for (final p in ledger.platforms)
       if (!p.archived && !draft.platforms.any((d) => d.action == 'merge' && d.targetId == p.id))
-        ListTile(key: ValueKey('batch-claim-id:${p.id}'), title: Text(p.name), subtitle: const Text('账本里已有'), onTap: () => Navigator.of(context).pop('id:${p.id}')),
+        ListTile(key: ValueKey('batch-claim-id:${p.id}'), title: Text(p.name), subtitle: const Text('账本里已有'), onTap: () => pick('id:${p.id}')),
   ]);
   if (picked != null) draft.batchClaimPlatform(keys, picked == self ? null : picked);
 }
@@ -178,13 +183,13 @@ class _ValueSheetState extends State<_ValueSheet> {
 
 /// 移到另一张卡下：草稿里的卡、账本里已有的卡。回跳过了几项（库里已有的权益导入时不换卡）。
 Future<int> showBatchMoveSheet(BuildContext context, {required PerkImportDraft draft, required List<String> keys, required LedgerData ledger}) async {
-  final picked = await _sheet<String>(context, '这 ${keys.length} 项归到哪张卡', [
+  final picked = await _sheet<String>(context, '这 ${keys.length} 项归到哪张卡', (pick) => [
     for (final m in draft.memberships)
       ListTile(
         key: ValueKey('batch-move-key:${m.key}'),
         title: Text(m.name),
         subtitle: Text(m.action == 'update' ? '更新账本里那张' : '这次新建'),
-        onTap: () => Navigator.of(context).pop('key:${m.key}'),
+        onTap: () => pick('key:${m.key}'),
       ),
     for (final m in ledger.memberships)
       if (!m.archived && !draft.memberships.any((d) => d.action == 'update' && d.targetId == m.id))
@@ -192,7 +197,7 @@ Future<int> showBatchMoveSheet(BuildContext context, {required PerkImportDraft d
           key: ValueKey('batch-move-id:${m.id}'),
           title: Text(m.title),
           subtitle: Text(ledger.platform(m.platformId)?.name ?? ''),
-          onTap: () => Navigator.of(context).pop('id:${m.id}'),
+          onTap: () => pick('id:${m.id}'),
         ),
   ]);
   return picked == null ? 0 : draft.batchMoveTo(keys, picked);

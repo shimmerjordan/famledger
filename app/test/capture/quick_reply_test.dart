@@ -12,10 +12,13 @@ const _categories = <ClassifierCandidate>[
   ClassifierCandidate(id: 'cat-food', name: '餐饮', aliases: <String>['吃饭']),
   ClassifierCandidate(id: 'cat-pet', name: '宠物'),
   ClassifierCandidate(id: 'cat-traffic', name: '交通'),
+  ClassifierCandidate(id: 'cat-other', name: '其他', kind: 'expense'),
+  ClassifierCandidate(id: 'cat-other-in', name: '其他', kind: 'income'),
+  ClassifierCandidate(id: 'cat-refund', name: '退款', kind: 'income'),
 ];
 
-QuickReplyPatch _interpret(String text) => const QuickReplyInterpreter()
-    .interpret(text, funds: _funds, categories: _categories);
+QuickReplyPatch _interpret(String text, {String type = 'expense'}) => const QuickReplyInterpreter()
+    .interpret(text, type: type, funds: _funds, categories: _categories);
 
 void main() {
   group('QuickReplyInterpreter', () {
@@ -30,6 +33,14 @@ void main() {
       expect(_interpret('旅行基金').fundId, 'fund-travel');
       expect(_interpret('猫主子').fundId, 'fund-pet');
       expect(_interpret('公共').fundId, 'fund-public');
+    });
+
+    test('支出、收入两套类别，还有重名的：只认这一笔那一边的；说了收支的按说的', () {
+      expect(_interpret('其他').categoryId, 'cat-other');
+      expect(_interpret('其他', type: 'income').categoryId, 'cat-other-in');
+      final p = _interpret('收入 其他');
+      expect((p.type, p.categoryId), ('income', 'cat-other-in'));
+      expect((_interpret('退款').categoryId, _interpret('退款').note), (null, '退款'), reason: '支出没有这个类别，当备注');
     });
 
     test('整条回复是数字，或数字带钱的标记 → 改金额', () {

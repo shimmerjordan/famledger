@@ -7,9 +7,9 @@ import '../../data/models/models.dart';
 import '../../data/repos/holdings_repo.dart';
 import '../debts/debts_tab.dart';
 import '../perk_import/perk_import_providers.dart';
-import '../settings/account_form.dart';
 import 'asset_providers.dart';
 import 'asset_routes.dart';
+import 'assets_add.dart';
 import '../perks/perk_providers.dart';
 import '../perks/perks_tab.dart';
 import 'invest_tab.dart';
@@ -18,8 +18,11 @@ import 'net_worth_strip.dart';
 import '../widgets/widgets.dart';
 
 /// 资产（底部导航的一个 tab）：顶上一行净资产总览，下面四段 ——
-/// 「基金」每个资金模块还剩多少，「物品」看每天花多少和估值，「理财」看持仓市值和收益，
+/// 「理财」看持仓市值和收益，「债务」看谁欠谁多少，「物品」看每天花多少和估值，
 /// 「会员权益」看每张卡有哪些权益、去哪领（虚拟资产不计入净资产）。
+///
+/// 顶栏四段都一样：换算、新建（手机上在右下角）、更多、外观；各段自己的东西（排序、导入、平台……）
+/// 都在「更多」里。
 ///
 /// TabBar 放在页面里（不挂在 AppBar.bottom）：它上面的净资产总览能展开，高度不固定。
 ///
@@ -29,14 +32,14 @@ class AssetsPage extends ConsumerStatefulWidget {
   const AssetsPage({super.key, this.initialTab, this.perksView, this.perksScope});
 
   /// 地址点名要哪一段（[investTab]、[debtsTab]、[itemsTab]、[perksTab]，见 requestedAssetsTab）；
-  /// null = 没点名：头一次打开是第一段「基金」，之后保持用户当前所在的段。
+  /// null = 没点名：头一次打开是第一段「理财」，之后保持用户当前所在的段。
   final int? initialTab;
 
   /// 会员权益 tab 先打开哪一种（`&view=current&scope=mine`，首页和提醒带过来）；见 [PerksTab.view]。
   final PerkView? perksView;
   final PerkScope? perksScope;
 
-  // 基金（家庭公共、育儿……这些钱袋子）不在这里：它不是一类资产，挪到了「我的 › 财富」（/funds）；
+  // 板块（家庭公共、育儿……这些钱袋子）不在这里：它不是一类资产，挪到了「我的 › 财富」（/funds）；
   // 公募基金是理财里的一个品类，和股票、定期平级。
   static const int investTab = 0;
   static const int debtsTab = 1;
@@ -50,73 +53,6 @@ class AssetsPage extends ConsumerStatefulWidget {
   @override
   ConsumerState<AssetsPage> createState() => _AssetsPageState();
 }
-
-/// 会员权益 tab 的「+」（spec §6）：先给智能导入（粘贴权益说明，AI 拆成卡和权益），再给手动记一张。
-Future<void> showPerkAddSheet(BuildContext context) => showModalBottomSheet<void>(
-  useRootNavigator: true,
-  context: context,
-  showDragHandle: true,
-  useSafeArea: true,
-  builder: (sheet) => Column(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      ListTile(
-        key: const ValueKey('perks-add-ai'),
-        leading: const Icon(Icons.auto_awesome_outlined),
-        title: const Text('智能导入'),
-        subtitle: const Text('粘贴 88VIP、PLUS 这类权益说明，AI 帮你拆成卡和权益，导入前能逐条改'),
-        onTap: () {
-          Navigator.of(sheet).pop();
-          context.push(perkImportLocation(want: ImportWant.virtual));
-        },
-      ),
-      ListTile(
-        key: const ValueKey('perks-add-manual'),
-        leading: const Icon(Icons.edit_outlined),
-        title: const Text('手动记一张'),
-        onTap: () {
-          Navigator.of(sheet).pop();
-          context.push('/assets/memberships/new');
-        },
-      ),
-      const SizedBox(height: 16),
-    ],
-  ),
-);
-
-/// 理财 tab 的「添加」：记一笔理财（基金、定期、活期……逐笔记），或新建一个股票账户（股票按整户市值记）。
-Future<void> showInvestAddSheet(BuildContext context) => showModalBottomSheet<void>(
-  useRootNavigator: true,
-  context: context,
-  showDragHandle: true,
-  useSafeArea: true,
-  builder: (sheet) => Column(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      ListTile(
-        key: const ValueKey('invest-add-holding'),
-        leading: const Icon(Icons.savings_outlined),
-        title: const Text('记一笔理财'),
-        subtitle: const Text('基金、定期、活期、保险存单……一笔一笔记'),
-        onTap: () {
-          Navigator.of(sheet).pop();
-          context.push('/assets/holdings/new');
-        },
-      ),
-      ListTile(
-        key: const ValueKey('invest-add-stock'),
-        leading: const Icon(Icons.show_chart),
-        title: const Text('新建股票账户'),
-        subtitle: const Text('股票不逐只记：整户记一个市值，转进转出记转账'),
-        onTap: () {
-          Navigator.of(sheet).pop();
-          showAccountForm(context, initialKind: Account.kindStock);
-        },
-      ),
-      const SizedBox(height: 16),
-    ],
-  ),
-);
 
 class _AssetsPageState extends ConsumerState<AssetsPage>
     with SingleTickerProviderStateMixin {
@@ -230,80 +166,66 @@ class _AssetsPageState extends ConsumerState<AssetsPage>
     }
   }
 
-  /// 顶栏「新建」的全称（tooltip、无障碍）和按钮上的短字。
-  String get _addLabel => switch (_index) {
-    AssetsPage.investTab => '添加理财',
-    AssetsPage.debtsTab => '记一笔债务',
-    AssetsPage.perksTab => '记一张会员卡',
-    _ => '记一件物品',
-  };
-
-  String get _addShortLabel => switch (_index) {
-    AssetsPage.investTab => '添加理财',
-    AssetsPage.debtsTab => '记一笔',
-    AssetsPage.perksTab => '记一张',
-    _ => '记一件',
-  };
+  /// 「更多」里的东西：物品 = 排序和智能导入（粘贴订单文字，识别范围预选「只要实物」），会员权益 = 平台、
+  /// 提醒；两段都有「最近的 AI 导入」（7 天内导进来的可以整批撤销）。理财、债务没有就不出这个按钮。
+  List<PopupMenuEntry<VoidCallback>> _menuItems() {
+    void open(String location) => context.push(location);
+    final imports = PopupMenuItem<VoidCallback>(
+      key: const ValueKey('menu-recent-imports'),
+      value: () => open('/assets/import/recent'),
+      child: const Text('最近的 AI 导入'),
+    );
+    switch (_index) {
+      case AssetsPage.itemsTab:
+        final sort = ref.watch(assetSortProvider);
+        return [
+          for (final entry in assetSortLabels.entries)
+            CheckedPopupMenuItem(
+              value: () => ref.read(assetSortProvider.notifier).state = entry.key,
+              checked: entry.key == sort,
+              child: Text(entry.value),
+            ),
+          const PopupMenuDivider(),
+          PopupMenuItem(
+            key: const ValueKey('items-ai-import'),
+            value: () => open(perkImportLocation(want: ImportWant.items)),
+            child: const Text('智能导入'),
+          ),
+          imports,
+        ];
+      case AssetsPage.perksTab:
+        return [
+          PopupMenuItem(value: () => open('/assets/platforms'), child: const Text('平台管理')),
+          PopupMenuItem(
+            key: const ValueKey('menu-perk-reminders'),
+            value: () => open('/settings/perk-reminders'),
+            child: const Text('会员提醒'),
+          ),
+          imports,
+        ];
+      default:
+        return const [];
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     ref.listen(ledgerProvider, (_, _) => _maybeAutoRefresh());
-    final items = _index == AssetsPage.itemsTab;
-    final perks = _index == AssetsPage.perksTab;
+    final menu = _menuItems();
     return Scaffold(
       appBar: AppBar(
         title: const Text('资产'),
         actions: [
           // 「换算」：合计按币种分开显示，点这里合成一个币种（按今日汇率）。
           const CurrencyMenuButton(),
-          // 物品 tab 的「✨ 智能导入」：粘贴订单文字，识别范围预选「只要实物」。
-          if (items)
-            IconButton(
-              key: const ValueKey('items-ai-import'),
-              tooltip: '智能导入',
-              icon: const Icon(Icons.auto_awesome_outlined),
-              onPressed: () => context.push(perkImportLocation(want: ImportWant.items)),
-            ),
-          // 带字的「新建」：右下角的 FAB 也是个加号（记一笔），同屏两个光秃秃的「+」分不清谁是谁。
-          Tooltip(
-            message: _addLabel,
-            child: TextButton.icon(
-              key: const ValueKey('assets-add'),
-              onPressed: () => switch (_index) {
-                AssetsPage.perksTab => showPerkAddSheet(context),
-                AssetsPage.investTab => showInvestAddSheet(context),
-                AssetsPage.debtsTab => context.push('/assets/debts/new'),
-                _ => context.push('/assets/items/new'),
-              },
-              icon: const Icon(Icons.add, size: 20),
-              label: Text(_addShortLabel),
-            ),
-          ),
-          // 溢出菜单：会员权益 tab 有平台管理、会员提醒（从「我的」挪过来）；物品和会员权益都有
-          // 「最近的 AI 导入」（7 天内导进来的可以整批撤销，spec §1）。
-          if (perks)
-            PopupMenuButton<String>(
-              key: const ValueKey('perks-menu'),
+          // 手机上「新建」在外壳右下角（app/shell.dart）。
+          if (addButtonInAppBar(context)) AssetsAddButton(key: const ValueKey('assets-add'), tab: _index),
+          if (menu.isNotEmpty)
+            PopupMenuButton<VoidCallback>(
+              key: const ValueKey('assets-menu'),
               tooltip: '更多',
-              onSelected: (value) => context.push(switch (value) {
-                'imports' => '/assets/import/recent',
-                'reminders' => '/settings/perk-reminders',
-                _ => '/assets/platforms',
-              }),
-              itemBuilder: (context) => const [
-                PopupMenuItem(value: 'platforms', child: Text('平台管理')),
-                PopupMenuItem(key: ValueKey('menu-perk-reminders'), value: 'reminders', child: Text('会员提醒')),
-                PopupMenuItem(key: ValueKey('menu-recent-imports'), value: 'imports', child: Text('最近的 AI 导入')),
-              ],
-            ),
-          if (items)
-            PopupMenuButton<String>(
-              key: const ValueKey('items-menu'),
-              tooltip: '更多',
-              onSelected: (_) => context.push('/assets/import/recent'),
-              itemBuilder: (context) => const [
-                PopupMenuItem(key: ValueKey('menu-recent-imports'), value: 'imports', child: Text('最近的 AI 导入')),
-              ],
+              onSelected: (run) => run(),
+              itemBuilder: (_) => menu,
             ),
           const ThemeModeButton(),
         ],

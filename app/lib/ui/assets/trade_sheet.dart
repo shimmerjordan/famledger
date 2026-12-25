@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -8,11 +10,13 @@ import '../../core/ids.dart';
 import '../../core/money.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/holdings_repo.dart';
-import '../add_tx/account_picker.dart';
+import '../../data/repos/ledger_repo.dart';
+import '../add_tx/add_tx_memory.dart';
 import '../add_tx/picker_field.dart';
 import '../widgets/widgets.dart';
 import 'asset_providers.dart';
 import 'asset_widgets.dart';
+import 'record_target.dart';
 
 /// 这笔理财能做哪几种交易，按记法分：份额类 加仓 / 减仓 / 分红；金额类 存入 / 取出；
 /// 定期类 到期取出 / 收到利息（不能追加）。
@@ -66,7 +70,9 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
   /// 买卖：没挂投资账户就记不了转账（服务端 400 holding_needs_account），开关默认跟着它走。
   /// 分红、付息：钱落到哪个账户都行，默认记。
   late bool _record = _side == TradeSide.income || widget.holding.accountId != null;
-  String? _accountId;
+
+  /// 对手账户：先替人选好（[_accountIn]），点过的听人的。
+  GuessedChoice _account = GuessedChoice();
   bool _busy = false;
   String? _error;
 
@@ -116,6 +122,24 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
     _ => '到手多少（本金 + 利息）？',
   };
 
+  /// 能选的账户，都得和这笔理财同币种（服务端也这么拦）：买卖记转账，对手是别的非投资账户；
+  /// 分红付息记收入，哪个账户都行（证券户、银行卡）。
+  List<Account> _accounts(LedgerData ledger) => [
+    for (final a in accountsIn(ledger, _h.currency))
+      if (_side == TradeSide.income || (a.id != _h.accountId && a.kind != 'invest')) a,
+  ];
+
+  /// 分红多半落回投资账户；买卖的钱照上次转账（没有就照上次支出）用的那个。
+  String? _accountIn(LedgerData ledger, AddTxMemory memory) {
+    final ids = [for (final a in _accounts(ledger)) a.id];
+    final guesses = _side == TradeSide.income
+        ? [_h.accountId, memory.forType(Transaction.typeIncome).accountId]
+        : [memory.forType(Transaction.typeTransfer).accountId, memory.forType(Transaction.typeExpense).accountId];
+    return _account.resolve(ids, guess: guesses.where(ids.contains).firstOrNull);
+  }
+
+  String _money(int cents, {bool signed = false}) => Money.format(cents, currency: _h.currency, signed: signed);
+
   Future<void> _submit() async {
     int? quantity;
     final tradesUnits = _unit && _side != TradeSide.income;
@@ -136,10 +160,12 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
       return;
     }
     if (_h.mode == InvestMode.balance && _side == TradeSide.sell && amount > (_h.valueCents ?? _h.costCents)) {
-      setState(() => _error = '最多能取 ${Money.format(_h.valueCents ?? _h.costCents)}');
+      setState(() => _error = '最多能取 ${_money(_h.valueCents ?? _h.costCents)}');
       return;
     }
-    if (_record && _accountId == null) {
+    final memory = ref.read(addTxMemoryProvider.notifier);
+    final accountId = _accountIn(ref.read(ledgerProvider).valueOrNull ?? const LedgerData(), ref.read(addTxMemoryProvider));
+    if (_record && accountId == null) {
       setState(() => _error = _side == TradeSide.income ? '选一个到账的账户，或关掉「同时记一笔」' : '选一个账户，或关掉「同时记一笔转账」');
       return;
     }
@@ -155,9 +181,12 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
         quantityE4: quantity,
         amountCents: amount,
         occurredOn: Dates.isoDate(_day),
-        accountId: _record ? _accountId : null,
+        accountId: _record ? accountId : null,
+        accountGuessed: _account.guessed(accountId),
         clientId: _clientId,
       );
+      // 从哪个账户买的，下回记转账、再买还是先给它。
+      if (_record && _side == TradeSide.buy) unawaited(memory.remember(Transaction.typeTransfer, accountId: accountId));
       if (result.transactions.isNotEmpty) refreshMoneyViews(ref);
       if (!mounted) return;
       final verb = tradeLabel(_h, _side);
@@ -168,8 +197,9 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
             result.replayed
                 ? '刚才那次其实已经记上了，没有重复记'
                 : [
-                    tradesUnits ? '已$verb ${formatE4(quantity!)} 份' : '已$verb ${Money.format(amount)}',
-                    if (realized != null && _side == TradeSide.sell) '已实现 ${Money.format(realized, signed: true)}',
+                    tradesUnits ? '已$verb ${formatE4(quantity!)} 份' : '已$verb ${_money(amount)}',
+                    if (realized != null && _side == TradeSide.sell) '已实现 ${_money(realized, signed: true)}',
+                    if (result.holding.alreadyRecorded) alreadyOnBooks,
                   ].join('，'),
           ),
         ),
@@ -198,24 +228,19 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
     switch (_h.mode) {
       case InvestMode.unit:
         final p = quantity == null ? null : previewSell(_h, quantity, amount);
-        return p == null ? '' : '按平均成本摊 ${Money.format(p.costCents)}，剩 ${formatE4(p.remainingQuantityE4)} 份';
+        return p == null ? '' : '按平均成本摊 ${_money(p.costCents)}，剩 ${formatE4(p.remainingQuantityE4)} 份';
       case InvestMode.balance:
         final p = previewWithdraw(_h, amount);
-        return p == null ? '' : '按比例摊本金 ${Money.format(p.costCents)}，剩本金 ${Money.format(p.remainingCostCents)}';
+        return p == null ? '' : '按比例摊本金 ${_money(p.costCents)}，剩本金 ${_money(p.remainingCostCents)}';
       case InvestMode.deposit:
-        return '本金 ${Money.format(_h.costCents)}，取出后这笔就结清了';
+        return '本金 ${_money(_h.costCents)}，取出后这笔就结清了';
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final ledger = ref.watch(ledgerProvider).valueOrNull;
-    final accounts = ledger?.activeAccounts ?? const <Account>[];
-    // 买卖记转账：对手是别的非投资账户；分红付息记收入：哪个账户都行（证券户、银行卡）。
-    final pickable = _side == TradeSide.income
-        ? accounts
-        : accounts.where((a) => a.id != _h.accountId && a.kind != 'invest').toList();
+    final ledger = ref.watch(ledgerProvider).valueOrNull ?? const LedgerData();
     final quantity = parseE4(_quantity.text);
     final amount = parseMoneyField(_amount.text);
     final realized = _preview(quantity, amount);
@@ -252,7 +277,7 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
                       _side = s.first;
                       _error = null;
                       _record = _side == TradeSide.income || _h.accountId != null;
-                      _accountId = null;
+                      _account = GuessedChoice();
                       if (_amount.text.isEmpty) _amount.text = _defaultAmount(_side);
                     }),
                   ),
@@ -292,7 +317,7 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
                   (InvestMode.unit, TradeSide.buy || TradeSide.sell) => Text('含手续费', style: theme.textTheme.bodySmall),
                   (InvestMode.balance, TradeSide.sell) => TextButton(
                     onPressed: () => setState(() => _amount.text = Money.input(_h.valueCents ?? _h.costCents)),
-                    child: Text('全部 ${Money.format(_h.valueCents ?? _h.costCents)}'),
+                    child: Text('全部 ${_money(_h.valueCents ?? _h.costCents)}'),
                   ),
                   _ => null,
                 },
@@ -302,7 +327,7 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
                   autofocus: !tradesUnits,
                   keyboardType: const TextInputType.numberWithOptions(decimal: true),
                   onChanged: (_) => setState(() {}),
-                  decoration: const InputDecoration(prefixText: '¥ ', hintText: '0.00'),
+                  decoration: InputDecoration(prefixText: '${Money.symbolFor(_h.currency).trim()} ', hintText: '0.00'),
                 ),
               ),
               if (realized != null)
@@ -321,7 +346,7 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Text(_unit ? '预计已实现盈亏 ' : '这次的收益 ', style: theme.textTheme.bodyMedium),
-                          MoneyText(realized, signed: true),
+                          MoneyText(realized, signed: true, currency: _h.currency),
                         ],
                       ),
                       const SizedBox(height: 2),
@@ -350,16 +375,15 @@ class _TradeSheetState extends ConsumerState<TradeSheet> {
                 ),
               ),
               if (_record)
-                PickerField(
-                  label: _side == TradeSide.buy ? '从哪个账户转出' : '钱到哪个账户',
-                  topGap: LedgerLayout.itemGap,
-                  child: AccountPicker(
-                    keyPrefix: 'trade-account',
-                    accounts: pickable,
-                    selectedId: _accountId,
-                    emptyHint: '还没有别的账户',
-                    onSelected: (id) => setState(() => _accountId = id),
-                  ),
+                AccountSection(
+                  // 换了买卖方向就是另一问，开合重新来。
+                  key: ValueKey(_side),
+                  keyPrefix: 'trade-account',
+                  label: _side == TradeSide.buy ? '转出账户' : '收款账户',
+                  accounts: _accounts(ledger),
+                  selectedId: _accountIn(ledger, ref.watch(addTxMemoryProvider)),
+                  emptyHint: '没有别的${currencyName(_h.currency)}账户',
+                  onSelected: (id) => setState(() => _account.pick(id)),
                 ),
               FormSubmit(label: verb, busy: _busy, error: _error, onPressed: _submit),
             ],

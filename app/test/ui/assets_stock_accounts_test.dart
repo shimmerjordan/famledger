@@ -1,7 +1,10 @@
 import 'package:famledger/core/dates.dart';
+import 'package:famledger/data/local/local_store.dart';
 import 'package:famledger/data/models/models.dart';
+import 'package:famledger/ui/add_tx/add_tx_memory.dart';
 import 'package:famledger/ui/assets/holding_form_page.dart';
 import 'package:famledger/ui/assets/invest_tab.dart' show holdingSubtitle;
+import 'package:famledger/ui/transactions/tx_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -37,7 +40,7 @@ Finder tile(String id) => find.byKey(ValueKey('stock-account-$id'));
 
 void main() {
   group('理财段', () {
-    testWidgets('第一组是股票账户：市值、投入、浮盈和收益率；没填市值的按投入算并提醒；估值合计含股票账户', (tester) async {
+    testWidgets('第一组是股票账户：市值、投入、浮盈和收益率；没填市值的那一行自己说按投入算；估值合计含股票账户', (tester) async {
       await pumpAssetsAt(tester, bootAssets(withStocks(holdings: portfolio())), '/assets?tab=invest');
 
       expect(find.text('股票账户'), findsOneWidget);
@@ -47,7 +50,7 @@ void main() {
       expect(find.descendant(of: tile('stk'), matching: find.text(holdingSubtitle(['投入 ¥100,000.00', '9月20日 更新']))), findsOneWidget);
       expect(find.descendant(of: tile('stk2'), matching: find.text('¥5,000.00')), findsOneWidget);
       expect(find.descendant(of: tile('stk2'), matching: find.text(holdingSubtitle(['投入 ¥5,000.00', '按投入算', '填一下市值']))), findsOneWidget);
-      expect(find.text('1 个股票账户还没填市值，先按投入算'), findsOneWidget);
+      expect(find.textContaining('还没填市值'), findsNothing, reason: '那一行已经写着「填一下市值」，顶上不再重说');
       // 理财估值 = 持仓 156,300 + 华泰 121,200 + 东财 5,000
       expect(find.text('¥282,500.00'), findsOneWidget);
       // 浮动收益 = 持仓 +300 + 华泰 +21,200
@@ -162,11 +165,10 @@ void main() {
       final backend = withStocks();
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/accounts/stk');
 
-      expect(find.text('市值'), findsOneWidget);
+      expect(find.text('市值 · 9月20日更新'), findsOneWidget);
       expect(find.text('¥121,200.00'), findsWidgets);
       expect(find.text('¥100,000.00'), findsOneWidget);
       expect(find.text('+¥21,200.00'), findsOneWidget);
-      expect(find.text('市值 9月20日 更新 · 投入 = 转进去的本金'), findsOneWidget);
       expect(find.byKey(const ValueKey('stock-value-2026-09-20')), findsOneWidget);
       expect(find.text('+¥2,700.00'), findsOneWidget, reason: '9/20 比 9/10 多 2700');
 
@@ -199,7 +201,7 @@ void main() {
       expect(body['accountId'], 'bank');
       expect(body['toAccountId'], 'stk');
       expect(body['merchant'], '转入 华泰证券');
-      expect(body['occurredAt'], startsWith('2026-09-23T12:00'));
+      expect(body['occurredAt'], startsWith('2026-09-23T10:00'), reason: '今天的记成现在');
       expect(find.text('¥120,000.00'), findsOneWidget, reason: '投入 10 万 + 2 万');
       expect(find.text('转入 华泰证券'), findsWidgets, reason: '最近流水里有它');
     });
@@ -209,7 +211,11 @@ void main() {
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/accounts/stk2');
 
       expect(find.text('投入（还没填市值）'), findsOneWidget);
-      expect(find.text('还没填过市值'), findsOneWidget);
+      expect(find.text('照券商 App 填一个市值，浮盈就有了'), findsOneWidget);
+      expect(find.text('¥5,000.00'), findsOneWidget, reason: '投入就是顶上那个数，不再说一遍');
+      expect(find.text('浮盈'), findsNothing);
+      expect(find.text('历次市值'), findsNothing);
+      expect(find.widgetWithText(TextButton, '全部'), findsNothing, reason: '一笔流水都没有，没什么可全看的');
 
       await tapVisible(tester, find.byKey(const ValueKey('stock-transfer-out')));
       await tester.enterText(find.byKey(const ValueKey('stock-transfer-amount')), '1000');
@@ -220,6 +226,67 @@ void main() {
       expect(body['accountId'], 'stk2');
       expect(body['toAccountId'], 'bank');
       expect(body['merchant'], '转出到 工行卡');
+    });
+
+    testWidgets('只填过一次市值：上面已经写着了，不再列一段只有一行的「历次市值」', (tester) async {
+      final accounts = stockAccounts();
+      accounts[3]['valueLog'] = [
+        {'on': '2026-09-20', 'valueCents': 12120000},
+      ];
+      final backend = AssetsBackend(accounts: accounts)..accountBalances = {'stk': 10000000};
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets/accounts/stk');
+
+      expect(find.text('市值 · 9月20日更新'), findsOneWidget);
+      expect(find.text('历次市值'), findsNothing);
+    });
+
+    testWidgets('转入：照上次转账用的账户先选好，填个数就能记；这次用了哪个下次就带哪个', (tester) async {
+      final backend = withStocks();
+      final store = MemoryLocalStore();
+      await store.write(AddTxMemoryController.storeKey, {
+        'transfer': {'accountId': 'bank'},
+        'expense': {'accountId': 'wx'},
+      });
+      await pumpAssetsAt(tester, bootAssets(backend, store: store), '/assets/accounts/stk');
+
+      await tapVisible(tester, find.byKey(const ValueKey('stock-transfer-in')));
+      expect(rowText(tester, 'stock-transfer-account'), contains('工行卡'));
+      expect(find.byKey(const ValueKey('stock-transfer-account-wx')), findsNothing, reason: '猜好了就收着，不把账户全摊出来');
+      await tester.enterText(find.byKey(const ValueKey('stock-transfer-amount')), '20000');
+      await tapVisible(tester, find.byKey(const ValueKey('stock-transfer-submit')));
+      expect(backend.lastBody('POST', '/transactions')['accountId'], 'bank');
+
+      await tapVisible(tester, find.byKey(const ValueKey('stock-transfer-in')));
+      await tapVisible(tester, find.byKey(const ValueKey('stock-transfer-account')));
+      await tapVisible(tester, find.byKey(const ValueKey('stock-transfer-account-wx')));
+      await tester.enterText(find.byKey(const ValueKey('stock-transfer-amount')), '300');
+      await tapVisible(tester, find.byKey(const ValueKey('stock-transfer-submit')));
+      expect(backend.lastBody('POST', '/transactions')['accountId'], 'wx');
+
+      await tapVisible(tester, find.byKey(const ValueKey('stock-transfer-in')));
+      expect(rowText(tester, 'stock-transfer-account'), contains('微信'));
+    });
+
+    testWidgets('最近流水：每行写哪天、不念本账户的名字；「全部」去账单页只看这个账户', (tester) async {
+      final backend = withStocks();
+      backend.transactions.add({
+        'id': 't9',
+        'clientId': 'c9',
+        'type': 'transfer',
+        'amountCents': 500000,
+        'occurredAt': '2020-09-12T12:00:00+08:00',
+        'accountId': 'stk',
+        'toAccountId': 'bank',
+        'merchant': '转出到 工行卡',
+        'status': 'confirmed',
+      });
+      final container = bootAssets(backend);
+      await pumpAssetsAt(tester, container, '/assets/accounts/stk');
+
+      expect(find.text('2020年9月12日'), findsOneWidget);
+      await tapVisible(tester, find.widgetWithText(TextButton, '全部'));
+      expect(find.text('账单页'), findsOneWidget);
+      expect(container.read(txFilterProvider).accountId, 'stk');
     });
 
     testWidgets('编辑股票账户：有市值栏、没有「现在余额」校准栏（余额是投入，不是照券商 App 抄的数）', (tester) async {

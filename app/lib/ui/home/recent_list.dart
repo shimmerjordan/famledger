@@ -12,6 +12,7 @@ class RecentList extends StatelessWidget {
     required this.items,
     required this.onTap,
     required this.onAdd,
+    required this.onImport,
     this.ledger,
   });
 
@@ -19,22 +20,25 @@ class RecentList extends StatelessWidget {
   final LedgerData? ledger;
   final void Function(Transaction tx) onTap;
   final VoidCallback onAdd;
+  final VoidCallback onImport;
 
   @override
   Widget build(BuildContext context) {
     if (items.isEmpty) {
       return EmptyState(
         title: '这个月还没有流水',
-        message: '记一笔，或者打开自动记账让它自己进来。',
+        message: '记一笔，或者把支付宝、微信的账单文件一次导进来。',
         icon: Icons.receipt_long_outlined,
         actionLabel: '记一笔',
         onAction: onAdd,
+        secondaryLabel: '导入账单',
+        onSecondary: onImport,
       );
     }
     return Column(
       children: [
         for (final tx in items)
-          TxTile(tx: tx, ledger: ledger, onTap: () => onTap(tx)),
+          TxTile(tx: tx, ledger: ledger, dated: true, onTap: () => onTap(tx)),
       ],
     );
   }

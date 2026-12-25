@@ -12,9 +12,11 @@ import '../../data/models/models.dart';
 import '../../data/repos/assets_repo.dart';
 import '../../data/repos/ledger_repo.dart';
 import '../add_tx/account_picker.dart';
+import '../add_tx/add_tx_memory.dart';
 import '../add_tx/picker_field.dart';
 import '../assets/asset_providers.dart';
 import '../assets/asset_widgets.dart';
+import '../assets/record_target.dart';
 import '../widgets/widgets.dart';
 import 'benefit_drafts.dart';
 import 'perk_providers.dart';
@@ -23,7 +25,7 @@ import 'platform_picker.dart';
 
 /// 新建 / 编辑会员卡（spec §5「表单」）。只必填平台和名称；到期日可以留空（长期有效）；
 /// 其余收进「更多」。日期都能选将来（[pickAnyDay]）。新建可选「同时记一笔支出」，默认不记。
-/// 「更多」里的扣费特征（商户关键词 + 金额范围）给扣费线索用（P6）：到期前后看到对得上的支出，「要处理」里问要不要续上。
+/// 「更多」里的扣费特征（商户关键词 + 金额范围）给扣费线索用（P6）：到期前后看到对得上的支出，「待处理」里问要不要续上。
 /// 新建时权益就在这张表单里一起加（[BenefitDraftList]，点开是同一张权益表单的草稿模式），存卡时同一个请求建好。
 class MembershipFormPage extends ConsumerStatefulWidget {
   const MembershipFormPage({
@@ -73,10 +75,7 @@ class _MembershipFormPageState extends ConsumerState<MembershipFormPage> {
   String? _accountId;
 
   bool _record = false;
-  String? _recordAccountId;
-  String? _fundId;
-  bool _fundTouched = false;
-  String? _categoryId;
+  final RecordTarget _target = RecordTarget();
 
   bool _bound = false;
   bool _busy = false;
@@ -189,6 +188,23 @@ class _MembershipFormPageState extends ConsumerState<MembershipFormPage> {
     if (picked != null) setState(() => onPicked(picked));
   }
 
+  /// 「同时记一笔支出」记到哪儿：以前给这家付过就照旧，没付过的账户跟上次记的支出走。
+  /// [get] 在 build 里传 `ref.watch`，存的时候传 `ref.read`。
+  AssetRecord _recordTo(LedgerData ledger, T Function<T>(ProviderListenable<T>) get) {
+    final habit = get(merchantMemoryProvider).valueOrNull?.find(Transaction.typeExpense, _name.text);
+    return _target.resolve(
+      ledger,
+      income: false,
+      // 续费价按家庭基准币记，扣款账户也只列基准币的。
+      currency: get(baseCurrencyProvider),
+      guess: AddTxChoice(
+        accountId: habit?.accountId ?? get(addTxMemoryProvider).forType(Transaction.typeExpense).accountId,
+        fundId: habit?.fundId,
+        categoryId: habit?.categoryId,
+      ),
+    );
+  }
+
   Future<void> _save(LedgerData ledger) async {
     final name = _name.text.trim();
     if (_platformId == null) return setState(() => _error = '先选一个平台（没有就新建一个）');
@@ -262,11 +278,7 @@ class _MembershipFormPageState extends ConsumerState<MembershipFormPage> {
       putIfNotNull(body, 'payPattern', pay.value);
       if (_benefits.isNotEmpty) body['benefits'] = [for (final b in _benefits) b.toJson()];
       if (record) {
-        body['recordTransaction'] = AssetRecord(
-          accountId: _recordAccountId,
-          fundId: _fundTouched ? _fundId : defaultFundId(ledger),
-          categoryId: _categoryId,
-        ).toJson();
+        body['recordTransaction'] = _recordTo(ledger, ref.read).toJson();
       }
       final res = await repo.createMembershipWithBenefits(body);
       final made = res.membership;
@@ -276,7 +288,7 @@ class _MembershipFormPageState extends ConsumerState<MembershipFormPage> {
       final n = res.benefits.where((b) => b.parentId == null).length;
       final done = [
         n > 0 ? '记好了，带上 $n 项权益' : (record ? '记好了' : '记好了，接着加权益吧'),
-        if (record) '也记了一笔支出',
+        if (record) res.alreadyRecorded ? alreadyOnBooks : '也记了一笔支出',
       ].join('，');
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(done)));
       // 建完直接到详情：看一眼建好的权益，没加的话接着加。宽屏的详情在会员权益 tab 的右栏：选中新卡、回到 tab。
@@ -337,6 +349,8 @@ class _MembershipFormPageState extends ConsumerState<MembershipFormPage> {
                 key: const ValueKey('membership-name'),
                 controller: _name,
                 textInputAction: TextInputAction.next,
+                // 底下「同时记一笔」的类别、账户按这个名字猜。
+                onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(hintText: '例如「88VIP」「京东 PLUS」「经典白」'),
               ),
             ),
@@ -370,20 +384,12 @@ class _MembershipFormPageState extends ConsumerState<MembershipFormPage> {
         ],
         side: [
             const SizedBox(height: LedgerLayout.itemGap),
-            ExpansionTile(
+            MoreSection(
               key: const ValueKey('membership-more'),
+              summary: '档位、持有人、续费价、本期、提醒、扣费特征……',
               // 两列时右边就是给它的，直接摊开；窄屏才折着。
               initiallyExpanded:
                   (_editing && _moreFilled) || widget.initialSourceBenefitId != null || formIsTwoColumn(context),
-              expansionAnimationStyle: MediaQuery.disableAnimationsOf(context)
-                  ? AnimationStyle.noAnimation
-                  : AnimationStyle(duration: const Duration(milliseconds: 200), curve: Easing.emphasizedDecelerate),
-              shape: const Border(),
-              collapsedShape: const Border(),
-              tilePadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-              expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
-              title: const Text('更多'),
-              subtitle: const Text('档位、持有人、续费价、本期、提醒、扣费特征……'),
               children: _more(context, ledger, sources),
             ),
         ],
@@ -400,17 +406,10 @@ class _MembershipFormPageState extends ConsumerState<MembershipFormPage> {
                 RecordTargetFields(
                   ledger: ledger,
                   income: false,
-                  // 续费价按家庭基准币记，扣款账户也只列基准币的。
                   currency: ref.watch(baseCurrencyProvider),
-                  accountId: _recordAccountId,
-                  fundId: _fundTouched ? _fundId : defaultFundId(ledger),
-                  categoryId: _categoryId,
-                  onAccount: (id) => setState(() => _recordAccountId = id),
-                  onFund: (id) => setState(() {
-                    _fundTouched = true;
-                    _fundId = id;
-                  }),
-                  onCategory: (id) => setState(() => _categoryId = id),
+                  target: _target,
+                  value: _recordTo(ledger, ref.watch),
+                  onChanged: () => setState(() {}),
                 ),
             ],
             const SizedBox(height: LedgerLayout.itemGap),
@@ -584,7 +583,7 @@ class _MembershipFormPageState extends ConsumerState<MembershipFormPage> {
             ),
             const SizedBox(height: 4),
             Text(
-              '关键词在流水的商户名和备注里找，多个用逗号、顿号或换行隔开。到期前后看到一笔这样的支出，「要处理」里会问'
+              '关键词在流水的商户名和备注里找，多个用逗号、顿号或换行隔开。到期前后看到一笔这样的支出，「待处理」里会问'
               '要不要续上（只关联那笔，不另记账）。金额不填就不限。',
               style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),

@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
-import '../widgets/async_value_view.dart';
+import '../../data/api/api_client.dart';
+import '../widgets/widgets.dart';
 import 'auth_scaffold.dart';
 
 /// 服务器上还没有任何用户时的第一次初始化。
@@ -15,14 +17,16 @@ class SetupPage extends ConsumerStatefulWidget {
 }
 
 class _SetupPageState extends ConsumerState<SetupPage> {
-  final _household = TextEditingController();
+  final _household = TextEditingController(text: '我们家');
   final _displayName = TextEditingController();
   final _username = TextEditingController();
   final _password = TextEditingController();
-  final _confirm = TextEditingController();
   final _setupToken = TextEditingController();
+  final _tokenFocus = FocusNode();
 
   bool _busy = false;
+
+  /// 服务器设了初始化口令（`SETUP_TOKEN`）。没设的占多数，所以等它真要了才亮出那一格。
   bool _needToken = false;
   String? _error;
 
@@ -32,8 +36,8 @@ class _SetupPageState extends ConsumerState<SetupPage> {
     _displayName.dispose();
     _username.dispose();
     _password.dispose();
-    _confirm.dispose();
     _setupToken.dispose();
+    _tokenFocus.dispose();
     super.dispose();
   }
 
@@ -42,7 +46,6 @@ class _SetupPageState extends ConsumerState<SetupPage> {
     if (_displayName.text.trim().isEmpty) return '填一下家里人怎么称呼你。';
     if (_username.text.trim().length < 2) return '用户名至少 2 个字符。';
     if (_password.text.length < 6) return '密码至少 6 位。';
-    if (_password.text != _confirm.text) return '两次输入的密码不一样。';
     return null;
   }
 
@@ -65,18 +68,35 @@ class _SetupPageState extends ConsumerState<SetupPage> {
         displayName: _displayName.text.trim(),
         setupToken: _setupToken.text.trim(),
       );
+      TextInput.finishAutofillContext();
       if (mounted) context.go('/home');
     } catch (e) {
-      if (mounted) setState(() => _error = describeError(e));
+      if (mounted) _fail(e);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
+  void _fail(Object e) {
+    // 403 只有一种来由：口令没给或者不对。别的都填好了，把那一格亮出来接着填就行。
+    if (e is! ApiException || e.status != 403) {
+      setState(() => _error = describeError(e));
+      return;
+    }
+    setState(() {
+      _error = _needToken ? '初始化口令不对，看看服务器上设的 SETUP_TOKEN。' : '这台服务器设了初始化口令，填上再试。';
+      _needToken = true;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _tokenFocus.requestFocus();
+    });
+  }
+
   @override
   Widget build(BuildContext context) => AuthScaffold(
     title: '建立你们家的账本',
-    subtitle: '这是第一位成员，也是管理员。之后可以在「我的 · 成员」里加人。',
+    credentials: true,
+    subtitle: '你是管理员，家里其他人之后在「成员」里加。',
     footer: TextButton(
       onPressed: () => context.go('/connect'),
       child: const Text('换个服务器'),
@@ -84,19 +104,20 @@ class _SetupPageState extends ConsumerState<SetupPage> {
     children: [
       TextField(
         controller: _household,
-        autofocus: true,
+        textInputAction: TextInputAction.next,
         decoration: const InputDecoration(
           labelText: '家庭名称',
-          hintText: '例如：我们家',
           prefixIcon: Icon(Icons.home_outlined),
         ),
       ),
       const SizedBox(height: 12),
       TextField(
         controller: _displayName,
+        autofocus: true,
+        textInputAction: TextInputAction.next,
         decoration: const InputDecoration(
           labelText: '你的称呼',
-          hintText: '例如：爸爸',
+          hintText: '妈妈、爸爸、外婆…',
           prefixIcon: Icon(Icons.person_outline),
         ),
       ),
@@ -104,50 +125,38 @@ class _SetupPageState extends ConsumerState<SetupPage> {
       TextField(
         controller: _username,
         autocorrect: false,
+        autofillHints: const [AutofillHints.newUsername],
+        textInputAction: TextInputAction.next,
         decoration: const InputDecoration(
           labelText: '登录用户名',
+          hintText: '建议用拼音',
           prefixIcon: Icon(Icons.badge_outlined),
         ),
       ),
       const SizedBox(height: 12),
-      TextField(
+      PasswordField(
         controller: _password,
-        obscureText: true,
-        decoration: const InputDecoration(
-          labelText: '密码',
-          prefixIcon: Icon(Icons.lock_outline),
-        ),
-      ),
-      const SizedBox(height: 12),
-      TextField(
-        controller: _confirm,
-        obscureText: true,
+        labelText: '密码',
+        hintText: '至少 6 位',
+        prefixIcon: const Icon(Icons.lock_outline),
+        autofillHints: const [AutofillHints.newPassword],
         textInputAction: TextInputAction.go,
         onSubmitted: (_) => _submit(),
-        decoration: const InputDecoration(
-          labelText: '再输一次密码',
-          prefixIcon: Icon(Icons.lock_outline),
-        ),
       ),
       if (_needToken) ...[
         const SizedBox(height: 12),
-        TextField(
+        PasswordField(
           controller: _setupToken,
-          decoration: const InputDecoration(
-            labelText: '初始化口令',
-            helperText: '服务端设了 SETUP_TOKEN 时才需要',
-            prefixIcon: Icon(Icons.key_outlined),
-          ),
+          focusNode: _tokenFocus,
+          what: '口令',
+          labelText: '初始化口令',
+          helperText: '装服务器时设的 SETUP_TOKEN',
+          prefixIcon: const Icon(Icons.key_outlined),
+          textInputAction: TextInputAction.go,
+          onSubmitted: (_) => _submit(),
         ),
-      ] else
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton(
-            onPressed: () => setState(() => _needToken = true),
-            child: const Text('服务端设了初始化口令？'),
-          ),
-        ),
-      const SizedBox(height: 12),
+      ],
+      const SizedBox(height: 20),
       FormError(_error),
       FilledButton(
         onPressed: _busy ? null : _submit,

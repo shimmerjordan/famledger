@@ -259,9 +259,9 @@ class _HoldingDetailPageState extends ConsumerState<HoldingDetailPage> {
   List<Widget> _details(Holding h, HoldingMetrics m, LedgerData ledger) {
     final opened = localDate(h.openedOn);
     final account = ledger.account(h.accountId);
-    final daily = m.dailyGainCents;
+    final held = !m.cleared;
     final common = [
-      InfoRow('投资账户', InfoText(account?.name ?? '没挂')),
+      if (account != null) InfoRow('投资账户', InfoText(account.name)),
       if (h.institution != null && h.institution!.isNotEmpty) InfoRow('在哪买的', InfoText(h.institution!)),
       if (h.note != null && h.note!.isNotEmpty) InfoRow('备注', InfoText(h.note!)),
     ];
@@ -269,32 +269,27 @@ class _HoldingDetailPageState extends ConsumerState<HoldingDetailPage> {
       case InvestMode.unit:
         final price = h.priceE4;
         final at = h.priceAt;
-        final unitName = h.kind == Holding.kindGold ? '克' : '份';
+        final daily = m.dailyGainCents;
+        final gold = h.kind == Holding.kindGold;
         return [
           const SectionHeader('明细'),
-          InfoRow('品类', InfoText(h.kindLabel)),
-          InfoRow(h.kind == Holding.kindGold ? '克数' : '份额', InfoText('${formatE4(h.quantityE4)} $unitName')),
-          InfoRow('成本', MultiCurrencyAmount(h.costCents, currency: h.currency)),
-          if (h.quantityE4 > 0)
+          if (held) ...[
+            InfoRow(gold ? '克数' : '份额', InfoText('${formatE4(h.quantityE4)} ${gold ? '克' : '份'}')),
+            InfoRow('成本', MultiCurrencyAmount(h.costCents, currency: h.currency)),
             InfoRow('成本价', InfoText(formatE4((h.costCents * 1e6 / h.quantityE4).round(), minFraction: 2))),
-          InfoRow(
-            '现价',
-            InfoText(
-              price == null
-                  ? '还没有'
-                  : [
-                      formatE4(price, minFraction: 2),
-                      h.isAuto ? '自动' : '手动',
-                      if (at != null) Dates.dateTimeLabel(at),
-                    ].join(' · '),
-            ),
-          ),
-          if (!m.cleared) InfoRow('持有', InfoText('${m.days} 天')),
-          if (!m.cleared && daily != null) InfoRow('日均收益', MultiCurrencyAmount(daily.round(), currency: h.currency, signed: true)),
-          InfoRow('已实现盈亏', MultiCurrencyAmount(h.realizedCents, currency: h.currency, signed: true)),
-          if (opened != null) InfoRow('开仓', InfoText(Dates.dayLabel(opened))),
-          if (h.kind != Holding.kindGold)
-            InfoRow('市场', InfoText([h.marketLabel, if (h.code != null) h.code!].join(' · '))),
+            if (price != null)
+              InfoRow(
+                '现价',
+                InfoText([formatE4(price, minFraction: 2), if (at != null) Dates.dateTimeLabel(at)].join(' · ')),
+              ),
+          ],
+          if (opened != null)
+            InfoRow('开仓', InfoText([Dates.dayLabel(opened), if (held) '持有 ${m.days} 天'].join(' · '))),
+          if (held && daily != null)
+            InfoRow('日均收益', MultiCurrencyAmount(daily.round(), currency: h.currency, signed: true)),
+          if (held && h.realizedCents != 0)
+            InfoRow('已实现盈亏', MultiCurrencyAmount(h.realizedCents, currency: h.currency, signed: true)),
+          InfoRow('品类', InfoText(_kindLine(h))),
           ...common,
         ];
       case InvestMode.deposit:
@@ -307,7 +302,7 @@ class _HoldingDetailPageState extends ConsumerState<HoldingDetailPage> {
         return [
           const SectionHeader('明细'),
           InfoRow('品类', InfoText(h.kindLabel)),
-          InfoRow('本金', MultiCurrencyAmount(h.isCleared ? 0 : h.costCents, currency: h.currency)),
+          if (held) InfoRow('本金', MultiCurrencyAmount(h.costCents, currency: h.currency)),
           InfoRow(
             h.kind == Holding.kindStructured ? '年化（保底 ~ 最高）' : '年化',
             InfoText(
@@ -319,26 +314,37 @@ class _HoldingDetailPageState extends ConsumerState<HoldingDetailPage> {
             ),
           ),
           if (opened != null) InfoRow('起息', InfoText(Dates.dayLabel(opened))),
-          if (due != null) InfoRow('到期', InfoText(Dates.dayLabel(due))),
-          if (term != null && term > 0) InfoRow('期限', InfoText('$term 天')),
-          if (accrued != null) InfoRow('已计息', MultiCurrencyAmount(accrued, currency: h.currency, signed: true)),
-          InfoRow(h.isCleared ? '利息合计' : '已到手的利息', MultiCurrencyAmount(h.realizedCents, currency: h.currency, signed: true)),
+          if (due != null)
+            InfoRow('到期', InfoText([Dates.dayLabel(due), if (term != null && term > 0) '共 $term 天'].join(' · '))),
+          // 一次都没到手过，上面的「利息」就是已计息，不用再说。
+          if (accrued != null && h.realizedCents != 0) ...[
+            InfoRow('已计息', MultiCurrencyAmount(accrued, currency: h.currency, signed: true)),
+            InfoRow('已到手的利息', MultiCurrencyAmount(h.realizedCents, currency: h.currency, signed: true)),
+          ],
           ...common,
         ];
       case InvestMode.balance:
-        final valueOn = localDate(h.valueOn);
         return [
           const SectionHeader('明细'),
           InfoRow('品类', InfoText(h.kindLabel)),
-          InfoRow('本金', MultiCurrencyAmount(h.costCents, currency: h.currency)),
-          InfoRow('当前金额', MultiCurrencyAmount(h.isCleared ? 0 : h.valueCents ?? h.costCents, currency: h.currency)),
-          InfoRow('更新于', InfoText(valueOn == null ? '没更新过（按本金）' : Dates.dayLabel(valueOn))),
+          if (held) InfoRow('本金', MultiCurrencyAmount(h.costCents, currency: h.currency)),
           if (h.rateE6 != null) InfoRow('年化', InfoText(formatRateE6(h.rateE6!))),
-          InfoRow('已实现收益', MultiCurrencyAmount(h.realizedCents, currency: h.currency, signed: true)),
+          if (held && h.realizedCents != 0)
+            InfoRow('已实现收益', MultiCurrencyAmount(h.realizedCents, currency: h.currency, signed: true)),
           if (opened != null) InfoRow('存入', InfoText(Dates.dayLabel(opened))),
           ...common,
         ];
     }
+  }
+
+  /// 「股票 · 沪市 · 600519」「场外基金 · 110020」：市场名里带着品类就不重复说，「其他」市场不说。
+  String _kindLine(Holding h) {
+    if (h.kind == Holding.kindGold) return h.kindLabel;
+    return [
+      if (!h.marketLabel.contains(h.kindLabel)) h.kindLabel,
+      if (Holding.autoMarkets.contains(h.market)) h.marketLabel,
+      if (h.code != null && h.code!.isNotEmpty) h.code!,
+    ].join(' · ');
   }
 
   /// 计息算到哪天：同 holdingValueCents，到期了停在到期日。
@@ -361,27 +367,33 @@ class _Hero extends StatelessWidget {
     final theme = Theme.of(context);
     final m = metrics;
     final h = holding;
-    final tag = m.cleared ? (h.mode == InvestMode.unit ? '已清仓' : '已结清') : investTag(h, m);
+    // 没有价格时底下的大字就在说这件事，不再挂一个标签。
+    final tag = m.cleared
+        ? (h.mode == InvestMode.unit ? '已清仓' : '已结清')
+        : m.marketCents == null
+        ? null
+        : investTag(h, m);
     final label = switch (h.mode) {
       _ when m.cleared => h.mode == InvestMode.unit ? '已实现盈亏' : '已实现收益',
       InvestMode.unit => '市值',
       InvestMode.deposit => '本息',
       InvestMode.balance => '当前金额',
     };
-    final secondLabel = switch (h.mode) {
-      InvestMode.unit => '今日涨跌',
-      InvestMode.deposit => '到期',
-      InvestMode.balance => '更新于',
-    };
-    final Widget second = switch (h.mode) {
-      InvestMode.unit => m.todayChangeCents == null
-          ? Text(m.manual ? '手动价没有昨收' : '—', style: theme.textTheme.bodySmall)
-          : MultiCurrencyAmount(m.todayChangeCents!, currency: h.currency, signed: true),
-      InvestMode.deposit => Text(maturityLabel(m) ?? '—', style: theme.textTheme.bodyLarge),
-      InvestMode.balance => Text(
-          h.valueOn == null ? '没更新过' : Dates.dayLabel(localDate(h.valueOn)!),
+    // 手动价、还没拿到昨收的说不出今天涨跌多少，不占位。
+    final second = switch (h.mode) {
+      InvestMode.unit when m.todayChangeCents == null => null,
+      InvestMode.unit => LabeledCell(
+        '今日涨跌',
+        MultiCurrencyAmount(m.todayChangeCents!, currency: h.currency, signed: true),
+      ),
+      InvestMode.deposit => LabeledCell('到期', Text(maturityLabel(m) ?? '—', style: theme.textTheme.bodyLarge)),
+      InvestMode.balance => LabeledCell(
+        '更新于',
+        Text(
+          h.valueOn == null ? '没更新过，先按本金' : Dates.dayLabel(localDate(h.valueOn)!),
           style: theme.textTheme.bodyLarge,
         ),
+      ),
     };
     return Padding(
       padding: const EdgeInsets.fromLTRB(
@@ -415,9 +427,9 @@ class _Hero extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
-                  child: _Cell(
-                    label: h.mode == InvestMode.deposit ? '利息' : '收益',
-                    child: Wrap(
+                  child: LabeledCell(
+                    h.mode == InvestMode.deposit ? '利息' : '收益',
+                    Wrap(
                       spacing: 6,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
@@ -430,7 +442,7 @@ class _Hero extends StatelessWidget {
                     ),
                   ),
                 ),
-                Expanded(child: _Cell(label: secondLabel, child: second)),
+                if (second != null) Expanded(child: second),
               ],
             ),
           ],
@@ -445,23 +457,6 @@ class _Hero extends StatelessWidget {
       ),
     );
   }
-}
-
-class _Cell extends StatelessWidget {
-  const _Cell({required this.label, required this.child});
-
-  final String label;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Text(label, style: Theme.of(context).textTheme.bodySmall),
-      const SizedBox(height: 2),
-      child,
-    ],
-  );
 }
 
 /// 手动改价：填一个价，返回 ×10000 的整数。

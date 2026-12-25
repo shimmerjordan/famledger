@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -9,7 +11,7 @@ import '../../core/ids.dart';
 import '../../core/money.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
-import '../add_tx/account_picker.dart';
+import '../add_tx/add_tx_memory.dart';
 import '../add_tx/picker_field.dart';
 import '../settings/account_form.dart';
 import '../transactions/tx_providers.dart';
@@ -17,13 +19,7 @@ import '../transactions/tx_tile.dart';
 import '../widgets/widgets.dart';
 import 'asset_providers.dart';
 import 'asset_widgets.dart';
-
-/// 某个账户最近的流水（股票账户详情的「最近流水」）：同步到新数据就重取。
-final accountTransactionsProvider = FutureProvider.autoDispose.family<List<Transaction>, String>((ref, accountId) async {
-  ref.watch(ledgerProvider.select((l) => l.valueOrNull?.seq));
-  final page = await ref.watch(transactionsRepoProvider).list(TxFilter(accountId: accountId, limit: 20));
-  return page.items;
-});
+import 'record_target.dart';
 
 /// 股票账户详情：市值（照券商 App 填）、投入（转进去的本金）、浮盈；只有三个动作 —— 更新市值、转入、转出；
 /// 下面是历次市值和最近流水。股票不逐只记，整户就这一个数。
@@ -58,6 +54,7 @@ class _StockAccountPageState extends ConsumerState<StockAccountPage> {
     final now = ref.watch(assetClockProvider)();
     final m = stockAccountMetrics(a, overview?.balanceOf(a.id), now);
     final gain = m.gainCents;
+    final valuedOn = m.valuedOn;
 
     return Scaffold(
       appBar: AppBar(
@@ -74,7 +71,7 @@ class _StockAccountPageState extends ConsumerState<StockAccountPage> {
       body: RefreshIndicator(
         onRefresh: () async {
           ref.invalidate(statsProvider);
-          ref.invalidate(accountTransactionsProvider);
+          ref.invalidate(accountTxProvider);
           await ref.read(ledgerProvider.notifier).sync();
         },
         child: LayoutBuilder(
@@ -91,44 +88,49 @@ class _StockAccountPageState extends ConsumerState<StockAccountPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Text(m.unvalued ? '投入（还没填市值）' : '市值', style: theme.textTheme.bodySmall),
-                        if (m.stale) ...[const SizedBox(width: 8), const TagLabel('该更新了', tone: TagTone.warning)],
+                        Text(
+                          valuedOn == null ? '投入（还没填市值）' : '市值 · ${Dates.shortDay(valuedOn, now: now)}更新',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        if (m.stale) const TagLabel('该更新了', tone: TagTone.warning),
                       ],
                     ),
                     const SizedBox(height: 2),
                     MultiCurrencyAmount(m.marketCents, currency: a.currency, size: MoneySize.display),
-                    const SizedBox(height: LedgerLayout.itemGap),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          child: _Cell(label: '投入', child: MultiCurrencyAmount(m.investedCents, currency: a.currency)),
-                        ),
-                        Expanded(
-                          child: _Cell(
-                            label: '浮盈',
-                            // 金额和收益率放不下一行（窄屏、右栏）就折到下一行，别溢出。
-                            child: gain == null
-                                ? Text('—', style: theme.textTheme.bodyLarge)
-                                : Wrap(
-                                    spacing: 4,
-                                    crossAxisAlignment: WrapCrossAlignment.center,
-                                    children: [
-                                      MultiCurrencyAmount(gain, currency: a.currency, signed: true),
-                                      if (m.gainRate != null) _Rate(m.gainRate!),
-                                    ],
-                                  ),
+                    // 没填过市值时，上面那个数就是投入，底下说怎么让它有浮盈就够了。
+                    if (gain == null) ...[
+                      const SizedBox(height: 4),
+                      Text('照券商 App 填一个市值，浮盈就有了', style: theme.textTheme.bodySmall),
+                    ] else ...[
+                      const SizedBox(height: LedgerLayout.itemGap),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: LabeledCell('投入', MultiCurrencyAmount(m.investedCents, currency: a.currency)),
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      m.valuedOn == null ? '照券商 App 填一个市值，浮盈就有了；投入 = 转进去的本金' : '市值 ${_md(m.valuedOn!)} 更新 · 投入 = 转进去的本金',
-                      style: theme.textTheme.bodySmall,
-                    ),
+                          Expanded(
+                            child: LabeledCell(
+                              '浮盈',
+                              // 金额和收益率放不下一行（窄屏、右栏）就折到下一行，别溢出。
+                              Wrap(
+                                spacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  MultiCurrencyAmount(gain, currency: a.currency, signed: true),
+                                  if (m.gainRate != null) _Rate(m.gainRate!),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -153,47 +155,23 @@ class _StockAccountPageState extends ConsumerState<StockAccountPage> {
                       onPressed: () => showStockTransferSheet(context, a, into: false),
                       child: const Text('转出'),
                     ),
-                    TextButton.icon(
-                      key: const ValueKey('stock-transactions'),
-                      onPressed: () => _showTransactions(a),
-                      icon: const Icon(Icons.receipt_long_outlined, size: 18),
-                      label: const Text('看流水'),
-                    ),
                   ],
                 ),
               ),
+              // 只填过一次的，上面已经写着了。
+              if (a.valueLog.length > 1) ...[
+                const SizedBox(height: LedgerLayout.groupGap),
+                const SectionHeader('历次市值'),
+                _ValueLog(account: a, now: now),
+              ],
               const SizedBox(height: LedgerLayout.groupGap),
-              const SectionHeader('历次市值'),
-              _ValueLog(account: a),
-              const SizedBox(height: LedgerLayout.groupGap),
-              const SectionHeader('最近流水'),
-              _Recent(account: a, ledger: ledger),
+              _Recent(account: a, ledger: ledger, onAll: () => _showTransactions(a)),
             ],
           ),
         ),
       ),
     );
   }
-}
-
-/// `9月20日`：详情页里不要「周日」这种尾巴，和理财行一致。
-String _md(DateTime d) => '${d.month}月${d.day}日';
-
-class _Cell extends StatelessWidget {
-  const _Cell({required this.label, required this.child});
-
-  final String label;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Text(label, style: Theme.of(context).textTheme.bodySmall),
-      const SizedBox(height: 2),
-      child,
-    ],
-  );
 }
 
 /// 收益率：正数用收入色带 +，负数只带 −（同金额，不靠红绿）。
@@ -218,25 +196,20 @@ class _Rate extends StatelessWidget {
 
 /// 历次市值，新的在前；每行带和上一次的差。
 class _ValueLog extends StatelessWidget {
-  const _ValueLog({required this.account});
+  const _ValueLog({required this.account, required this.now});
 
   final Account account;
+  final DateTime now;
 
-  static String _dayText(String on) {
+  String _dayText(String on) {
     final day = localDate(on);
-    return day == null ? on : _md(day);
+    return day == null ? on : Dates.shortDay(day, now: now);
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final log = account.valueLog;
-    if (log.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-        child: Text('还没填过市值', style: theme.textTheme.bodySmall),
-      );
-    }
     return Column(
       children: [
         for (var i = log.length - 1; i >= 0; i--)
@@ -260,29 +233,38 @@ class _ValueLog extends StatelessWidget {
   }
 }
 
-/// 最近的转入转出。
+/// 最近的转入转出；一笔都没有时不给「全部」，点过去也是空的。
 class _Recent extends ConsumerWidget {
-  const _Recent({required this.account, required this.ledger});
+  const _Recent({required this.account, required this.ledger, required this.onAll});
 
   final Account account;
   final LedgerData ledger;
+  final VoidCallback onAll;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
-    final txs = ref.watch(accountTransactionsProvider(account.id));
-    final items = txs.valueOrNull;
-    if (items == null) return const SkeletonList(rows: 2);
-    if (items.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-        child: Text('还没有转入转出', style: theme.textTheme.bodySmall),
-      );
-    }
+    final items = ref.watch(accountTxProvider(account.id)).valueOrNull;
+    final some = items != null && items.isNotEmpty;
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        for (final tx in items)
-          TxTile(tx: tx, ledger: ledger, onTap: () => context.push('/transactions/${tx.id}')),
+        SectionHeader('最近流水', actionLabel: some ? '全部' : null, onAction: some ? onAll : null),
+        if (items == null)
+          const SkeletonList(rows: 2)
+        else if (items.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
+            child: Text('还没有转入转出', style: Theme.of(context).textTheme.bodySmall),
+          )
+        else
+          for (final tx in items)
+            TxTile(
+              tx: tx,
+              ledger: ledger,
+              dated: true,
+              aboutId: account.id,
+              onTap: () => context.push('/transactions/${tx.id}'),
+            ),
       ],
     );
   }
@@ -418,7 +400,7 @@ class _TransferSheetState extends ConsumerState<_TransferSheet> {
   final TextEditingController _amount = TextEditingController();
   final TextEditingController _note = TextEditingController();
   late DateTime _day = _today();
-  String? _counterId;
+  final GuessedChoice _counter = GuessedChoice();
   bool _busy = false;
   String? _error;
 
@@ -437,19 +419,32 @@ class _TransferSheetState extends ConsumerState<_TransferSheet> {
     super.dispose();
   }
 
-  Future<void> _submit(List<Account> accounts) async {
+  /// 钱从哪来 / 回哪去，先照上次转账用的那个；没有就照上次支出（转入）、收入（转出）的。
+  String? _counterIn(List<Account> accounts, AddTxMemory memory) {
+    final ids = [for (final a in accounts) a.id];
+    final guesses = [
+      memory.forType(Transaction.typeTransfer).accountId,
+      memory.forType(widget.into ? Transaction.typeExpense : Transaction.typeIncome).accountId,
+    ];
+    return _counter.resolve(ids, guess: guesses.where(ids.contains).firstOrNull);
+  }
+
+  Future<void> _submit(List<Account> accounts, String? counter) async {
     final cents = parseMoneyField(_amount.text);
     if (cents == null || cents <= 0) {
       setState(() => _error = '多少钱？例如 10000');
       return;
     }
-    final counter = _counterId;
     if (counter == null) {
       setState(() => _error = widget.into ? '钱从哪个账户转进来？' : '转到哪个账户？');
       return;
     }
     final a = widget.account;
     final counterName = accounts.where((x) => x.id == counter).firstOrNull?.name ?? '账户';
+    final memory = ref.read(addTxMemoryProvider.notifier);
+    // 今天的记成现在，补记的只知道是哪天，按中午算。
+    final now = ref.read(assetClockProvider)();
+    final at = DateUtils.isSameDay(_day, now) ? now : DateTime(_day.year, _day.month, _day.day, 12);
     setState(() {
       _busy = true;
       _error = null;
@@ -460,18 +455,19 @@ class _TransferSheetState extends ConsumerState<_TransferSheet> {
           clientId: _clientId,
           type: Transaction.typeTransfer,
           amountCents: cents,
-          occurredAt: DateTime(_day.year, _day.month, _day.day, 12),
+          occurredAt: at,
           currency: a.currency,
           accountId: widget.into ? counter : a.id,
           toAccountId: widget.into ? a.id : counter,
+          accountGuessed: widget.into && _counter.guessed(counter),
+          toAccountGuessed: !widget.into && _counter.guessed(counter),
           merchant: widget.into ? '转入 ${a.name}' : '转出到 $counterName',
           note: _note.text.trim().isEmpty ? null : _note.text.trim(),
         ),
       );
       refreshMoneyViews(ref);
       refreshNetWorth(ref);
-      // 详情页的「最近流水」盯的是同步序号，记一笔不走同步，得自己刷。
-      ref.invalidate(accountTransactionsProvider);
+      if (widget.into) unawaited(memory.remember(Transaction.typeTransfer, accountId: counter));
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('已记一笔转账：${widget.into ? '转入' : '转出'} ${Money.format(cents, currency: a.currency)}')),
@@ -493,6 +489,7 @@ class _TransferSheetState extends ConsumerState<_TransferSheet> {
       for (final x in ref.watch(ledgerProvider).valueOrNull?.activeAccounts ?? const <Account>[])
         if (x.id != a.id && x.currency.toUpperCase() == a.currency.toUpperCase()) x,
     ];
+    final counter = _counterIn(accounts, ref.watch(addTxMemoryProvider));
     return SafeArea(
       child: Padding(
         padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
@@ -526,15 +523,14 @@ class _TransferSheetState extends ConsumerState<_TransferSheet> {
                   },
                 ),
               ),
-              PickerField(
-                label: widget.into ? '钱从哪个账户转进来' : '转到哪个账户',
-                child: AccountPicker(
-                  keyPrefix: 'stock-transfer-account',
-                  accounts: accounts,
-                  selectedId: _counterId,
-                  emptyHint: '还没有同币种的账户',
-                  onSelected: (id) => setState(() => _counterId = id),
-                ),
+              const SizedBox(height: LedgerLayout.itemGap),
+              AccountSection(
+                keyPrefix: 'stock-transfer-account',
+                label: widget.into ? '转出账户' : '收款账户',
+                accounts: accounts,
+                selectedId: counter,
+                emptyHint: '没有别的${currencyName(a.currency)}账户',
+                onSelected: (id) => setState(() => _counter.pick(id)),
               ),
               PickerField(
                 label: '备注（选填）',
@@ -549,7 +545,7 @@ class _TransferSheetState extends ConsumerState<_TransferSheet> {
                 label: widget.into ? '转入' : '转出',
                 busy: _busy,
                 error: _error,
-                onPressed: () => _submit(accounts),
+                onPressed: () => _submit(accounts, counter),
               ),
             ],
           ),

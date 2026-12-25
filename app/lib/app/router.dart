@@ -17,6 +17,7 @@ import '../ui/home/home_page.dart';
 import '../ui/import/import_page.dart';
 import '../ui/import/import_preview_page.dart';
 import '../ui/import/paste_import_page.dart';
+import '../ui/recurring/recurring_page.dart';
 import '../ui/settings/about_page.dart';
 import '../ui/settings/accounts_page.dart';
 import '../ui/settings/ai_providers_page.dart';
@@ -32,7 +33,9 @@ import '../ui/settings/server_page.dart';
 import '../ui/settings/settings_page.dart';
 import '../ui/transactions/transactions_page.dart';
 import '../data/repos/session_repo.dart';
+import '../data/repos/transactions_repo.dart';
 import '../ui/transactions/tx_detail_page.dart';
+import 'ledger_gate.dart';
 import 'page_frame.dart';
 import 'providers.dart';
 import 'shell.dart';
@@ -42,7 +45,21 @@ import 'startup.dart';
 const Set<String> kAuthRoutes = {'/connect', '/setup', '/login'};
 
 /// 压在外壳上面的整屏页：≥ 600 宽时左边带着同一条导航轨（page_frame.dart），手机上原样整屏。
-Widget _framed(GoRouterState state, Widget page) => PageFrame(location: state.uri.toString(), child: page);
+/// 主数据还没同步下来过的话，先由 [LedgerGate] 挡着说清楚。
+Widget _framed(GoRouterState state, Widget page) {
+  final location = state.uri.toString();
+  return PageFrame(
+    key: ValueKey(state.matchedLocation),
+    location: location,
+    child: LedgerGate(enabled: LedgerGate.needs(location), child: page),
+  );
+}
+
+/// 地址里的 `?month=YYYY-MM`；没有或写得不对就是 null（页面按当月来）。
+String? _monthOf(GoRouterState state) {
+  final month = state.uri.queryParameters['month'] ?? '';
+  return RegExp(r'^\d{4}-(0[1-9]|1[0-2])$').hasMatch(month) ? month : null;
+}
 
 final routerProvider = Provider<GoRouter>((ref) {
   final refresh = _SessionRefresh(ref);
@@ -62,10 +79,10 @@ final routerProvider = Provider<GoRouter>((ref) {
       final isAuthRoute = kAuthRoutes.contains(location);
 
       if (session == null) {
-        if (isAuthRoute) return null;
-        // 连过服务器就直接去登录，否则从头走连接向导。
+        // 没连过服务器，登录和首启都没处可发，从连接开始（书签直接指着登录页也一样）；连过的直接去登录。
         final server = ref.read(sessionProvider.notifier).storedBaseUrl;
-        return (server == null || server.isEmpty) ? '/connect' : '/login';
+        if (server == null || server.isEmpty) return location == '/connect' ? null : '/connect';
+        return isAuthRoute ? null : '/login';
       }
       return isAuthRoute ? '/home' : null;
     },
@@ -79,7 +96,7 @@ final routerProvider = Provider<GoRouter>((ref) {
       // 捕获详情、iOS 分享导入）就活了，不必等用户进某个设置页。
       StatefulShellRoute.indexedStack(
         builder: (context, state, navigationShell) =>
-            StartupWiring(child: AdaptiveShell(navigationShell: navigationShell)),
+            StartupWiring(child: AdaptiveShell(navigationShell: navigationShell, location: state.uri)),
         branches: [
           StatefulShellBranch(
             routes: [
@@ -117,7 +134,11 @@ final routerProvider = Provider<GoRouter>((ref) {
       // 详情/表单是整屏，压在外壳之上；≥ 600 宽时带着同一条导航轨（_framed）。`/new` 必须排在 `/:id` 前面。
       GoRoute(
         path: '/transactions/new',
-        builder: (context, state) => _framed(state, const AddTxPage()),
+        // 带着一笔没传上去的来（服务器页点的）就照原样填好。网页刷新后 extra 没了，就是张空表。
+        builder: (context, state) {
+          final extra = state.extra;
+          return _framed(state, AddTxPage(retry: extra is OutboxFailure ? extra : null));
+        },
       ),
       GoRoute(
         path: '/transactions/:id',
@@ -154,8 +175,12 @@ final routerProvider = Provider<GoRouter>((ref) {
           ),
         ],
       ),
-      GoRoute(path: '/ai/chat', builder: (context, state) => _framed(state, const AiChatPage())),
-      GoRoute(path: '/ai/report', builder: (context, state) => _framed(state, const AiReportPage())),
+      GoRoute(path: '/ai/chat', builder: (context, state) => _framed(state, AiChatPage(month: _monthOf(state)))),
+      GoRoute(
+        path: '/ai/report',
+        builder: (context, state) =>
+            _framed(state, AiReportPage(month: _monthOf(state), writeNow: state.extra == AiReportPage.write)),
+      ),
       GoRoute(
         path: '/settings/members',
         builder: (context, state) => _framed(state, const MembersPage()),
@@ -175,6 +200,10 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/settings/budgets',
         builder: (context, state) => _framed(state, const BudgetsPage()),
+      ),
+      GoRoute(
+        path: '/settings/recurring',
+        builder: (context, state) => _framed(state, const RecurringPage()),
       ),
       GoRoute(
         path: '/settings/rules',

@@ -201,7 +201,7 @@ jobs:
       # 对着每个架构各编一遍（deploy/Dockerfile 顶部注释是同一个理由）。
       - name: 构建 Flutter web 产物
         working-directory: app
-        run: flutter build web --release
+        run: flutter build web --release --build-name="$(bash ../scripts/version.sh)"
 
       # QEMU 只用于「跑」arm64 那一侧做交叉编译，setup-buildx 提供跨架构
       # 构建器。

@@ -256,7 +256,7 @@ String netWorthLabel(Asset a, {bool switchOn = true}) {
   return switch (a.netWorth) {
     Asset.netWorthInclude => '计入',
     Asset.netWorthExclude => '不计入',
-    _ => categoryValuation(a.category).netWorth ? '计入（跟随类别）' : '不计入（跟随类别）',
+    _ => categoryValuation(a.category).netWorth ? '计入 · 跟随类别' : '不计入 · 跟随类别',
   };
 }
 

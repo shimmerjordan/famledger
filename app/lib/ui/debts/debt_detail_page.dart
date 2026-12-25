@@ -11,17 +11,11 @@ import '../../data/repos/ledger_repo.dart';
 import '../add_tx/picker_field.dart';
 import '../assets/asset_providers.dart';
 import '../assets/asset_widgets.dart';
+import '../transactions/tx_providers.dart';
 import '../transactions/tx_tile.dart';
 import '../widgets/widgets.dart';
 import 'debt_move_sheet.dart';
 import 'debt_widgets.dart';
-
-/// 一笔债务内部账户上的流水（借出、收回这些转账）：详情页的「往来」。同步到新数据就重取。
-final debtTransactionsProvider = FutureProvider.autoDispose.family<List<Transaction>, String>((ref, accountId) async {
-  ref.watch(ledgerProvider.select((l) => l.valueOrNull?.seq));
-  final page = await ref.watch(transactionsRepoProvider).list(TxFilter(accountId: accountId, limit: 50));
-  return page.items;
-});
 
 /// 债务详情：还剩多少、原始金额、约定日子；收回 / 还钱、再借、编辑、归档、删除；往来记录。
 class DebtDetailPage extends ConsumerStatefulWidget {
@@ -41,8 +35,7 @@ class _DebtDetailPageState extends ConsumerState<DebtDetailPage> {
 
   Future<void> _move(Debt d, {required bool add}) async {
     setState(() => _error = null);
-    final done = await showDebtMoveSheet(context, d, add: add);
-    if (done == true && mounted) ref.invalidate(debtTransactionsProvider);
+    await showDebtMoveSheet(context, d, add: add);
   }
 
   Future<void> _archive(Debt d, bool archived) async {
@@ -113,6 +106,9 @@ class _DebtDetailPageState extends ConsumerState<DebtDetailPage> {
     final now = ref.watch(assetClockProvider)();
     final left = outstandingOf(d, overview);
     final settled = left == 0;
+    final due = localDate(d.dueOn);
+    // 今天就到期、已经逾期的在抬头说一声；还早着的看「约定」那天就够了。
+    final pressing = !settled && due != null && !localDay(due).isAfter(localDay(now));
 
     return Scaffold(
       appBar: AppBar(
@@ -134,7 +130,7 @@ class _DebtDetailPageState extends ConsumerState<DebtDetailPage> {
       body: RefreshIndicator(
         onRefresh: () async {
           ref.invalidate(statsProvider);
-          ref.invalidate(debtTransactionsProvider);
+          ref.invalidate(accountTxProvider);
           await ref.read(ledgerProvider.notifier).sync();
         },
         child: LayoutBuilder(
@@ -151,12 +147,15 @@ class _DebtDetailPageState extends ConsumerState<DebtDetailPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(settled ? '已结清' : '还剩', style: theme.textTheme.bodySmall),
-                        const SizedBox(width: 8),
                         TagLabel(directionLabel(d.direction, favor: d.isFavor)),
-                        if (!d.counted) ...[const SizedBox(width: 6), const TagLabel('不计入净资产')],
+                        if (pressing) TagLabel(dueLabel(d, now)!, tone: TagTone.warning),
+                        if (!d.counted) const TagLabel('不计入净资产'),
                       ],
                     ),
                     const SizedBox(height: 2),
@@ -169,17 +168,15 @@ class _DebtDetailPageState extends ConsumerState<DebtDetailPage> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Expanded(
-                          child: _Cell(
-                            label: d.isFavor ? (d.isLend ? '随出去' : '收下') : (d.isLend ? '借出' : '借入'),
-                            child: MultiCurrencyAmount(d.amountCents, currency: d.currency),
+                          child: LabeledCell(
+                            d.isFavor ? (d.isLend ? '随出去' : '收下') : (d.isLend ? '借出' : '借入'),
+                            MultiCurrencyAmount(d.amountCents, currency: d.currency),
                           ),
                         ),
-                        Expanded(
-                          child: _Cell(
-                            label: '约定',
-                            child: Text(dueLabel(d, now) ?? '没约定日子', style: theme.textTheme.bodyLarge),
+                        if (due != null)
+                          Expanded(
+                            child: LabeledCell('约定', Text(Dates.dayLabel(due), style: theme.textTheme.bodyLarge)),
                           ),
-                        ),
                       ],
                     ),
                   ],
@@ -225,11 +222,8 @@ class _DebtDetailPageState extends ConsumerState<DebtDetailPage> {
                 ),
               const SizedBox(height: LedgerLayout.groupGap),
               const SectionHeader('明细'),
-              InfoRow('对方', InfoText(d.counterparty)),
               InfoRow('类型', InfoText(d.kindLabel)),
               if (localDate(d.startedOn) case final started?) InfoRow('开始', InfoText(Dates.dayLabel(started))),
-              if (localDate(d.dueOn) case final due?) InfoRow('约定还款', InfoText(Dates.dayLabel(due))),
-              InfoRow('计入净资产', InfoText(d.counted ? '计入' : '不计入')),
               if (ledger.member(d.memberId) case final m?) InfoRow('家里谁的', InfoText(m.label)),
               if (d.note != null && d.note!.isNotEmpty) InfoRow('备注', InfoText(d.note!)),
               const SizedBox(height: LedgerLayout.groupGap),
@@ -243,23 +237,6 @@ class _DebtDetailPageState extends ConsumerState<DebtDetailPage> {
   }
 }
 
-class _Cell extends StatelessWidget {
-  const _Cell({required this.label, required this.child});
-
-  final String label;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Text(label, style: Theme.of(context).textTheme.bodySmall),
-      const SizedBox(height: 2),
-      child,
-    ],
-  );
-}
-
 /// 往来：经账户的流水 + 没记流水的那几笔（备忘），按日期新的在前。
 class _History extends ConsumerWidget {
   const _History({required this.debt, required this.ledger});
@@ -271,7 +248,7 @@ class _History extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final accountId = debt.accountId;
-    final txs = accountId == null ? const AsyncValue<List<Transaction>>.data([]) : ref.watch(debtTransactionsProvider(accountId));
+    final txs = accountId == null ? const AsyncValue<List<Transaction>>.data([]) : ref.watch(accountTxProvider(accountId));
     final memos = debt.memoLog;
     final rows = <({String day, Widget child})>[];
     for (var i = 0; i < memos.length; i++) {
@@ -289,7 +266,7 @@ class _History extends ConsumerWidget {
           title: Text(m.note.isEmpty ? '没记流水' : m.note, maxLines: 1, overflow: TextOverflow.ellipsis),
           subtitle: Text(
             [
-              if (localDate(m.on) case final day?) Dates.dayLabel(day),
+              if (localDate(m.on) case final day?) Dates.shortDay(day),
               if (debt.isFavor && m.recorded) '钱另记了一笔' else '没记流水',
             ].join(' · '),
             style: theme.textTheme.bodySmall,
@@ -301,7 +278,13 @@ class _History extends ConsumerWidget {
     for (final tx in txs.valueOrNull ?? const <Transaction>[]) {
       rows.add((
         day: tx.occurredAt.toIso8601String(),
-        child: TxTile(tx: tx, ledger: ledger, onTap: () => context.push('/transactions/${tx.id}')),
+        child: TxTile(
+          tx: tx,
+          ledger: ledger,
+          dated: true,
+          aboutId: accountId,
+          onTap: () => context.push('/transactions/${tx.id}'),
+        ),
       ));
     }
     rows.sort((a, b) => b.day.compareTo(a.day));

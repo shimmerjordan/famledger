@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'assets_harness.dart';
 import 'perks_fake.dart';
 
-// 会员权益 tab「本期」顶上的「要处理」（spec §5）：续费、到期、过期待确认、权益快到期；「续了」「停了」都能撤销，
+// 会员权益 tab「本期」顶上的「待处理」（spec §5）：续费、到期、过期待确认、权益快到期；「续了」「停了」都能撤销，
 // 权益快到期直接点 ✓，「知道了」只记在本机。「今天」= 2026-09-23。
 
 /// 腾讯视频：自动续费、9/20 到期（应已续上）；京东 PLUS：不续费，10/3 到期；88VIP 的优酷年卡 9/28 到期还没领。
@@ -28,10 +28,10 @@ AssetsBackend todoBackend() => AssetsBackend(
 );
 
 void main() {
-  group('要处理', () {
-    testWidgets('续费、到期、过期待确认、权益快到期都在「要处理」，过期待确认排最前', (tester) async {
+  group('待处理', () {
+    testWidgets('续费、到期、过期待确认、权益快到期都在「待处理」，过期待确认排最前', (tester) async {
       await pumpAssetsAt(tester, bootAssets(todoBackend()), '/assets?tab=perks', size: const Size(400, 2000));
-      expect(find.text('要处理 · 3'), findsOneWidget);
+      expect(find.text('待处理 · 3'), findsOneWidget);
       expect(find.text('腾讯视频 应已自动续费，续上了吗？'), findsOneWidget);
       expect(find.text('9月20日到期 · 已过 3 天'), findsOneWidget);
       expect(find.text('优酷年卡 快到期'), findsOneWidget);
@@ -182,7 +182,7 @@ void main() {
     testWidgets('「知道了」过的，下次打开还是不出现', (tester) async {
       final store = MemoryLocalStore()..write(PerkDismissedController.storeKey, {'expiry:plus:2026-10-03': '2026-09-22T10:00:00.000'});
       await pumpAssetsAt(tester, bootAssets(todoBackend(), store: store), '/assets?tab=perks', size: const Size(400, 2000));
-      expect(find.text('要处理 · 2'), findsOneWidget);
+      expect(find.text('待处理 · 2'), findsOneWidget);
       expect(find.text('京东PLUS 快到期'), findsNothing);
     });
   });
@@ -201,7 +201,7 @@ void main() {
 
   group('不溢出', () {
     for (final size in kWidths) {
-      testWidgets('${size.width.toInt()} 宽、字号放大 1.5 倍、登录了：本期视图（含要处理、我 / 全家、N 选 1、推算本期带链接的最宽一行、展开的已完成）不溢出', (tester) async {
+      testWidgets('${size.width.toInt()} 宽、字号放大 1.5 倍、登录了：本期视图（含待处理、我 / 全家、N 选 1、推算本期带链接的最宽一行、展开的已完成）不溢出', (tester) async {
         final backend = todoBackend();
         backend.perks.memberships['tv']!['name'] = '腾讯视频超长名字的连续包月会员卡';
         backend.perks.benefits['c1'] = benefitJson('c1', membershipId: 'vip', name: '年卡二选一', kind: 'choice', quota: [

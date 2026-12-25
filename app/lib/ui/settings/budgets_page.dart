@@ -8,11 +8,13 @@ import '../../core/dates.dart';
 import '../../core/money.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
-import '../analysis/month_picker.dart';
 import '../widgets/widgets.dart';
+import 'budget_form.dart';
 import 'manage_widgets.dart';
 
-/// 预算：按月给基金和类别定上限，看这个月花到哪儿了。
+/// 预算：给类别和板块定每月上限，看这个月花到哪儿了。
+///
+/// 只列定过的。一条都没定过时，按最近三个月花的摆一份清单，勾一勾就一次定好。
 class BudgetsPage extends ConsumerStatefulWidget {
   const BudgetsPage({super.key});
 
@@ -21,56 +23,69 @@ class BudgetsPage extends ConsumerStatefulWidget {
 }
 
 class _BudgetsPageState extends ConsumerState<BudgetsPage> {
+  /// 清单最多摆几条、默认勾几条：花得最多的几类管住了，剩下的不值得一上来就盯。
+  static const int _maxSuggestions = 8;
+  static const int _defaultPicks = 5;
+
   String _month = Dates.currentMonth();
+
+  /// 清单里勾着的类别 id；null = 还没动过，按默认勾。
+  Set<String>? _picked;
+
+  bool _creating = false;
+
+  /// 一次定好几条期间停在清单上：每定成一条本机就多一行，不停住的话页面会一条一条地跳。
+  bool _hold = false;
+
+  /// 断在半路时没定成的那几条，和为什么。
+  List<Budget> _left = const [];
+  String? _createError;
 
   @override
   Widget build(BuildContext context) {
     final ledger = ref.watch(ledgerProvider);
     final stats = ref.watch(statsProvider(_month));
-    final overview = stats.valueOrNull;
+    // 弹层里也要用，开着页面就一直留着它。
+    final suggestions = ref.watch(budgetSuggestionsProvider);
+    final data = ledger.valueOrNull;
+    // 一条都没定过时，要按的都在正文里，右下角不再摆一个。
+    final canAdd = data != null && _hasTargets(data) && !_starting(data);
+    final inAppBar = addButtonInAppBar(context);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('预算')),
-      body: Column(
-        children: [
-          ReadableBox(
-            child: MonthPicker(
-              month: _month,
-              onChanged: (value) => setState(() => _month = value),
-              subtitle: overview == null
-                  ? (stats.hasError
-                        ? Text(
-                            '本月支出取不到',
-                            style: Theme.of(context).textTheme.bodySmall,
-                          )
-                        : const Skeleton(width: 120, height: 12))
-                  : Text(
-                      '本月支出 ${Money.format(overview.month.expenseCents)}',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-            ),
-          ),
-          const Divider(height: 1),
-          Expanded(
-            child: AsyncValueView<LedgerData>(
-              value: ledger,
-              onRetry: () => ref.read(ledgerProvider.notifier).sync(),
-              data: (data) => _body(data, overview, stats.hasError),
-            ),
-          ),
+      appBar: AppBar(
+        title: const Text('预算'),
+        actions: [
+          MonthSwitcher(month: _month, onChanged: (value) => setState(() => _month = value)),
+          if (canAdd && inAppBar) AppBarAddButton(label: '添加预算', onPressed: () => _add(data)),
         ],
+      ),
+      floatingActionButton: canAdd && !inAppBar
+          ? FloatingActionButton.extended(
+              onPressed: () => _add(data),
+              icon: const Icon(Icons.add),
+              label: const Text('添加预算'),
+            )
+          : null,
+      body: AsyncValueView<LedgerData>(
+        value: ledger,
+        onRetry: () => ref.read(ledgerProvider.notifier).sync(),
+        data: (data) => _body(data, stats, suggestions),
       ),
     );
   }
 
-  Widget _body(LedgerData data, StatsOverview? overview, bool statsFailed) {
-    final funds = data.activeFunds;
-    final categoryRows = _categoryRows(data, overview);
-    // 统计没回来又没报错 = 还在路上，画骨架；报错了就把花销写成「—」，
-    // 绝不能拿 0 冒充「这个月一分没花」。
-    final loading = overview == null && !statsFailed;
+  static bool _hasTargets(LedgerData data) =>
+      data.activeFunds.isNotEmpty || data.expenseCategories().isNotEmpty;
 
-    if (funds.isEmpty && data.expenseCategories().isEmpty) {
+  /// 一条都没定过（或者正在一次定好几条）：页面是那份清单。
+  bool _starting(LedgerData data) =>
+      _hold ||
+      !(data.categories.any((c) => _limitOf(data, Budget.scopeCategory, c.id) != null) ||
+          data.activeFunds.any((f) => _limitOf(data, Budget.scopeFund, f.id) != null));
+
+  Widget _body(LedgerData data, AsyncValue<StatsOverview> stats, AsyncValue<List<Budget>> suggestions) {
+    if (!_hasTargets(data)) {
       return const EmptyState(
         title: '还没有可以定预算的东西',
         message: '先建几个板块或支出类别，再回来给它们定上限。',
@@ -78,546 +93,431 @@ class _BudgetsPageState extends ConsumerState<BudgetsPage> {
       );
     }
 
+    if (_starting(data)) return _starter(data, suggestions);
+
+    final overview = stats.valueOrNull;
+    final categories = _categoryLines(data, overview?.month);
+    final funds = _fundLines(data, overview?.month);
+
+    // 统计没回来又没报错 = 还在路上，画骨架；取不到就写「—」，不能拿 0 冒充「这个月一分没花」。
+    final loading = overview == null && !stats.hasError;
+    void retry() => ref.read(statsProvider(_month).notifier).refresh();
+    final both = categories.isNotEmpty && funds.isNotEmpty;
     return ReadableListView(
-      padding: const EdgeInsets.only(bottom: 32),
+      padding: const EdgeInsets.only(bottom: 96),
       children: [
-        if (statsFailed)
-          InlineError(
-            message: '这个月的花销没取到，下面只显示预算金额。',
-            onRetry: () => ref.read(statsProvider(_month).notifier).refresh(),
+        if (overview?.stale ?? false)
+          OfflineNotice(onRetry: retry)
+        else if (stats.hasError && overview == null)
+          InlineError(message: '这个月的花销没取到，下面只显示预算金额。', onRetry: retry),
+        if (_createError != null)
+          InlineError(message: _createError!, onRetry: _creating ? null : () => _create(_left)),
+        const SizedBox(height: 8),
+        if (both) const SectionHeader('类别'),
+        for (final line in categories) _row(data, line, loading),
+        if (both) const SizedBox(height: LedgerLayout.itemGap),
+        if (both) const SectionHeader('板块'),
+        for (final line in funds) _row(data, line, loading),
+      ],
+    );
+  }
+
+  Widget _row(LedgerData data, _Line line, bool loading) => _BudgetRow(
+    key: ValueKey('budget-${line.scope}-${line.refId}'),
+    line: line,
+    currency: ref.watch(baseCurrencyProvider),
+    loading: loading,
+    onTap: () => _edit(data, line.scope, line.refId, line.label),
+  );
+
+  // —— 定过的 ——
+
+  List<_Line> _categoryLines(LedgerData data, MonthStats? stats) {
+    final palette = LedgerColors.of(context);
+    return [
+      for (final (i, c) in data.categories.indexed)
+        if (_limitOf(data, Budget.scopeCategory, c.id) case final limit?)
+          _Line(
+            scope: Budget.scopeCategory,
+            refId: c.id,
+            label: c.name,
+            icon: c.icon,
+            color: hexColor(c.color) ?? palette.fundColor(i),
+            limitCents: limit,
+            spentCents: _spentOf(stats, Budget.scopeCategory, c.id),
+            monthOnly: data.budgetRow(Budget.scopeCategory, c.id, _month) != null,
           ),
-        const SizedBox(height: LedgerLayout.itemGap),
-        const SectionHeader('板块预算'),
-        if (funds.isEmpty)
-          const EmptyState(
-            title: '还没有板块',
-            message: '板块是「这笔钱归谁、干什么用」，建好了再定预算。',
-            compact: true,
-          )
-        else
-          for (final fund in funds)
-            _BudgetRow(
-              label: fund.name,
-              color: fundColorOf(context, fund, data.fundIndex(fund.id)),
-              icon: fund.icon,
-              budgetCents: _budgetOf(
-                data,
-                overview,
-                Budget.scopeFund,
-                fund.id,
-                fallback: fund.monthlyBudgetCents,
+    ];
+  }
+
+  List<_Line> _fundLines(LedgerData data, MonthStats? stats) => [
+    for (final f in data.activeFunds)
+      if (_limitOf(data, Budget.scopeFund, f.id) case final limit?)
+        _Line(
+          scope: Budget.scopeFund,
+          refId: f.id,
+          label: f.name,
+          icon: f.icon,
+          color: fundColorOf(context, f, data.fundIndex(f.id)),
+          limitCents: limit,
+          spentCents: _spentOf(stats, Budget.scopeFund, f.id),
+          monthOnly: data.budgetRow(Budget.scopeFund, f.id, _month) != null,
+        ),
+  ];
+
+  /// 这个月生效的上限，没定过是 null。和服务端同一个次序：这个月单独定的 > 每月默认 > 板块自己填的。
+  int? _limitOf(LedgerData data, String scope, String refId) {
+    final cents = data.budgetRow(scope, refId, _month) ?? data.monthlyBudgetOf(scope, refId);
+    return cents != null && cents > 0 ? cents : null;
+  }
+
+  /// 这个月花了多少；统计没取到是 null。
+  static int? _spentOf(MonthStats? stats, String scope, String refId) {
+    if (stats == null) return null;
+    for (final b in stats.budgets) {
+      if (b.scope == scope && b.refId == refId) return b.spentCents;
+    }
+    if (scope == Budget.scopeFund) {
+      for (final f in stats.byFund) {
+        if (f.fundId == refId) return f.expenseCents;
+      }
+    } else {
+      for (final c in stats.byCategory) {
+        if (c.categoryId == refId) return c.expenseCents;
+      }
+    }
+    return 0;
+  }
+
+  // —— 一条都没定过 ——
+
+  Widget _starter(LedgerData data, AsyncValue<List<Budget>> suggestions) {
+    final found = suggestions.valueOrNull;
+    if (found == null) return const SkeletonList(rows: 4);
+    final items =
+        [
+          for (final b in found)
+            if (b.scope == Budget.scopeCategory && b.amountCents > 0 && data.category(b.refId) != null) b,
+        ]..sort((a, b) => b.amountCents.compareTo(a.amountCents));
+    final shown = items.take(_maxSuggestions).toList();
+    if (shown.isEmpty) {
+      return EmptyState(
+        title: '还没有预算',
+        message: '给类别或板块定个每月上限，快花完了首页会提醒。',
+        icon: Icons.pie_chart_outline,
+        actionLabel: '添加预算',
+        onAction: () => _add(data),
+      );
+    }
+
+    final theme = Theme.of(context);
+    final picked = _picked ?? {for (final b in shown.take(_defaultPicks)) b.refId};
+    final picks = [
+      for (final b in shown)
+        if (picked.contains(b.refId)) b,
+    ];
+    return ReadableListView(
+      padding: const EdgeInsets.only(bottom: 96),
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, LedgerLayout.pagePadding, LedgerLayout.pagePadding, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('还没有预算', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 4),
+              Text(
+                '按最近三个月每月花的，给花得最多的几类定个上限。定完随时能改。',
+                style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
               ),
-              spentCents: overview == null
-                  ? null
-                  : _spentOfFund(overview, fund.id),
-              monthOnly:
-                  _budgetRow(data, Budget.scopeFund, fund.id, _month) != null,
-              loading: loading,
-              onTap: () => _edit(
-                data: data,
-                scope: Budget.scopeFund,
-                refId: fund.id,
-                label: fund.name,
-                current: _budgetOf(data, overview, Budget.scopeFund, fund.id),
-              ),
-            ),
-        const SizedBox(height: LedgerLayout.groupGap),
-        const SectionHeader('类别预算'),
-        if (categoryRows.isEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              LedgerLayout.pagePadding,
-              0,
-              LedgerLayout.pagePadding,
-              8,
-            ),
-            child: Text(
-              '还没给单个类别定过上限。板块管「谁的钱」，类别管「哪类开销」，两者可以一起用。',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          )
-        else
-          for (final category in categoryRows)
-            _BudgetRow(
-              label: category.name,
-              color:
-                  hexColor(category.color) ??
-                  LedgerColors.of(context).fundColor(
-                    data.categories.indexWhere((c) => c.id == category.id),
+            ],
+          ),
+        ),
+        for (final b in shown)
+          CheckboxListTile(
+            key: ValueKey('budget-suggest-${b.refId}'),
+            // 勾选框自带 11 的空白，左边少留一点才和上面的字对齐。
+            contentPadding: const EdgeInsets.only(left: LedgerLayout.pagePadding - 11, right: LedgerLayout.pagePadding),
+            controlAffinity: ListTileControlAffinity.leading,
+            value: picked.contains(b.refId),
+            onChanged: _creating
+                ? null
+                : (on) => setState(() => _picked = on! ? {...picked, b.refId} : ({...picked}..remove(b.refId))),
+            title: Text(data.category(b.refId)!.name),
+            secondary: MoneyText(b.amountCents, currency: ref.watch(baseCurrencyProvider)),
+          ),
+        Padding(
+          padding: const EdgeInsets.all(LedgerLayout.pagePadding),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (_createError != null) ...[
+                Text(_createError!, style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.error)),
+                const SizedBox(height: LedgerLayout.itemGap),
+              ],
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton(
+                    key: const ValueKey('budget-create-all'),
+                    onPressed: _creating || picks.isEmpty ? null : () => _create(picks, hold: true),
+                    child: Text(
+                      _creating
+                          ? '正在定…'
+                          : picks.isEmpty
+                          ? '先勾几条'
+                          : '定下这 ${picks.length} 条',
+                    ),
                   ),
-              icon: category.icon,
-              budgetCents: _budgetOf(
-                data,
-                overview,
-                Budget.scopeCategory,
-                category.id,
+                  TextButton(
+                    key: const ValueKey('budget-add-own'),
+                    onPressed: _creating ? null : () => _add(data),
+                    child: const Text('自己定一条'),
+                  ),
+                ],
               ),
-              spentCents: overview == null
-                  ? null
-                  : _spentOfCategory(overview, category.id),
-              monthOnly:
-                  _budgetRow(data, Budget.scopeCategory, category.id, _month) !=
-                  null,
-              loading: loading,
-              onTap: () => _edit(
-                data: data,
-                scope: Budget.scopeCategory,
-                refId: category.id,
-                label: category.name,
-                current: _budgetOf(
-                  data,
-                  overview,
-                  Budget.scopeCategory,
-                  category.id,
-                ),
-              ),
-            ),
-        ListTile(
-          leading: const Icon(Icons.add),
-          title: const Text('添加类别预算'),
-          onTap: () => _pickCategory(data, overview),
+            ],
+          ),
         ),
       ],
     );
   }
 
-  /// 有预算的类别才列出来，否则一屏都是「未设预算」。
-  List<TxCategory> _categoryRows(LedgerData data, StatsOverview? overview) {
-    final ids = <String>{
-      for (final b in data.budgets)
-        if (b.scope == Budget.scopeCategory &&
-            (b.month == _month || b.month == Budget.everyMonth))
-          b.refId,
-      if (overview != null)
-        for (final b in overview.month.budgets)
-          if (b.scope == Budget.scopeCategory) b.refId,
-    };
-    return data.categories.where((c) => ids.contains(c.id)).toList();
-  }
-
-  /// 本地缓存里那一行预算的金额（没有这行就是 null）。
-  int? _budgetRow(LedgerData data, String scope, String refId, String month) {
-    for (final b in data.budgets) {
-      if (b.scope == scope && b.refId == refId && b.month == month) {
-        return b.amountCents;
+  /// 逐条写成每月默认。断在半路就留着没定成的，再点一次只补剩下的。
+  Future<void> _create(List<Budget> picks, {bool hold = false}) async {
+    setState(() {
+      _creating = true;
+      _hold = hold;
+      _createError = null;
+    });
+    final repo = ref.read(ledgerRepoProvider);
+    final affected = _affected();
+    final left = [...picks];
+    String? error;
+    while (left.isNotEmpty) {
+      final b = left.first;
+      try {
+        await repo.setBudget(scope: b.scope, refId: b.refId, month: Budget.everyMonth, amountCents: b.amountCents);
+        left.removeAt(0);
+      } catch (e) {
+        error = '还有 ${left.length} 条没定成：${describeError(e)}';
+        break;
       }
     }
-    return null;
+    if (left.length < picks.length) _recount(affected);
+    if (!mounted) return;
+    setState(() {
+      _creating = false;
+      _hold = false;
+      _left = left;
+      _createError = error;
+    });
   }
 
-  /// 生效的预算：服务端算好的优先，其次本地缓存（精确月 > 每月默认），再退到基金自带的月预算。
-  int? _budgetOf(
-    LedgerData data,
-    StatsOverview? overview,
-    String scope,
-    String refId, {
-    int? fallback,
-  }) {
-    if (overview != null) {
-      for (final b in overview.month.budgets) {
-        if (b.scope == scope && b.refId == refId && b.budgetCents > 0) {
-          return b.budgetCents;
-        }
-      }
+  // —— 添加、修改 ——
+
+  /// 上限变了要重算的月份：正看着的，和当月（首页的提醒看的是它）。先取好，页面关掉了也照样刷得到。
+  List<StatsController> _affected() => [
+    for (final month in {_month, Dates.currentMonth()}) ref.read(statsProvider(month).notifier),
+  ];
+
+  void _recount(List<StatsController> affected) {
+    for (final stats in affected) {
+      stats.refresh();
     }
-    return _budgetRow(data, scope, refId, _month) ??
-        _budgetRow(data, scope, refId, Budget.everyMonth) ??
-        fallback;
   }
 
-  int _spentOfFund(StatsOverview overview, String fundId) {
-    for (final b in overview.month.budgets) {
-      if (b.scope == Budget.scopeFund && b.refId == fundId) return b.spentCents;
-    }
-    for (final f in overview.month.byFund) {
-      if (f.fundId == fundId) return f.expenseCents;
-    }
-    return 0;
+  Future<void> _edit(LedgerData data, String scope, String refId, String label) async {
+    final affected = _affected();
+    final changed = await showBudgetForm(
+      context,
+      data: data,
+      scope: scope,
+      refId: refId,
+      label: label,
+      month: _month,
+    );
+    if (changed) _recount(affected);
   }
 
-  int _spentOfCategory(StatsOverview overview, String categoryId) {
-    for (final b in overview.month.budgets) {
-      if (b.scope == Budget.scopeCategory && b.refId == categoryId) {
-        return b.spentCents;
-      }
-    }
-    for (final c in overview.month.byCategory) {
-      if (c.categoryId == categoryId) return c.expenseCents;
-    }
-    return 0;
-  }
-
-  Future<void> _pickCategory(LedgerData data, StatsOverview? overview) async {
-    final taken = _categoryRows(data, overview).map((c) => c.id).toSet();
-    final options = data
-        .expenseCategories()
-        .where((c) => !taken.contains(c.id))
-        .toList();
-    if (options.isEmpty) {
-      manageToast(context, '支出类别都已经有预算了');
+  /// 还没定过的类别、板块列出来挑一个。
+  Future<void> _add(LedgerData data) async {
+    bool open(String scope, String refId) => _limitOf(data, scope, refId) == null;
+    final categories = [
+      for (final c in data.expenseCategories())
+        if (open(Budget.scopeCategory, c.id)) c,
+    ];
+    final funds = [
+      for (final f in data.activeFunds)
+        if (open(Budget.scopeFund, f.id)) f,
+    ];
+    if (categories.isEmpty && funds.isEmpty) {
+      manageToast(context, '类别和板块都定过预算了，点一条就能改。');
       return;
     }
-    final picked = await showManageSheet<TxCategory>(
-      context,
-      (context) => SafeArea(
+
+    final suggestions = ref.read(budgetSuggestionsProvider).valueOrNull;
+    final base = ref.read(baseCurrencyProvider);
+    final picked = await showManageSheet<_Target>(context, (context) {
+      final theme = Theme.of(context);
+      ListTile tile(_Target target, String? icon, Color? color) {
+        final cents = suggestedBudgetOf(suggestions, target.scope, target.refId);
+        return ListTile(
+          leading: CategoryIcon(icon, color: color),
+          title: Text(target.label),
+          trailing: cents == null
+              ? null
+              : Text('建议 ${Money.format(cents, currency: base)}', style: theme.textTheme.bodySmall),
+          onTap: () => Navigator.of(context).pop(target),
+        );
+      }
+
+      return SafeArea(
         child: ListView(
           shrinkWrap: true,
           children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(
-                LedgerLayout.pagePadding,
-                0,
-                LedgerLayout.pagePadding,
-                8,
-              ),
-              child: Text('给哪个类别定预算？'),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 0, LedgerLayout.pagePadding, 8),
+              child: Text('给哪个定预算？', style: theme.textTheme.titleMedium),
             ),
-            for (final category in options)
-              ListTile(
-                leading: CategoryIcon(category.icon),
-                title: Text(category.name),
-                onTap: () => Navigator.of(context).pop(category),
+            for (final c in categories)
+              tile((scope: Budget.scopeCategory, refId: c.id, label: c.name), c.icon, hexColor(c.color)),
+            if (categories.isNotEmpty && funds.isNotEmpty) const Divider(),
+            for (final f in funds)
+              tile(
+                (scope: Budget.scopeFund, refId: f.id, label: f.name),
+                f.icon,
+                fundColorOf(context, f, data.fundIndex(f.id)),
               ),
           ],
         ),
-      ),
-    );
+      );
+    });
     if (picked == null || !mounted) return;
-    await _edit(
-      data: data,
-      scope: Budget.scopeCategory,
-      refId: picked.id,
-      label: picked.name,
-      current: null,
-    );
-  }
-
-  Future<void> _edit({
-    required LedgerData data,
-    required String scope,
-    required String refId,
-    required String label,
-    required int? current,
-  }) async {
-    final saved = await showManageSheet<bool>(
-      context,
-      (context) => _BudgetSheet(
-        scope: scope,
-        refId: refId,
-        label: label,
-        month: _month,
-        currentCents: current,
-        monthRowCents: _budgetRow(data, scope, refId, _month),
-        everyRowCents: _budgetRow(data, scope, refId, Budget.everyMonth),
-      ),
-    );
-    if (saved == true) {
-      await ref.read(statsProvider(_month).notifier).refresh();
-    }
+    await _edit(data, picked.scope, picked.refId, picked.label);
   }
 }
 
-/// 一条预算：名字 + 花了多少/上限 + 进度。没预算时只报本月已花。
-class _BudgetRow extends StatelessWidget {
-  const _BudgetRow({
+typedef _Target = ({String scope, String refId, String label});
+
+/// 定过的一条上限，和这个月花到哪儿了。
+class _Line {
+  const _Line({
+    required this.scope,
+    required this.refId,
     required this.label,
-    required this.color,
     required this.icon,
-    required this.budgetCents,
+    required this.color,
+    required this.limitCents,
     required this.spentCents,
     required this.monthOnly,
+  });
+
+  final String scope;
+  final String refId;
+  final String label;
+  final String? icon;
+  final Color color;
+  final int limitCents;
+
+  /// 统计还没回来、取不到都是 null。
+  final int? spentCents;
+  final bool monthOnly;
+}
+
+class _BudgetRow extends StatelessWidget {
+  const _BudgetRow({
+    super.key,
+    required this.line,
+    required this.currency,
     required this.loading,
     required this.onTap,
   });
 
-  final String label;
-  final Color color;
-  final String? icon;
-  final int? budgetCents;
-
-  /// null = 这个月的花销没取到（不是 0）。
-  final int? spentCents;
-
-  /// 这个月单独设过（不是每月默认）。
-  final bool monthOnly;
+  final _Line line;
+  final String currency;
   final bool loading;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final ledger = LedgerColors.of(context);
-    final budget = budgetCents ?? 0;
-    final spent = spentCents;
-    final ratio = (budget <= 0 || spent == null) ? 0.0 : spent / budget;
-    final over = budget > 0 && spent != null && spent > budget;
-    final near = budget > 0 && spent != null && !over && ratio >= 0.85;
-    final barColor = over
-        ? theme.colorScheme.error
-        : (near ? ledger.warning : theme.colorScheme.primary);
+    final scheme = theme.colorScheme;
+    String money(int cents) => Money.format(cents, currency: currency);
 
+    final spent = line.spentCents;
+    final progress = BudgetProgress(
+      scope: line.scope,
+      refId: line.refId,
+      budgetCents: line.limitCents,
+      spentCents: spent ?? 0,
+    );
     return InkWell(
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(
-          LedgerLayout.pagePadding,
-          12,
-          LedgerLayout.pagePadding,
-          12,
-        ),
+        padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding, vertical: LedgerLayout.itemGap),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               children: [
-                CategoryIcon(icon, color: color, size: 18),
-                const SizedBox(width: 12),
+                CategoryIcon(line.icon, size: 18, color: line.color),
+                const SizedBox(width: 8),
                 Expanded(
                   child: Row(
                     children: [
                       Flexible(
-                        child: Text(label, overflow: TextOverflow.ellipsis),
+                        child: Text(
+                          line.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyLarge,
+                        ),
                       ),
-                      if (monthOnly) ...[
-                        const SizedBox(width: 8),
-                        const ManageTag('仅本月'),
-                      ],
+                      if (line.monthOnly) ...[const SizedBox(width: 8), const ManageTag('仅本月')],
                     ],
                   ),
                 ),
-                if (loading)
-                  const Skeleton(width: 72, height: 16)
-                else ...[
-                  if (spent == null)
-                    Text('—', style: theme.textTheme.bodyLarge)
-                  else
-                    MoneyText(spent),
-                  if (budget > 0) ...[
-                    Text(' / ', style: theme.textTheme.bodySmall),
-                    MoneyText(budget, size: MoneySize.small, muted: true),
-                  ],
-                ],
+                const SizedBox(width: 8),
+                if (spent != null)
+                  Text(
+                    progress.isOver
+                        ? '超支 ${money(spent - line.limitCents)}'
+                        : '还剩 ${money(progress.remainCents)}',
+                    style: theme.textTheme.bodyLarge?.copyWith(
+                      color: progress.isOver ? scheme.error : null,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  )
+                else if (loading)
+                  const Skeleton(width: 88, height: 16)
+                else
+                  Text('—', style: theme.textTheme.bodyLarge),
               ],
             ),
-            if (budget > 0 && spent != null) ...[
+            if (spent != null) ...[
               const SizedBox(height: 8),
-              ClipRRect(
+              LinearProgressIndicator(
+                value: progress.ratio.clamp(0, 1).toDouble(),
+                minHeight: 6,
                 borderRadius: BorderRadius.circular(4),
-                child: LinearProgressIndicator(
-                  value: ratio.clamp(0.0, 1.0),
-                  minHeight: 6,
-                  backgroundColor: ledger.surface3,
-                  color: barColor,
-                ),
+                backgroundColor: LedgerColors.of(context).surface3,
+                color: progress.isOver
+                    ? scheme.error
+                    : progress.isNear
+                    ? LedgerColors.of(context).warning
+                    : scheme.primary,
               ),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Text(
-                    over
-                        ? '超支 ${Money.format(spent - budget)}'
-                        : '还剩 ${Money.format(budget - spent)}',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: over ? theme.colorScheme.error : null,
-                    ),
-                  ),
-                  const Spacer(),
-                  Text(
-                    '已用 ${(ratio * 100).round()}%',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                ],
-              ),
-            ] else if (budget <= 0 && !loading) ...[
-              const SizedBox(height: 4),
-              Text('未设预算 · 点一下定个上限', style: theme.textTheme.bodySmall),
             ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// 改一条预算的金额与适用范围。
-class _BudgetSheet extends ConsumerStatefulWidget {
-  const _BudgetSheet({
-    required this.scope,
-    required this.refId,
-    required this.label,
-    required this.month,
-    required this.currentCents,
-    required this.monthRowCents,
-    required this.everyRowCents,
-  });
-
-  final String scope;
-  final String refId;
-  final String label;
-  final String month;
-
-  /// 当前生效的金额（可能来自基金自带的月预算，不一定有对应的预算行）。
-  final int? currentCents;
-
-  /// 「仅本月」那一行的金额，null = 没这行。
-  final int? monthRowCents;
-
-  /// 「每月默认」那一行的金额，null = 没这行。
-  final int? everyRowCents;
-
-  @override
-  ConsumerState<_BudgetSheet> createState() => _BudgetSheetState();
-}
-
-class _BudgetSheetState extends ConsumerState<_BudgetSheet> {
-  late final TextEditingController _amount = TextEditingController(
-    text: widget.currentCents == null ? '' : Money.plain(widget.currentCents!),
-  );
-
-  /// 开着的时候按「现在到底有没有本月那一行」来定，不是瞎猜。
-  late bool _monthOnly = widget.monthRowCents != null;
-
-  bool _busy = false;
-  String? _error;
-
-  /// 真正存在的那一行的月份：本月覆盖优先（它才是生效的那条）。
-  String? get _existingMonth => widget.monthRowCents != null
-      ? widget.month
-      : (widget.everyRowCents != null ? Budget.everyMonth : null);
-
-  @override
-  void dispose() {
-    _amount.dispose();
-    super.dispose();
-  }
-
-  Future<void> _save() async {
-    final cents = Money.tryParse(_amount.text.trim());
-    if (cents == null || cents <= 0) {
-      setState(() => _error = '填一个大于 0 的金额，比如 1500。');
-      return;
-    }
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    final navigator = Navigator.of(context);
-    final repo = ref.read(ledgerRepoProvider);
-    try {
-      await repo.setBudget(
-        scope: widget.scope,
-        refId: widget.refId,
-        month: _monthOnly ? widget.month : Budget.everyMonth,
-        amountCents: cents,
-      );
-      // 从「仅本月」改回「每月默认」时，本月那一行还在的话会盖住新默认值 ——
-      // 存完默认值顺手把覆盖删掉，不然用户会觉得没保存上。
-      if (!_monthOnly && widget.monthRowCents != null) {
-        await repo.setBudget(
-          scope: widget.scope,
-          refId: widget.refId,
-          month: widget.month,
-          amountCents: null,
-        );
-      }
-      navigator.pop(true);
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _error = describeError(e);
-        });
-      }
-    }
-  }
-
-  Future<void> _remove() async {
-    // 删的是「真实存在的那一行」，不是分段器当前选中的那个月。
-    final month = _existingMonth;
-    if (month == null) return;
-    final fallsBackTo = month == widget.month ? widget.everyRowCents : null;
-    final ok = await confirmDestructive(
-      context,
-      title: '取消「${widget.label}」的预算？',
-      message: month == Budget.everyMonth
-          ? '每月默认的上限会被去掉，之后不再提醒超支。'
-          : (fallsBackTo == null
-                ? '只去掉 ${Dates.monthLabel(widget.month)} 这一个月的上限。'
-                : '去掉 ${Dates.monthLabel(widget.month)} 的单独上限，'
-                      '这个月会回到每月默认的 ${Money.format(fallsBackTo)}。'),
-      confirmLabel: '取消预算',
-    );
-    if (!ok || !mounted) return;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    final navigator = Navigator.of(context);
-    try {
-      await ref
-          .read(ledgerRepoProvider)
-          .setBudget(
-            scope: widget.scope,
-            refId: widget.refId,
-            month: month,
-            amountCents: null,
-          );
-      navigator.pop(true);
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _error = describeError(e);
-        });
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => ManageSheet(
-    title: '${widget.label} 的预算',
-    busy: _busy,
-    error: _error,
-    onSubmit: _save,
-    secondaryLabel: _existingMonth == null ? null : '取消预算',
-    onSecondary: _existingMonth == null ? null : _remove,
-    children: [
-      ManageField(
-        label: '每月上限',
-        child: TextField(
-          controller: _amount,
-          autofocus: true,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: InputDecoration(
-            prefixText: '${Money.symbol} ',
-            hintText: '1500.00',
-          ),
-        ),
-      ),
-      ManageField(
-        label: '适用范围',
-        child: SegmentedButton<bool>(
-          segments: [
-            const ButtonSegment(value: false, label: Text('每月默认')),
-            ButtonSegment(
-              value: true,
-              label: Text('仅 ${Dates.monthLabel(widget.month)}'),
+            const SizedBox(height: 4),
+            Text(
+              spent == null ? '上限 ${money(line.limitCents)}' : '花了 ${money(spent)} / ${money(line.limitCents)}',
+              style: theme.textTheme.bodySmall,
             ),
           ],
-          selected: {_monthOnly},
-          onSelectionChanged: (value) =>
-              setState(() => _monthOnly = value.first),
         ),
       ),
-      Text(
-        _monthOnly
-            ? '只影响 ${Dates.monthLabel(widget.month)}，其他月份还用每月默认。'
-            : (widget.monthRowCents == null
-                  ? '以后每个月都按这个上限，除非哪个月单独改过。'
-                  : '以后每个月都按这个上限，'
-                        '${Dates.monthLabel(widget.month)} 原来的单独上限会一起去掉。'),
-        style: Theme.of(context).textTheme.bodySmall,
-      ),
-    ],
-  );
+    );
+  }
 }

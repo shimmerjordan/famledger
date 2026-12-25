@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../capture/merchant_memory.dart';
 import '../core/dates.dart';
 import '../data/api/api_client.dart';
 import '../data/local/local_store.dart';
@@ -9,6 +10,8 @@ import '../data/local/outbox.dart';
 import '../data/local/secure_store.dart';
 import '../data/models/models.dart';
 import '../data/repos/ledger_repo.dart';
+import '../data/repos/merchants_repo.dart';
+import '../data/repos/recurring_repo.dart';
 import '../data/repos/session_repo.dart';
 import '../data/repos/settings_repo.dart';
 import '../data/repos/stats_repo.dart';
@@ -194,28 +197,58 @@ class LedgerController extends AsyncNotifier<LedgerData> {
   Future<LedgerData> build() async {
     final repo = ref.watch(ledgerRepoProvider);
     final sub = repo.changes.listen((_) => state = AsyncData(repo.snapshot));
-    ref.onDispose(sub.cancel);
+    var alive = true;
+    Timer? again;
+    ref.onDispose(() {
+      alive = false;
+      again?.cancel();
+      sub.cancel();
+    });
     await repo.load();
-    unawaited(_syncQuietly(repo));
+
+    // 首屏用缓存也能看，同步失败等下拉刷新时再报。一次都没同步成过的屏上什么都没有（由 LedgerGate 说），
+    // 就隔几秒自己再试，网络一通就进来，不用人守着点「重试」。
+    Future<void> attempt(Duration wait, {bool retrying = false}) async {
+      try {
+        await _track(repo.sync, keepReason: retrying);
+      } catch (error) {
+        if (!alive || !repo.snapshot.neverSynced || error is! ApiException || !error.isNetwork) return;
+        again = Timer(wait, () {
+          if (repo.snapshot.neverSynced) unawaited(attempt(wait < _longestWait ? wait * 2 : wait, retrying: true));
+        });
+      }
+    }
+
+    unawaited(attempt(const Duration(seconds: 3)));
     return repo.snapshot;
   }
+
+  static const Duration _longestWait = Duration(seconds: 24);
 
   LedgerRepo get repo => ref.read(ledgerRepoProvider);
 
   /// 下拉刷新：失败要让用户看见。
   Future<void> sync({bool full = false}) async {
-    await repo.sync(full: full);
+    await _track(() => repo.sync(full: full));
     state = AsyncData(repo.snapshot);
   }
 
-  Future<void> _syncQuietly(LedgerRepo repo) async {
+  /// [keepReason]：在后台自己重试的，结果出来之前还显示上次的原因，别让整页来回闪。
+  Future<void> _track(Future<void> Function() sync, {bool keepReason = false}) async {
+    final failure = ref.read(ledgerSyncErrorProvider.notifier);
+    if (!keepReason) failure.state = null;
     try {
-      await repo.sync();
-    } catch (_) {
-      // 首屏用缓存也能看，同步失败等下拉刷新时再报。
+      await sync();
+      if (keepReason && failure.mounted) failure.state = null;
+    } catch (error) {
+      if (failure.mounted) failure.state = error;
+      rethrow;
     }
   }
 }
+
+/// 最近一次主数据同步没成的原因；正在同步、同步成了是 null。
+final ledgerSyncErrorProvider = StateProvider<Object?>((ref) => null);
 
 final transactionsRepoProvider = Provider<TransactionsRepo>(
   (ref) => TransactionsRepo(
@@ -225,8 +258,87 @@ final transactionsRepoProvider = Provider<TransactionsRepo>(
   ),
 );
 
+// —— 自动化：商户记忆、周期账单 ——
+
+final merchantsRepoProvider = Provider<MerchantsRepo>(
+  (ref) => MerchantsRepo(
+    api: ref.watch(apiProvider),
+    store: ref.watch(localStoreProvider),
+  ),
+);
+
+/// 商户记忆：先给本机缓存，再后台拉新的。拿不到（断网又没缓存、老服务端）就是空的 ——
+/// 少的只是「替你带出来」，不值得在页面上报错。
+final merchantMemoryProvider = AsyncNotifierProvider<MerchantMemoryController, MerchantMemory>(
+  MerchantMemoryController.new,
+);
+
+class MerchantMemoryController extends AsyncNotifier<MerchantMemory> {
+  /// 这一轮 build 用的仓库；换了账号 / 服务器会重建，页面关了是 null。
+  MerchantsRepo? _repo;
+  Future<void>? _pulling;
+
+  @override
+  Future<MerchantMemory> build() async {
+    ref.watch(localStoreEpochProvider);
+    final repo = ref.watch(merchantsRepoProvider);
+    _repo = repo;
+    _pulling = null;
+    ref.onDispose(() => _repo = null);
+    final cached = await repo.cached();
+    if (cached == null) return await _fetch(repo) ?? MerchantMemory.empty;
+    unawaited(refresh());
+    return cached;
+  }
+
+  /// 静默再拉一次（打开「记一笔」时）；正在拉就等那一次。
+  Future<void> refresh() => _pulling ??= _pull().whenComplete(() => _pulling = null);
+
+  Future<void> _pull() async {
+    final repo = _repo;
+    if (repo == null) return;
+    final fresh = await _fetch(repo);
+    // 拉的工夫里换了账号：这份是上一家的，不能要。
+    if (fresh != null && identical(repo, _repo)) state = AsyncData(fresh);
+  }
+
+  Future<MerchantMemory?> _fetch(MerchantsRepo repo) async {
+    try {
+      return await repo.fetch();
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+final recurringRepoProvider = Provider<RecurringRepo>(
+  (ref) => RecurringRepo(api: ref.watch(apiProvider), ledger: ref.watch(ledgerRepoProvider)),
+);
+
+/// 从历史流水里认出来、还没设成周期账单的固定收支。建了 / 删了一条就重新问；失败当没有（它只是个提议）。
+final recurringSuggestionsProvider = FutureProvider<List<RecurringSuggestion>>((ref) async {
+  final repo = ref.watch(recurringRepoProvider);
+  ref.watch(ledgerProvider.select((v) => v.valueOrNull?.recurring.map((r) => r.id).join(',')));
+  try {
+    return await repo.suggestions();
+  } catch (_) {
+    return const [];
+  }
+});
+
+/// 按最近三个整月花的给出的预算建议（板块、支出类别各一份，已取整、折基准币）。
+/// 取不到、服务端太旧没有这个接口都当没有。
+final budgetSuggestionsProvider = FutureProvider.autoDispose<List<Budget>>((ref) async {
+  final repo = ref.watch(ledgerRepoProvider);
+  try {
+    return await repo.budgetSuggestions(Dates.currentMonth());
+  } catch (_) {
+    return const [];
+  }
+});
+
 final statsRepoProvider = Provider<StatsRepo>(
-  (ref) => StatsRepo(ref.watch(apiProvider)),
+  (ref) => StatsRepo(ref.watch(apiProvider), ref.watch(localStoreProvider)),
 );
 
 /// 某个月（`YYYY-MM`）的统计总览。

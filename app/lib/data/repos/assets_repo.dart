@@ -4,9 +4,12 @@ import 'ledger_repo.dart';
 
 /// 「同时记一笔」时要落到哪：账户 / 基金 / 类别都可以不填（基金缺省走默认基金）。
 class AssetRecord {
-  const AssetRecord({this.accountId, this.fundId, this.categoryId, this.memberId});
+  const AssetRecord({this.accountId, this.accountGuessed = false, this.fundId, this.categoryId, this.memberId});
 
   final String? accountId;
+
+  /// 账户是表单替人猜的，没人点过。付款通知说的是别的账户时，服务端听通知的，不会两个账户各扣一次。
+  final bool accountGuessed;
   final String? fundId;
   final String? categoryId;
   final String? memberId;
@@ -14,6 +17,7 @@ class AssetRecord {
   Map<String, dynamic> toJson() {
     final json = <String, dynamic>{};
     putIfNotNull(json, 'accountId', accountId);
+    if (accountGuessed) json['accountGuessed'] = true;
     putIfNotNull(json, 'fundId', fundId);
     putIfNotNull(json, 'categoryId', categoryId);
     putIfNotNull(json, 'memberId', memberId);
@@ -168,7 +172,7 @@ class AssetsRepo {
   }
 
   Future<Asset> _apply(Map<String, dynamic> res) async {
-    final asset = Asset.fromJson(unwrap(res, 'asset'));
+    final asset = Asset.fromJson({...unwrap(res, 'asset'), 'alreadyRecorded': res['alreadyRecorded']});
     await _ledger.putAsset(asset);
     await _syncQuietly();
     return asset;

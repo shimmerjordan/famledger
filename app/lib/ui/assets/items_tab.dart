@@ -7,19 +7,21 @@ import '../../app/shell.dart';
 import '../../app/theme.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
+import '../perk_import/perk_import_providers.dart';
 import '../widgets/widgets.dart';
 import 'asset_detail_page.dart';
 import 'asset_providers.dart';
 import 'asset_widgets.dart';
 
-/// 物品列表的排序；切到投资再切回来还记得。
+/// 物品列表的排序；切到别的段再切回来还记得。在资产页右上角「更多」里换：
+/// 偶尔才换一次的东西，不常年占着列表顶上一行。
 final assetSortProvider = StateProvider<AssetSort>((ref) => AssetSort.daily);
 
-const Map<AssetSort, String> _sortLabels = {
-  AssetSort.daily: '按日均',
-  AssetSort.days: '按天数',
-  AssetSort.price: '按价格',
-  AssetSort.value: '按估值',
+const Map<AssetSort, String> assetSortLabels = {
+  AssetSort.daily: '按日均排序',
+  AssetSort.days: '按天数排序',
+  AssetSort.price: '按价格排序',
+  AssetSort.value: '按估值排序',
 };
 
 /// 物品：每天花多少钱。在用/闲置在前，退役/卖出的收在后面。
@@ -82,11 +84,19 @@ class _ItemsTabState extends ConsumerState<ItemsTab> {
                   banner,
                   const SizedBox(height: 40),
                   EmptyState(
-                    title: '还没记物品',
+                    title: '还没有物品',
                     message: '手机、家电、车……记下买价，看看每天花多少。',
                     icon: Icons.inventory_2_outlined,
                     actionLabel: '记一件',
                     onAction: () => context.push('/assets/items/new'),
+                  ),
+                  Center(
+                    child: TextButton.icon(
+                      key: const ValueKey('items-empty-import'),
+                      onPressed: () => context.push(perkImportLocation(want: ImportWant.items)),
+                      icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+                      label: const Text('粘贴订单，智能导入'),
+                    ),
                   ),
                 ],
               );
@@ -98,28 +108,6 @@ class _ItemsTabState extends ConsumerState<ItemsTab> {
               children: [
                 banner,
                 _Summary(summary: summarizeAssets(assets, now), byCurrency: summarizeAssetsByCurrency(assets, now)),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                    LedgerLayout.pagePadding,
-                    0,
-                    LedgerLayout.pagePadding,
-                    4,
-                  ),
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final entry in _sortLabels.entries)
-                        ChoiceChip(
-                          label: Text(entry.value),
-                          selected: sort == entry.key,
-                          onSelected: (_) => ref
-                              .read(assetSortProvider.notifier)
-                              .state = entry.key,
-                        ),
-                    ],
-                  ),
-                ),
                 for (final asset in held) AssetTile(asset: asset, now: now, selected: asset.id == shown, onTap: () => open(asset)),
                 if (ended.isNotEmpty) ...[
                   const SizedBox(height: LedgerLayout.groupGap),
@@ -137,7 +125,7 @@ class _ItemsTabState extends ConsumerState<ItemsTab> {
       main: list,
       sideWidth: LedgerLayout.detailPaneWidth,
       side: shown == null
-          ? const EmptyState(title: '选一件物品看详情', compact: true)
+          ? null
           : DetailPane(key: ValueKey('asset-pane-$shown'), child: AssetDetailPage(shown)),
     );
   }
@@ -178,15 +166,10 @@ class _Summary extends ConsumerWidget {
         Text(
           summary.isEmpty
               ? '在用的物品每天花多少，会在这里合计'
-              : '在用和闲置 ${summary.count} 件 · 原价合计 ${f(by((a) => a.priceCents))}',
+              : '${summary.count} 件 · ${_valuationLine(by((a) => a.valueCents), by((a) => a.depreciationCents), f)}',
+          key: const ValueKey('assets-valuation-summary'),
           style: theme.textTheme.bodySmall,
         ),
-        if (!summary.isEmpty)
-          Text(
-            _valuationLine(by((a) => a.valueCents), by((a) => a.depreciationCents), f),
-            key: const ValueKey('assets-valuation-summary'),
-            style: theme.textTheme.bodySmall,
-          ),
       ],
     );
   }

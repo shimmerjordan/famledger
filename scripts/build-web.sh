@@ -28,7 +28,8 @@ flutter pub get
 # 每版都叫这个名字），并在 index.html / flutter_bootstrap.js 里给脚本地址带上构建号
 # （?v=…），所以升级镜像后浏览器下一次打开就能拿到新的 service worker 和新脚本。
 # 想彻底不要 SW 就加 --pwa-strategy=none，但那样离线打不开看板，不划算。
-flutter build web --release
+# 版本号跟着 CHANGELOG 走，和安装包一致；不传的话「关于」页永远是 pubspec 里的 1.0.0。
+flutter build web --release --build-name="$(bash "$ROOT/scripts/version.sh")"
 
 OUT="$APP/build/web"
 [ -f "$OUT/index.html" ] || { echo "构建没产出 $OUT/index.html" >&2; exit 1; }

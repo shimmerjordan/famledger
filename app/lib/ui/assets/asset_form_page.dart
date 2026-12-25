@@ -7,17 +7,22 @@ import '../../app/theme.dart';
 import '../../core/dates.dart';
 import '../../core/ids.dart';
 import '../../core/money.dart';
+import '../../data/models/asset_category_guess.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/assets_repo.dart';
 import '../../data/repos/ledger_repo.dart';
+import '../add_tx/add_tx_memory.dart';
 import '../add_tx/picker_field.dart';
 import '../widgets/widgets.dart';
 import 'asset_providers.dart';
 import 'asset_widgets.dart';
+import 'record_target.dart';
 import 'valuation_fields.dart';
 
 /// 新建 / 编辑物品。新建时默认「同时记一笔支出」：买东西本来就是一笔账。
-/// 「估值」一段默认收起：大多数东西跟随类别自动折旧就够了。
+///
+/// 填名字和买价就能存：分类按名字猜，支出记到哪按分类和上次的选择给好。
+/// 估值、打算用多久、备注收着：大多数东西跟随类别自动折旧就够了。
 class AssetFormPage extends ConsumerStatefulWidget {
   const AssetFormPage({super.key, this.id});
 
@@ -48,16 +53,16 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
 
   String _category = 'digital';
 
+  /// 亲手点过分类，就不再跟着名字猜。
+  bool _categoryTouched = false;
+
   /// 买价是什么币（美元买的就记美元，估值也按美元算）；新建默认家庭基准币。
   late String _currency = ref.read(baseCurrencyProvider);
 
   /// 默认「今天」取 [assetClockProvider]，和估值用的是同一个时钟（测试里是固定的那天）。
   late DateTime _purchasedOn = ref.read(assetClockProvider)();
-  bool _record = true;
-  String? _accountId;
-  String? _fundId;
-  bool _fundTouched = false;
-  String? _categoryId;
+  final RecordSwitch _recordSwitch = RecordSwitch();
+  final RecordTarget _target = RecordTarget();
   bool _bound = false;
   bool _busy = false;
   String? _error;
@@ -66,6 +71,7 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
   final String _clientId = newClientId();
 
   bool get _editing => widget.id != null;
+  bool get _record => _recordSwitch.on(_purchasedOn, ref.read(assetClockProvider)());
 
   @override
   void dispose() {
@@ -112,6 +118,22 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
     );
     if (picked != null) setState(() => _purchasedOn = picked);
   }
+
+  void _onName(String name) {
+    if (_editing || _categoryTouched) return;
+    final guess = guessAssetCategory(name);
+    if (guess != null && guess != _category) setState(() => _category = guess);
+  }
+
+  AssetRecord _recordTo(LedgerData ledger, AddTxMemory memory) => _target.resolve(
+    ledger,
+    income: false,
+    currency: _currency,
+    guess: AddTxChoice(
+      accountId: memory.forType(Transaction.typeExpense).accountId,
+      categoryId: _expenseCategoryFor(ledger, _category),
+    ),
+  );
 
   Future<void> _save(LedgerData ledger) async {
     final name = _name.text.trim();
@@ -163,6 +185,7 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
       }
     }
 
+    var booked = '也记了一笔支出';
     setState(() {
       _busy = true;
       _error = null;
@@ -187,7 +210,7 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
         );
         if (endedOn != null || sale != null) refreshNetWorth(ref);
       } else {
-        await repo.create(
+        final made = await repo.create(
           name: name,
           category: _category,
           priceCents: price,
@@ -196,22 +219,17 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
           note: note,
           valuation: valuation.input,
           currency: _currency == ref.read(baseCurrencyProvider) ? null : _currency,
-          record: _record && price > 0
-              ? AssetRecord(
-                  accountId: _accountId,
-                  fundId: _resolvedFund(ledger),
-                  categoryId: _categoryId,
-                )
-              : null,
+          record: _record && price > 0 ? _recordTo(ledger, ref.read(addTxMemoryProvider)) : null,
           clientId: _clientId,
         );
+        if (made.alreadyRecorded) booked = alreadyOnBooks;
         if (_record && price > 0) refreshMoneyViews(ref);
       }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            _editing ? '已保存' : (_record && price > 0 ? '记好了，也记了一笔支出' : '记好了'),
+            _editing ? '已保存' : (_record && price > 0 ? '记好了，$booked' : '记好了'),
           ),
         ),
       );
@@ -227,9 +245,6 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
       if (mounted) setState(() => _busy = false);
     }
   }
-
-  String? _resolvedFund(LedgerData ledger) =>
-      _fundTouched ? _fundId : defaultFundId(ledger);
 
   @override
   Widget build(BuildContext context) {
@@ -254,7 +269,7 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
 
     return Scaffold(
       appBar: AppBar(title: Text(title)),
-      // 宽屏两列：左边是「这是什么、花了多少」，右边是估值、备注和「同时记一笔」。
+      // 宽屏两列：左边是「这是什么、花了多少」，右边是「同时记一笔」、估值和不常填的。
       body: FormColumns(
         main: [
             PickerField(
@@ -264,6 +279,7 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
                 key: const ValueKey('asset-name'),
                 controller: _name,
                 textInputAction: TextInputAction.next,
+                onChanged: _onName,
                 decoration: const InputDecoration(hintText: '例如「iPhone 16」「洗衣机」'),
               ),
             ),
@@ -277,7 +293,10 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
                     ChoiceChip(
                       key: ValueKey('asset-category-$c'),
                       selected: _category == c,
-                      onSelected: (_) => setState(() => _category = c),
+                      onSelected: (_) => setState(() {
+                        _category = c;
+                        _categoryTouched = true;
+                      }),
                       label: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -304,15 +323,12 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  // 海外买的按当地币记；换了币种，原来选的付款账户不一定还是同币种的。
+                  // 海外买的按当地币记。
                   CurrencyDropdown(
                     key: const ValueKey('asset-currency'),
                     value: _currency,
                     keyPrefix: 'asset-currency',
-                    onChanged: (c) => setState(() {
-                      _currency = c;
-                      _accountId = null;
-                    }),
+                    onChanged: (c) => setState(() => _currency = c),
                   ),
                 ],
               ),
@@ -320,56 +336,6 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
             PickerField(
               label: '哪天买的',
               child: DayButton(day: _purchasedOn, onPressed: _pickDate),
-            ),
-            PickerField(
-              label: '打算用多久（选填）',
-              trailing: Text('算目标日均用', style: theme.textTheme.bodySmall),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  TextField(
-                    key: const ValueKey('asset-expected'),
-                    controller: _expected,
-                    keyboardType: TextInputType.number,
-                    onChanged: (_) => setState(() {}),
-                    decoration: const InputDecoration(
-                      hintText: '1095',
-                      suffixText: '天',
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final entry in _presets.entries)
-                        ChoiceChip(
-                          selected: _expected.text.trim() == '${entry.key}',
-                          onSelected: (_) => setState(
-                            () => _expected.text = '${entry.key}',
-                          ),
-                          label: Text(entry.value),
-                        ),
-                    ],
-                  ),
-                  // 匀速折旧的年限也用这个天数（spec §2），填的时候就得知道它会动估值。
-                  ListenableBuilder(
-                    listenable: _valuation,
-                    builder: (context, _) =>
-                        _valuation.effectiveMethod(_category) == Asset.methodStraight
-                        ? Padding(
-                            padding: const EdgeInsets.only(top: 8),
-                            child: Text(
-                              '这件按匀速折旧估值，折旧年限也按这个天数算；'
-                              '不填按类别默认 ${categoryValuation(_category).years} 年',
-                              key: const ValueKey('asset-expected-life-hint'),
-                              style: theme.textTheme.bodySmall,
-                            ),
-                          )
-                        : const SizedBox.shrink(),
-                  ),
-                ],
-              ),
             ),
           if (asset != null && asset.isEnded) ...[
             PickerField(
@@ -407,6 +373,29 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
           ],
         ],
         side: [
+            if (!_editing) ...[
+              const SizedBox(height: LedgerLayout.itemGap),
+              SwitchListTile(
+                key: const ValueKey('asset-record'),
+                value: _record,
+                onChanged: (v) => setState(() => _recordSwitch.pick(v)),
+                title: const Text('同时记一笔支出'),
+                subtitle: _pricePreview == 0
+                    ? const Text('买价是 0，不用记账')
+                    : _recordSwitch.offByAge(_purchasedOn, ref.read(assetClockProvider)())
+                    ? const Text(longPastHint)
+                    : null,
+              ),
+              if (_record && _pricePreview != 0)
+                RecordTargetFields(
+                  ledger: ledger,
+                  income: false,
+                  currency: _currency,
+                  target: _target,
+                  value: _recordTo(ledger, ref.watch(addTxMemoryProvider)),
+                  onChanged: () => setState(_recordSwitch.want),
+                ),
+            ],
             ValuationFields(
               editor: _valuation,
               category: _category,
@@ -419,43 +408,74 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
                   ref.watch(settingsProvider).valueOrNull?.assets.netWorthIncludesPhysical ?? true,
               initiallyExpanded: _editing && _valuation.customized,
             ),
-            PickerField(
-              label: '备注（选填）',
-              child: TextField(
-                controller: _note,
-                maxLines: 2,
-                decoration: const InputDecoration(hintText: '在哪买的、保修到哪天'),
-              ),
+            MoreSection(
+              key: const ValueKey('asset-more'),
+              summary: '打算用多久、备注',
+              initiallyExpanded:
+                  formIsTwoColumn(context) || _expected.text.isNotEmpty || _note.text.isNotEmpty,
+              children: [
+                PickerField(
+                  label: '打算用多久',
+                  topGap: LedgerLayout.itemGap,
+                  trailing: Text('算目标日均用', style: theme.textTheme.bodySmall),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      TextField(
+                        key: const ValueKey('asset-expected'),
+                        controller: _expected,
+                        keyboardType: TextInputType.number,
+                        onChanged: (_) => setState(() {}),
+                        decoration: const InputDecoration(
+                          hintText: '1095',
+                          suffixText: '天',
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final entry in _presets.entries)
+                            ChoiceChip(
+                              selected: _expected.text.trim() == '${entry.key}',
+                              onSelected: (_) => setState(
+                                () => _expected.text = '${entry.key}',
+                              ),
+                              label: Text(entry.value),
+                            ),
+                        ],
+                      ),
+                      // 匀速折旧的年限也用这个天数（spec §2），填的时候就得知道它会动估值。
+                      ListenableBuilder(
+                        listenable: _valuation,
+                        builder: (context, _) =>
+                            _valuation.effectiveMethod(_category) == Asset.methodStraight
+                            ? Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: Text(
+                                  '这件按匀速折旧估值，折旧年限也按这个天数算；'
+                                  '不填按类别默认 ${categoryValuation(_category).years} 年',
+                                  key: const ValueKey('asset-expected-life-hint'),
+                                  style: theme.textTheme.bodySmall,
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ],
+                  ),
+                ),
+                PickerField(
+                  label: '备注',
+                  child: TextField(
+                    key: const ValueKey('asset-note'),
+                    controller: _note,
+                    maxLines: 2,
+                    decoration: const InputDecoration(hintText: '在哪买的、保修到哪天'),
+                  ),
+                ),
+              ],
             ),
-            if (!_editing) ...[
-              const SizedBox(height: LedgerLayout.itemGap),
-              SwitchListTile(
-                key: const ValueKey('asset-record'),
-                value: _record,
-                onChanged: (v) => setState(() => _record = v),
-                title: const Text('同时记一笔支出'),
-                subtitle: Text(
-                  (parseMoneyField(_price.text) ?? 0) == 0 && _price.text.trim().isNotEmpty
-                      ? '买价是 0，不用记账'
-                      : '买价记成买入当天的一笔支出',
-                ),
-              ),
-              if (_record)
-                RecordTargetFields(
-                  ledger: ledger,
-                  income: false,
-                  currency: _currency,
-                  accountId: _accountId,
-                  fundId: _resolvedFund(ledger),
-                  categoryId: _categoryId,
-                  onAccount: (id) => setState(() => _accountId = id),
-                  onFund: (id) => setState(() {
-                    _fundTouched = true;
-                    _fundId = id;
-                  }),
-                  onCategory: (id) => setState(() => _categoryId = id),
-                ),
-            ],
         ],
         bottom: [
             const SizedBox(height: LedgerLayout.itemGap),
@@ -469,4 +489,14 @@ class _AssetFormPageState extends ConsumerState<AssetFormPage> {
       ),
     );
   }
+}
+
+/// 买这类东西算哪个支出类别：按种子类别的名字找，改过名的就不猜。
+String? _expenseCategoryFor(LedgerData ledger, String category) {
+  final name = switch (category) {
+    'appliance' || 'furniture' => '居家',
+    'vehicle' => '交通',
+    _ => '购物',
+  };
+  return ledger.expenseCategories().where((c) => c.name == name).firstOrNull?.id;
 }

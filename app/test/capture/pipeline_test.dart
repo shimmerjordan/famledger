@@ -60,6 +60,9 @@ class FakeApi implements CaptureApi {
   CaptureApiException? rejectWrites;
   bool throwOnWrites = false;
   Map<String, dynamic>? aiResponse;
+
+  /// 服务端存成的样子（规则在服务端又跑了一遍、顶掉了周期账单…）；null = 不带。
+  ({String status, String? categoryId, String? fundId})? stored;
   int _seq = 0;
 
   void _guardWrites() {
@@ -73,7 +76,12 @@ class FakeApi implements CaptureApi {
     if (throwOnCreate) throw const SocketException('offline');
     created.add(body);
     return CaptureApiResult(
-        id: 'tx-${++_seq}', duplicate: reportDuplicate);
+      id: 'tx-${++_seq}',
+      duplicate: reportDuplicate,
+      status: stored?.status,
+      categoryId: stored?.categoryId,
+      fundId: stored?.fundId,
+    );
   }
 
   @override
@@ -105,8 +113,9 @@ class FakeApi implements CaptureApi {
   }
 }
 
+const _incomeNames = {'工资', '奖金', '理财', '退款', '转账收入'};
 final _categories = kSeedCategoryNames
-    .map((n) => ClassifierCandidate(id: 'cat-$n', name: n))
+    .map((n) => ClassifierCandidate(id: 'cat-$n', name: n, kind: _incomeNames.contains(n) ? 'income' : 'expense'))
     .toList();
 
 const _funds = <ClassifierCandidate>[
@@ -297,6 +306,8 @@ void main() {
       };
       final out = await h.pipeline.handle(_didi());
       expect(h.api.aiCalls, hasLength(1));
+      final offered = [for (final c in h.api.aiCalls.single['categories'] as List) (c as Map)['name']];
+      expect(offered, allOf(contains('餐饮'), isNot(contains('工资'))), reason: '花出去的钱，只给支出的类别挑');
       expect(out.decision, CaptureDecision.pending);
       expect(out.draft!.status, 'pending');
       expect(out.draft!.categoryId, 'cat-餐饮');
@@ -395,6 +406,45 @@ void main() {
     });
   });
 
+  group('服务端存成的样子写回本地', () {
+    test('存成已确认、类别换了：通知文案、本地记录都跟着它', () async {
+      final h = _Harness(trained: false);
+      h.api.stored = (status: 'confirmed', categoryId: 'cat-交通', fundId: 'fund-pet');
+      final outcome = await h.pipeline.handle(_didi());
+      expect(h.api.created.single['status'], 'pending', reason: '本机没把握');
+      expect(outcome.decision, CaptureDecision.recorded);
+      expect(outcome.title, contains('交通'));
+      final saved = h.store.captures[outcome.captureId]!;
+      expect(saved.decision, CaptureDecision.recorded);
+      expect(saved.draft.categoryId, 'cat-交通');
+      expect(saved.draft.fundId, 'fund-pet');
+      expect(saved.draft.status, 'confirmed');
+      expect(saved.transactionId, 'tx-1');
+      expect(saved.synced, isTrue);
+    });
+
+    test('服务端没带这些字段（老版本）：还按本机判断的来', () async {
+      final h = _Harness();
+      final outcome = await h.pipeline.handle(_didi());
+      expect(outcome.decision, CaptureDecision.recorded);
+      expect(h.store.captures[outcome.captureId]!.draft.categoryId, 'cat-交通');
+    });
+
+    test('断网的那条补发时一样写回', () async {
+      final h = _Harness(trained: false)..api.throwOnCreate = true;
+      final offline = await h.pipeline.handle(_didi());
+      expect(offline.offline, isTrue);
+      h.api
+        ..throwOnCreate = false
+        ..stored = (status: 'confirmed', categoryId: 'cat-交通', fundId: 'fund-public');
+      final sent = (await h.pipeline.resend(offline.captureId!))!;
+      expect(sent.decision, CaptureDecision.recorded);
+      expect(sent.title, contains('交通'));
+      expect(sent.transactionId, 'tx-1');
+      expect(h.store.captures[offline.captureId]!.draft.categoryId, 'cat-交通');
+    });
+  });
+
   group('applyQuickReply', () {
     test('改基金 + 备注 → patch 流水、learn 模型、写回本地', () async {
       final h = _Harness();
@@ -432,6 +482,7 @@ void main() {
       final draft = h.store.captures['cap-1']!.draft;
       expect(draft.amountCents, 5000);
       expect(draft.type, 'income');
+      expect(draft.categoryId, isNull, reason: '原来归在「交通」，收入不能留着支出的类别');
       expect((h.api.patched.single[1] as Map)['amountCents'], 5000);
     });
 
@@ -557,8 +608,8 @@ void main() {
   });
 
   group('转账（服务端要求成对，管线永远不发 transfer）', () {
-    test('还款类 → 支出草稿 + 待确认 + 备注', () async {
-      final h = _Harness();
+    test('还款类 → 支出草稿 + 待确认 + 备注；不猜类别，也不去问 AI', () async {
+      final h = _Harness(aiTrigger: AiTrigger.auto);
       final out = await h.pipeline.handle(RawNotification(
         packageName: 'com.eg.android.AlipayGphone',
         title: '支付宝',
@@ -572,6 +623,8 @@ void main() {
       expect(out.draft!.status, 'pending');
       expect(out.draft!.note, kTransferNote);
       expect(out.draft!.confidence, lessThanOrEqualTo(kTransferConfidenceCap));
+      expect(out.draft!.categoryId, isNull);
+      expect(h.api.aiCalls, isEmpty);
       expect(out.body, contains('疑似转账'));
       expect(h.api.created.single['type'], 'expense');
     });
@@ -581,13 +634,94 @@ void main() {
       final out = await h.pipeline.handle(RawNotification(
         packageName: 'com.tencent.mm',
         title: '微信支付',
-        text: '转账已被接收 ¥300.00',
+        text: '零钱通转入成功 ¥300.00',
         bigText: '',
         postedAt: DateTime(2026, 9, 12, 20, 10),
       ));
       expect(out.draft!.type, 'income');
       expect(out.decision, CaptureDecision.pending);
       expect(out.draft!.note, kTransferNote);
+    });
+
+    test('「已被接收」是对方收下了我转的钱 → 支出草稿', () async {
+      final h = _Harness();
+      final out = await h.pipeline.handle(RawNotification(
+        packageName: 'com.tencent.mm',
+        title: '微信支付',
+        text: '转账已被接收 ¥300.00',
+        bigText: '',
+        postedAt: DateTime(2026, 9, 12, 20, 10),
+      ));
+      expect(out.draft!.type, 'expense');
+      expect(out.decision, CaptureDecision.pending);
+    });
+
+    RawNotification repay() => RawNotification(
+          packageName: 'com.eg.android.AlipayGphone',
+          title: '支付宝',
+          text: '花呗还款成功 1,299.00元',
+          bigText: '',
+          postedAt: DateTime(2026, 9, 10, 9),
+        );
+
+    test('入账门槛拉到最低也不自动入账：当成支出，还花呗就把消费又算了一遍', () async {
+      final h = _Harness(threshold: 0.5);
+      final out = await h.pipeline.handle(repay());
+      expect(out.decision, CaptureDecision.pending);
+      expect(h.api.created.single['status'], 'pending');
+    });
+
+    test('「正确」说不清对的是哪样：什么都不发，请人点开选', () async {
+      final h = _Harness();
+      await h.pipeline.handle(repay());
+      final r = await h.pipeline.confirm('cap-1');
+      expect(r.title, '还没改：转账要选从哪到哪');
+      expect(r.body, '点击打开处理 · 真花掉了就回类别名');
+      expect(h.api.confirmed, isEmpty);
+      final record = h.store.captures['cap-1']!;
+      expect(record.decision, CaptureDecision.pending);
+      expect(record.draft.note, kTransferNote);
+    });
+
+    test('只回一句「还信用卡」，或者直说「转账」：也不当成花掉了', () async {
+      for (final text in ['还信用卡', '转账', '1299']) {
+        final h = _Harness();
+        await h.pipeline.handle(repay());
+        final r = await h.pipeline.applyQuickReply('cap-1', text);
+        expect(r.title, '还没改：转账要选从哪到哪', reason: text);
+        expect(h.api.patched, isEmpty, reason: text);
+        expect(h.store.captures['cap-1']!.decision, CaptureDecision.pending, reason: text);
+      }
+    });
+
+    test('平常的一笔回「转账」：通知里选不了账户，不改成一笔存不上的', () async {
+      final h = _Harness();
+      await h.pipeline.handle(_didi());
+      final r = await h.pipeline.applyQuickReply('cap-1', '转账');
+      expect(r.title, '还没改：转账要选从哪到哪');
+      expect(h.api.patched, isEmpty);
+      expect(h.store.captures['cap-1']!.draft.type, 'expense');
+    });
+
+    test('回了「支出」或类别名，就是选过了：确认，那句标记也去掉', () async {
+      for (final text in ['支出', '餐饮']) {
+        final h = _Harness();
+        await h.pipeline.handle(repay());
+        final r = await h.pipeline.applyQuickReply('cap-1', text);
+        expect(r.title, startsWith('已更新'), reason: text);
+        expect((h.api.patched.single[1] as Map)['status'], 'confirmed', reason: text);
+        final draft = h.store.captures['cap-1']!.draft;
+        expect((draft.status, draft.note), ('confirmed', ''), reason: text);
+      }
+    });
+
+    test('叫 AI 再看一眼：它猜的是类别，照样等人选', () async {
+      final h = _Harness(aiTrigger: AiTrigger.manual, aiAutoConfirm: true);
+      await h.pipeline.handle(repay());
+      h.api.aiResponse = <String, dynamic>{'categoryId': 'cat-餐饮', 'confidence': 0.99};
+      await h.pipeline.applyQuickReply('cap-1', 'AI');
+      expect((h.api.patched.single[1] as Map).containsKey('status'), isFalse);
+      expect(h.store.captures['cap-1']!.decision, CaptureDecision.pending);
     });
   });
 

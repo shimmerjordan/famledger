@@ -8,7 +8,7 @@ import '../../data/repos/ledger_repo.dart';
 import '../widgets/widgets.dart';
 import 'rule_form.dart';
 
-/// 识别规则：自动记账命中关键字就把类别/基金/账户/成员填好。按优先级从高到低。
+/// 识别规则：自动记账命中关键字就把类别/板块/账户/成员填好。按优先级从高到低。
 class RulesPage extends ConsumerStatefulWidget {
   const RulesPage({super.key});
 
@@ -133,7 +133,7 @@ class _RuleTile extends StatelessWidget {
       subtitle: Opacity(
         opacity: rule.enabled ? 1 : 0.5,
         child: Text(
-          '→ $targets　·　优先级 ${rule.priority}',
+          '→ $targets',
           style: theme.textTheme.bodySmall,
           overflow: TextOverflow.ellipsis,
         ),

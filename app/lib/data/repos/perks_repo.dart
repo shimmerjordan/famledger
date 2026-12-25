@@ -51,14 +51,17 @@ class PerksRepo {
 
   /// 同 [createMembership]，另外交回服务端真建好的权益（含选项）：重发时服务端原样回第一次建的，
   /// 这里的条数才是实情（表单上后来又加的草稿不算）。先落卡、再落权益，最后同步一次。
-  Future<({Membership membership, List<Benefit> benefits})> createMembershipWithBenefits(Map<String, dynamic> body) async {
+  /// `alreadyRecorded`：「同时记一笔」认的是付款时就在账上的那笔，没有再记一遍。
+  Future<({Membership membership, List<Benefit> benefits, bool alreadyRecorded})> createMembershipWithBenefits(
+    Map<String, dynamic> body,
+  ) async {
     final res = await _api.post('/memberships', body);
     final item = Membership.fromJson(unwrap(res, 'membership'));
     final children = jsonList(res['benefits'], Benefit.fromJson);
     await _ledger.putMembership(item);
     await _ledger.putBenefits(children);
     await _syncQuietly();
-    return (membership: item, benefits: children);
+    return (membership: item, benefits: children, alreadyRecorded: jsonBool(res['alreadyRecorded']));
   }
 
   Future<Membership> updateMembership(String id, Map<String, dynamic> patch) async =>

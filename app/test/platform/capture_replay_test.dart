@@ -103,7 +103,7 @@ void main() {
     final calls = server.calls.sublist(before);
     expect(calls.where((c) => c == 'PATCH /api/v1/transactions/$txId').length, 1);
     expect(calls.where((c) => c == 'POST /api/v1/model/learn').length, 1);
-    expect(server.bodyOf('PATCH /api/v1/transactions/$txId'), {'fundId': 'f2', 'status': 'confirmed'});
+    expect(server.bodyOf('PATCH /api/v1/transactions/$txId'), {'fundId': 'f2', 'status': 'confirmed', 'followDuplicate': true});
     expect(server.transactions[txId]!['fundId'], 'f2');
     expect(await store.pendingOps(), isEmpty);
     expect(await store.pendingLearn(), isEmpty);

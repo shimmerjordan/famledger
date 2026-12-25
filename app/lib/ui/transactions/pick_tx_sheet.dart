@@ -164,6 +164,7 @@ class _PickTransactionSheetState extends ConsumerState<PickTransactionSheet> {
                           key: ValueKey('pick-tx-${tx.id}'),
                           tx: tx,
                           ledger: ledger,
+                          dated: true,
                           onTap: () => Navigator.of(context).pop(tx),
                           // 「金额一样」挂在金额下面；状态小标（待确认）照旧留着，别被盖掉。
                           trailingBelow: same

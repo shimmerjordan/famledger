@@ -289,6 +289,7 @@ void main() {
 
     testWidgets('「打算用多久」：匀速折旧的类别写明年限也按它；每年打折的不写', (tester) async {
       await pumpAssetsAt(tester, bootAssets(AssetsBackend()), '/assets/items/new', size: tall);
+      await tapVisible(tester, find.byKey(const ValueKey('asset-more')));
       final hint = find.byKey(const ValueKey('asset-expected-life-hint'));
       expect(hint, findsNothing, reason: '数码默认每年打折');
 

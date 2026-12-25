@@ -137,6 +137,18 @@ void main() {
     expect((await store.recent()).single.decision, 'undone');
   });
 
+  test('疑似转账：没有「正确」，点了旧通知上的也不会算成花掉', () async {
+    final first = await runtime.handleNotification(notification(text: '花呗还款成功 1,299.00元'));
+    expect(first['decision'], 'pending');
+    expect(first['actions'], ['edit', 'undo']);
+
+    final out = await runtime.handleAction({'captureId': first['captureId'], 'action': 'confirm'});
+    expect(out['title'], '还没改：转账要选从哪到哪');
+    expect(out['actions'], ['edit', 'undo']);
+    expect(server.calls.where((c) => c.endsWith('/confirm')), isEmpty);
+    expect(server.transactions['t1']!['status'], 'pending');
+  });
+
   test('空回复：什么都不改，记录仍待确认，三个动作都保留', () async {
     server.threshold = 0.999; // 一定进待确认
     final first = await runtime.handleNotification(notification());

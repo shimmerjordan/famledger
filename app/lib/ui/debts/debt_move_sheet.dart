@@ -11,6 +11,7 @@ import '../add_tx/account_picker.dart';
 import '../add_tx/picker_field.dart';
 import '../assets/asset_providers.dart';
 import '../assets/asset_widgets.dart';
+import '../assets/record_target.dart';
 import '../transactions/pick_tx_sheet.dart';
 import '../widgets/widgets.dart';
 import 'debt_widgets.dart';
@@ -40,7 +41,8 @@ class _DebtMoveSheetState extends ConsumerState<DebtMoveSheet> {
   late DateTime _day = _today();
 
   /// 默认记流水：钱真的经过某个账户（人情是记一笔支出 / 收入）。
-  bool _record = true;
+  final RecordSwitch _recordSwitch = RecordSwitch();
+  bool get _record => _recordSwitch.on(_day, _today());
   String? _accountId;
 
   /// 「这笔钱已经记过流水了」：选一笔已有的支出 / 收入当这次往来。
@@ -144,7 +146,7 @@ class _DebtMoveSheetState extends ConsumerState<DebtMoveSheet> {
                 ? '刚才那次其实已经记上了，没有重复记'
                 : linking && !_d.isFavor
                     ? '已记：${debtMoveLabel(_d, add: widget.add)} $money，那笔流水变成了转账'
-                    : '已记：${debtMoveLabel(_d, add: widget.add)} $money',
+                    : '已记：${debtMoveLabel(_d, add: widget.add)} $money${result.debt.alreadyRecorded ? '，$alreadyOnBooks' : ''}',
           ),
         ),
       );
@@ -209,7 +211,7 @@ class _DebtMoveSheetState extends ConsumerState<DebtMoveSheet> {
               SwitchListTile(
                 key: const ValueKey('debt-move-record'),
                 value: _record,
-                onChanged: (v) => setState(() => _record = v),
+                onChanged: (v) => setState(() => _recordSwitch.pick(v)),
                 title: Text(_d.isFavor ? '同时记一笔支出 / 收入' : '同时记一笔转账'),
                 subtitle: Text(
                   _record
@@ -223,6 +225,7 @@ class _DebtMoveSheetState extends ConsumerState<DebtMoveSheet> {
                   value: _linkExisting,
                   onChanged: (v) => setState(() {
                     _linkExisting = v;
+                    _recordSwitch.want();
                     if (!v) _linkedTx = null;
                   }),
                   title: const Text('这笔钱已经记过流水了'),
@@ -258,7 +261,10 @@ class _DebtMoveSheetState extends ConsumerState<DebtMoveSheet> {
                       accounts: accounts,
                       selectedId: _accountId,
                       emptyHint: '还没有账户',
-                      onSelected: (id) => setState(() => _accountId = id),
+                      onSelected: (id) => setState(() {
+                        _accountId = id;
+                        _recordSwitch.want();
+                      }),
                     ),
                   ),
               ],

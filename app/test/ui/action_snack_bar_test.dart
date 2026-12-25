@@ -1,3 +1,4 @@
+import 'package:famledger/app/theme.dart';
 import 'package:famledger/ui/widgets/widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -55,6 +56,36 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('领了：优酷VIP年卡'), findsNothing);
     });
+  });
+
+  testWidgets('宽屏上定宽、居中，不横贯整个窗口；手机照旧铺满；拖过 840 底下的页面不重来', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    Future<Rect> barAt(double width) async {
+      tester.view.physicalSize = Size(width, 800);
+      await tester.pumpAndSettle();
+      return tester.getRect(find.descendant(of: find.byType(SnackBar), matching: find.byType(Material)).first);
+    }
+
+    tester.view.physicalSize = const Size(390, 800);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: lightTheme,
+        builder: (_, child) => SnackBarBounds(child: child!),
+        home: const Scaffold(body: TextField()),
+      ),
+    );
+    await tester.enterText(find.byType(TextField), '写到一半');
+    ScaffoldMessenger.of(
+      tester.element(find.byType(TextField)),
+    ).showSnackBar(const SnackBar(content: Text('已保存'), duration: Duration(minutes: 1)));
+
+    final phone = await barAt(390);
+    expect(phone.width, greaterThan(350));
+    final desk = await barAt(1280);
+    expect(desk.width, LedgerLayout.snackBarWidth);
+    expect(desk.center.dx, 640);
+    expect(find.text('写到一半'), findsOneWidget);
   });
 
   testWidgets('平常的手机：照旧 4 秒收掉，兜底计时器到点什么也不做', (tester) async {

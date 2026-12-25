@@ -15,7 +15,7 @@ final perksRepoProvider = Provider<PerksRepo>(
   ),
 );
 
-/// 会员权益 tab 顶上的分段（spec §5）：本期（要处理、本期待领……）或全部。
+/// 会员权益 tab 顶上的分段（spec §5）：本期（待处理、本期待领……）或全部。
 enum PerkView { current, all }
 
 /// 「我 / 全家」：我 = 我的加上全家共用的。
@@ -141,7 +141,7 @@ class PerkDismissedController extends Notifier<Set<String>> {
   }
 }
 
-/// 扣费线索（spec §5「要处理」）：服务端现查流水（本地不缓存流水）。同步往前走了（seq 变了：续上了、新记了流水、
+/// 扣费线索（spec §5「待处理」）：服务端现查流水（本地不缓存流水）。同步往前走了（seq 变了：续上了、新记了流水、
 /// 别的设备改了卡）就重新取；取不到（离线、老服务端）当没有，不打扰。不用 autoDispose（和这一片别的 provider 一样）：
 /// 列表很小，切走再回来不用重新转圈。
 final chargeHintsProvider = FutureProvider<List<ChargeHint>>((ref) async {

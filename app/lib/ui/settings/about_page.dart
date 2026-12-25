@@ -4,19 +4,33 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../../app/theme.dart';
 import '../widgets/widgets.dart';
 
-/// 拿不到包信息时的兜底版本号（跟 pubspec 保持一致）。
-const String kFallbackVersion = '1.0.0';
-
-class AboutPage extends StatelessWidget {
+/// 「关于」：叫什么、第几版、账本放在哪、用了哪些开源组件。
+class AboutPage extends StatefulWidget {
   const AboutPage({super.key});
 
-  Future<String> _version() async {
+  @override
+  State<AboutPage> createState() => _AboutPageState();
+}
+
+class _AboutPageState extends State<AboutPage> {
+  /// 从包里读到的版本号（打包时按 CHANGELOG 传进去，见 scripts/version.sh）；读不到就不写，不编一个。
+  String? _version;
+
+  @override
+  void initState() {
+    super.initState();
+    _readVersion();
+  }
+
+  Future<void> _readVersion() async {
     try {
       final info = await PackageInfo.fromPlatform();
+      if (!mounted || info.version.isEmpty) return;
+      // 安装包带流水线的编号；网页和本机随手打的都是 1，写出来没有意义。
       final build = info.buildNumber;
-      return build.isEmpty ? info.version : '${info.version}+$build';
+      setState(() => _version = build.isEmpty || build == '1' ? info.version : '${info.version}（$build）');
     } catch (_) {
-      return kFallbackVersion;
+      // 读不到版本不影响这一页的其他内容。
     }
   }
 
@@ -26,9 +40,9 @@ class AboutPage extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('关于')),
       body: ReadableListView(
-        padding: const EdgeInsets.all(LedgerLayout.pagePadding),
+        maxWidth: 720,
+        padding: const EdgeInsets.only(top: 24, bottom: 40),
         children: [
-          const SizedBox(height: 8),
           Center(
             child: Container(
               width: 64,
@@ -40,46 +54,35 @@ class AboutPage extends StatelessWidget {
               ),
               child: Text(
                 '账',
-                style: theme.textTheme.headlineSmall?.copyWith(
-                  color: theme.colorScheme.onPrimary,
-                ),
+                textScaler: TextScaler.noScaling,
+                style: theme.textTheme.headlineSmall?.copyWith(color: theme.colorScheme.onPrimary),
               ),
             ),
           ),
           const SizedBox(height: 16),
-          Center(child: Text('家账', style: theme.textTheme.titleLarge)),
-          const SizedBox(height: 4),
-          Center(
-            child: FutureBuilder<String>(
-              future: _version(),
-              builder: (context, snapshot) => Text(
-                '版本 ${snapshot.data ?? kFallbackVersion}',
-                style: theme.textTheme.bodySmall,
-              ),
-            ),
-          ),
+          Text('家账', style: theme.textTheme.titleLarge, textAlign: TextAlign.center),
+          if (_version != null) ...[
+            const SizedBox(height: 4),
+            Text('版本 $_version', style: theme.textTheme.bodySmall, textAlign: TextAlign.center),
+          ],
           const SizedBox(height: LedgerLayout.groupGap),
-          Text(
-            '把家里的钱分成看得见的板块，每一笔支出都知道该归谁、归哪一份。'
-            '自动记账把「记」的成本降到接近零，AI 把「看」的门槛降到一句话。',
-            style: theme.textTheme.bodyMedium,
-          ),
-          const SizedBox(height: LedgerLayout.groupGap),
-          const Divider(),
           const ListTile(
             leading: Icon(Icons.storage_outlined),
-            title: Text('自托管'),
-            subtitle: Text('数据只存在你自己的服务器上，不上传任何第三方。'),
+            title: Text('账本在你自己的服务器上'),
+            subtitle: Text('除了你自己配的 AI 服务商和备份网盘，不往别处传。'),
           ),
-          const ListTile(
-            leading: Icon(Icons.description_outlined),
-            title: Text('开源许可'),
-            subtitle: Text('MIT 许可证 · 依赖各自遵循其原始许可证'),
-          ),
-          const ListTile(
-            leading: Icon(Icons.flutter_dash),
-            title: Text('技术栈'),
-            subtitle: Text('Flutter · Material 3 · Node + SQLite 后端'),
+          ListTile(
+            leading: const Icon(Icons.description_outlined),
+            title: const Text('开源许可'),
+            subtitle: const Text('家账用 MIT 许可证，用到的开源组件都列在里面。'),
+            trailing: const Icon(Icons.chevron_right),
+            // 宽屏时这一页嵌在右栏里：许可页自己就分左右两栏，得占满整屏。
+            onTap: () => showLicensePage(
+              context: context,
+              applicationName: '家账',
+              applicationVersion: _version,
+              useRootNavigator: true,
+            ),
           ),
         ],
       ),

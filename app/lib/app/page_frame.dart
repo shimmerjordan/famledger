@@ -72,6 +72,10 @@ int? shellIndexFor(String location) {
 /// 压在外壳上面的整屏页在 ≥ 600 宽时也带着导航轨：网页上点进「记一件」「新建基金」「成员」
 /// 不该像换了个 App——左边的导航还在，点一下就回到别的 tab，和外壳里看到的一模一样。
 /// 手机（< 600）不变：整屏盖住底栏。
+///
+/// 造它的两处（router.dart、ui/assets/asset_routes.dart）都给了 `key: ValueKey(state.matchedLocation)`：地址栏里、
+/// 外部链接直接从一笔换到另一笔，go_router 只换编号，页面还是原来那个；不分开的话，上一笔没存的改动（选的账户、
+/// 类型）会带到这一笔上，一保存就记错了账户。
 class PageFrame extends StatelessWidget {
   const PageFrame({super.key, required this.location, required this.child});
 

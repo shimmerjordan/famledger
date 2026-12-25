@@ -368,7 +368,7 @@ void main() {
       expect(result.learnError, isNull);
     });
 
-    test('learn 超过 500 条按 500 一包发；关掉开关就一条都不发', () async {
+    test('learn 超过 500 条按 500 一包发', () async {
       final seen = <http.Request>[];
       final items = [
         for (var n = 1; n <= 620; n++)
@@ -390,12 +390,6 @@ void main() {
         [500, 120],
       );
       expect(result.learned, 620);
-
-      seen.clear();
-      await repoWith(
-        batchServer(seen),
-      ).submit(items, channel: 'alipay', memberId: 'm1', learn: false);
-      expect(bodiesOf(seen, '/model/learn'), isEmpty);
     });
 
     test('训练失败不影响导入结果，只多一句说明', () async {

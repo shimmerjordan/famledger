@@ -1,12 +1,14 @@
 import 'package:famledger/capture/capture_types.dart';
 import 'package:famledger/capture/classifier.dart';
+import 'package:famledger/capture/merchant_memory.dart';
 import 'package:famledger/capture/naive_bayes.dart';
 import 'package:famledger/capture/parser.dart';
 import 'package:famledger/capture/seed_dataset.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+const _incomeNames = {'工资', '奖金', '理财', '退款', '转账收入'};
 List<ClassifierCandidate> _categories() => kSeedCategoryNames
-    .map((n) => ClassifierCandidate(id: 'cat-$n', name: n))
+    .map((n) => ClassifierCandidate(id: 'cat-$n', name: n, kind: _incomeNames.contains(n) ? 'income' : 'expense'))
     .toList();
 
 final _funds = <ClassifierCandidate>[
@@ -21,6 +23,7 @@ ParsedPayment _payment({
   String channel = 'alipay',
   int amountCents = 3500,
   String? cardTail,
+  bool fromBank = false,
   String sourceApp = 'com.eg.android.AlipayGphone',
   double parseConfidence = 0.92,
 }) =>
@@ -30,6 +33,7 @@ ParsedPayment _payment({
       merchant: merchant,
       channel: channel,
       cardTail: cardTail,
+      fromBank: fromBank,
       occurredAt: DateTime(2026, 9, 12, 12, 30),
       parseConfidence: parseConfidence,
       isPayment: true,
@@ -43,6 +47,7 @@ Classifier _classifier({
   NaiveBayes? fundModel,
   String? defaultFundId = 'fund-public',
   String? defaultAccountId = 'acc-default',
+  MerchantMemory? memory,
 }) =>
     Classifier(
       categoryModel: categoryModel ?? NaiveBayes.empty(),
@@ -53,7 +58,29 @@ Classifier _classifier({
       accounts: accounts,
       defaultFundId: defaultFundId,
       defaultAccountId: defaultAccountId,
+      memory: memory,
     );
+
+MerchantMemory _remember({
+  String? categoryId = 'cat-餐饮',
+  String? fundId = 'fund-pet',
+  String? accountId = 'acc-cmb',
+  bool stable = true,
+}) =>
+    MerchantMemory(<MerchantHabit>[
+      MerchantHabit(
+        key: '美团',
+        label: '美团',
+        type: 'expense',
+        categoryId: categoryId,
+        fundId: fundId,
+        accountId: accountId,
+        currency: 'CNY',
+        count: 4,
+        stable: stable,
+        lastOn: '2026-09-10',
+      ),
+    ]);
 
 void main() {
   group('种子数据集', () {
@@ -337,6 +364,55 @@ void main() {
     });
   });
 
+  test('一成把握的猜测不预填：等人来挑，「全部确认」不会记错', () {
+    final model = NaiveBayes.empty();
+    trainSeedCategoryModel(model, _categories());
+    ClassifyResult read(String shop) => _classifier(categoryModel: model)
+        .classify(ClassifyInput(payment: _payment(merchant: shop), rawText: '付款35.00元 $shop'));
+    final vague = read('支付宝-巷子里小馆');
+    expect((vague.categoryId, vague.confidence < kMinGuess, vague.confidence > 0), (null, true, true));
+    expect(read('滴滴出行').categoryId, 'cat-交通');
+  });
+
+  group('支出、收入的类别是两套，只在自己那边里挑', () {
+    // 学歪了的模型：凡是银行短信都说是「转账收入」。
+    NaiveBayes skewed() {
+      final model = NaiveBayes.empty();
+      for (var i = 0; i < 30; i++) {
+        model.learn(NaiveBayes.tokenize('招商银行 储蓄卡 入账 $i'), 'cat-转账收入');
+      }
+      for (var i = 0; i < 6; i++) {
+        model.learn(NaiveBayes.tokenize('小馆 快捷支付 $i'), 'cat-餐饮');
+      }
+      return model;
+    }
+
+    String? categoryOf(Classifier c, PayDirection direction) => c
+        .classify(ClassifyInput(payment: _payment(merchant: '', direction: direction), rawText: '招商银行 储蓄卡 入账'))
+        .categoryId;
+
+    test('模型说得再有把握，花出去的钱也不会归到「转账收入」', () {
+      final c = _classifier(categoryModel: skewed());
+      expect(categoryOf(c, PayDirection.expense), isNot('cat-转账收入'));
+      expect(categoryOf(c, PayDirection.income), 'cat-转账收入');
+    });
+
+    test('规则写的是另一边的类别：类别不用，板块、账户照用', () {
+      const rule = CaptureRule(
+        id: 'r1', priority: 1, field: 'text', op: 'contains', pattern: '招商银行', categoryId: 'cat-餐饮', fundId: 'fund-pet');
+      final c = _classifier(rules: const [rule]);
+      final r = c.classify(ClassifyInput(payment: _payment(direction: PayDirection.income), rawText: '招商银行 退款入账'));
+      expect((r.categoryId, r.fundId), (null, 'fund-pet'));
+      expect(categoryOf(c, PayDirection.expense), 'cat-餐饮');
+    });
+
+    test('疑似转账等人来选，不猜类别，也不因为没类别就说没把握', () {
+      final r = _classifier(categoryModel: skewed())
+          .classify(ClassifyInput(payment: _payment(direction: PayDirection.transfer), rawText: '信用卡还款支出2000元'));
+      expect((r.categoryId, r.confidence), (null, 0.92));
+    });
+  });
+
   group('薄模型不可信（真机：一次纠正后基金模型只剩一个类别）', () {
     ClassifyInput input() => ClassifyInput(
         payment: _payment(merchant: '滴滴出行'),
@@ -444,6 +520,95 @@ void main() {
     });
   });
 
+  group('商户记忆', () {
+    const cmb = CaptureAccount(id: 'acc-cmb', name: '招行信用卡', kind: 'credit');
+    ClassifyInput input([ParsedPayment? p]) =>
+        ClassifyInput(payment: p ?? _payment(), rawText: '消费35.00元');
+
+    /// 一个很有把握的模型：美团 = 购物。
+    NaiveBayes shopping() {
+      final nb = NaiveBayes.empty();
+      final said = NaiveBayes.tokenize(Classifier.modelText(input()), Classifier.featureExtras(input()));
+      for (var i = 0; i < 12; i++) {
+        nb.learn(said, 'cat-购物');
+        nb.learn(NaiveBayes.tokenize('别家小店$i', const <String>[]), 'cat-餐饮');
+      }
+      return nb;
+    }
+
+    test('同一家店一直记在一处：类别、板块、账户都照旧，把握 0.9', () {
+      final r = _classifier(memory: _remember(), accounts: const [cmb]).classify(input());
+      expect(r.categoryId, 'cat-餐饮');
+      expect(r.fundId, 'fund-pet');
+      expect(r.accountId, 'acc-cmb');
+      expect(r.confidence, closeTo(0.9, 1e-9));
+      expect(r.reason, 'memory');
+    });
+
+    test('用户规则在它前面；规则没说的那一半还由它补', () {
+      final r = _classifier(
+        memory: _remember(),
+        rules: const <CaptureRule>[
+          CaptureRule(
+            id: 'r1',
+            priority: 10,
+            field: 'merchant',
+            op: 'contains',
+            pattern: '美团',
+            categoryId: 'cat-居家',
+          ),
+        ],
+      ).classify(input());
+      expect(r.categoryId, 'cat-居家');
+      expect(r.fundId, 'fund-pet');
+      expect(r.reason, 'rule:r1+memory');
+    });
+
+    test('稳定的记忆盖过模型；记得不一致的，模型更有把握就让给模型', () {
+      final model = shopping();
+      final r = _classifier(memory: _remember(), categoryModel: model).classify(input());
+      expect(r.categoryId, 'cat-餐饮');
+      final shaky =
+          _classifier(memory: _remember(stable: false), categoryModel: model).classify(input());
+      expect(shaky.categoryId, 'cat-购物');
+      expect(shaky.reason, contains('nb'));
+    });
+
+    test('记得不一致又没有模型可问：给出最像的那个，但把握只有 0.6，进待确认', () {
+      final r = _classifier(memory: _remember(stable: false)).classify(input());
+      expect(r.categoryId, 'cat-餐饮');
+      expect(r.confidence, closeTo(0.6, 1e-9));
+    });
+
+    test('记忆指着的类别 / 板块 / 账户已经没了：当没记住', () {
+      final r = _classifier(
+        memory: _remember(categoryId: 'cat-gone', fundId: 'fund-gone', accountId: 'acc-gone'),
+        accounts: const [cmb],
+      ).classify(input());
+      expect(r.categoryId, isNull);
+      expect(r.fundId, 'fund-public');
+      expect(r.accountId, 'acc-default');
+    });
+
+    test('通知里写明的卡比「上次用的卡」准，只知道是哪个应用就听记忆的；方向不同、转账不查', () {
+      const alipay = CaptureAccount(
+        id: 'acc-alipay',
+        name: '支付宝余额',
+        kind: 'alipay',
+        matchHints: <String, dynamic>{
+          'packages': <String>['com.eg.android.AlipayGphone'],
+          'cardTails': <String>['8888'],
+        },
+      );
+      final c = _classifier(memory: _remember(), accounts: const [cmb, alipay]);
+      expect(c.classify(input(_payment(cardTail: '8888'))).accountId, 'acc-alipay');
+      expect(c.classify(input()).accountId, 'acc-cmb');
+      expect(_classifier(accounts: const [cmb, alipay]).classify(input()).accountId, 'acc-alipay');
+      expect(c.classify(input(_payment(direction: PayDirection.income))).categoryId, isNull);
+      expect(c.classify(input(_payment(direction: PayDirection.transfer))).categoryId, isNull);
+    });
+  });
+
   group('账户匹配', () {
     final accounts = <CaptureAccount>[
       const CaptureAccount(
@@ -453,6 +618,7 @@ void main() {
         matchHints: <String, dynamic>{
           'cardTails': <String>['1234'],
           'keywords': <String>['招商银行'],
+          'packages': <String>['cmb.pb'],
         },
       ),
       const CaptureAccount(
@@ -465,36 +631,46 @@ void main() {
       ),
     ];
 
-    test('卡尾号优先', () {
-      final c = _classifier(accounts: accounts);
-      final r = c.classify(ClassifyInput(
-        payment: _payment(cardTail: '1234', sourceApp: 'com.miui.mms'),
-        rawText: '【招商银行】您尾号1234的信用卡消费35.00元',
-      ));
-      expect(r.accountId, 'acc-cmb');
-    });
+    for (final (what, payment, text, account, guessed) in [
+      ('写着卡尾号', _payment(cardTail: '1234', sourceApp: 'com.miui.mms'), '【招商银行】您尾号1234的信用卡消费35.00元', 'acc-cmb', false),
+      ('写着关键词', _payment(sourceApp: 'com.miui.mms'), '【招商银行】消费35.00元', 'acc-cmb', false),
+      ('银行自家 App 推的：说的只会是自家的卡', _payment(sourceApp: 'cmb.pb', channel: 'bank_app'), '消费35.00元', 'acc-cmb', false),
+      ('支付宝推的：也可能走的绑卡，只算猜的', _payment(), '你有一笔35.00元的支出，来自美团', 'acc-alipay', true),
+      ('支付宝说的转账，点名的银行是另一头', _payment(direction: PayDirection.transfer), '提现到招商银行35.00元', 'acc-alipay', true),
+      ('什么都没写：默认账户，也是猜的', _payment(sourceApp: 'com.foo'), '消费35.00元', 'acc-default', true),
+    ]) {
+      test(what, () {
+        final r = _classifier(accounts: accounts).classify(ClassifyInput(payment: payment, rawText: text));
+        expect((r.accountId, r.accountGuessed), (account, guessed));
+      });
+    }
 
-    test('关键词次之', () {
-      final c = _classifier(accounts: accounts);
-      final r = c.classify(ClassifyInput(
-        payment: _payment(sourceApp: 'com.miui.mms'),
-        rawText: '【招商银行】消费35.00元',
-      ));
-      expect(r.accountId, 'acc-cmb');
-    });
-
-    test('包名兜底', () {
-      final c = _classifier(accounts: accounts);
-      final r = c.classify(ClassifyInput(
-          payment: _payment(), rawText: '你有一笔35.00元的支出，来自美团'));
-      expect(r.accountId, 'acc-alipay');
-    });
-
-    test('都不匹配用默认账户', () {
-      final c = _classifier(accounts: accounts);
-      final r = c.classify(ClassifyInput(
-          payment: _payment(sourceApp: 'com.foo'), rawText: '消费35.00元'));
-      expect(r.accountId, 'acc-default');
+    group('说的是一张没登记过的卡：猜也不猜到不可能的头上', () {
+      const cards = [
+        CaptureAccount(id: 'acc-card', name: '招行', kind: 'bank', matchHints: {'cardTails': ['8021']}),
+        CaptureAccount(id: 'acc-credit', name: '信用卡', kind: 'credit', matchHints: {'cardTails': ['3377']}),
+        CaptureAccount(id: 'acc-alipay', name: '支付宝', kind: 'alipay', matchHints: {'packages': ['com.eg.android.AlipayGphone']}),
+        CaptureAccount(id: 'acc-cash', name: '现金', kind: 'cash'),
+        CaptureAccount(id: 'acc-salary', name: '工资卡', kind: 'bank'),
+      ];
+      final sms = _payment(cardTail: '5678', fromBank: true, channel: 'bank_sms', sourceApp: 'com.miui.mms');
+      for (final (what, payment, fallback, usual, account) in [
+        ('默认账户是支付宝：不是它，空着', sms, 'acc-alipay', null, null),
+        ('这家店以前都从支付宝付：这回不是', sms, null, _remember(accountId: 'acc-alipay'), null),
+        ('默认账户是现金：也不是', sms, 'acc-cash', null, null),
+        ('默认账户登记的是别的尾号：不是这张', sms, 'acc-card', null, null),
+        ('默认账户是张没填尾号的卡：可能就是它', sms, 'acc-salary', null, 'acc-salary'),
+        ('银行说的，没写尾号：也不会是支付宝', _payment(fromBank: true, channel: 'bank_app', sourceApp: 'com.icbc'), 'acc-alipay', null, null),
+        ('支付宝推的，写着绑的是哪张卡：不扣支付宝的余额', _payment(cardTail: '5678'), 'acc-alipay', null, null),
+        ('支付宝推的，没写是哪张卡：照旧猜支付宝', _payment(), null, null, 'acc-alipay'),
+        ('支付宝说还了信用卡：卡是收钱的那头，钱从支付宝出', _payment(cardTail: '3377', direction: PayDirection.transfer), null, null, 'acc-alipay'),
+      ]) {
+        test(what, () {
+          final r = _classifier(accounts: cards, defaultAccountId: fallback, memory: usual)
+              .classify(ClassifyInput(payment: payment, rawText: '付款35.00元'));
+          expect((r.accountId, r.accountGuessed), (account, account != null));
+        });
+      }
     });
   });
 

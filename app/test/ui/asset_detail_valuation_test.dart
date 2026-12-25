@@ -34,7 +34,7 @@ void main() {
       expect(find.text('¥3,316.43'), findsOneWidget);
       expect(find.text('3 年后'), findsOneWidget);
       expect(find.text('¥2,487.32'), findsOneWidget);
-      expect(find.text('计入（跟随类别）'), findsOneWidget);
+      expect(find.text('计入 · 跟随类别'), findsOneWidget);
       expect(find.text('估值不确定'), findsNothing);
       // 日均那一套照旧：估值不影响每天花多少。
       expect(find.text('¥260.83/天', findRichText: true), findsOneWidget);
@@ -65,7 +65,7 @@ void main() {
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/items/a1');
 
       expect(find.text('暂不计入（总开关已关）'), findsOneWidget);
-      expect(find.text('计入（跟随类别）'), findsNothing);
+      expect(find.text('计入 · 跟随类别'), findsNothing);
       expect(find.byKey(const ValueKey('valuation-networth-switch-off')), findsOneWidget);
     });
 
@@ -76,7 +76,7 @@ void main() {
       backend.settings['assets'] = {'netWorthIncludesPhysical': false};
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/items/a2');
 
-      expect(find.text('不计入（跟随类别）'), findsOneWidget);
+      expect(find.text('不计入 · 跟随类别'), findsOneWidget);
       expect(find.byKey(const ValueKey('valuation-networth-switch-off')), findsNothing);
     });
 

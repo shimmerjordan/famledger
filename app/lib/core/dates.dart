@@ -38,15 +38,26 @@ class Dates {
   }
 
   /// 今天 / 昨天 / 9月12日 周五 / 2025年9月12日
-  static String dayLabel(DateTime d, {DateTime? now}) {
-    final today = _dateOnly(now ?? DateTime.now());
+  static String dayLabel(DateTime d, {DateTime? now}) => _day(d, now ?? DateTime.now(), withWeekday: true);
+
+  /// 今天 / 昨天 / 9月12日 / 2025年9月12日：和别的字挤在一行里时用，不带周几。
+  static String shortDay(DateTime d, {DateTime? now}) => _day(d, now ?? DateTime.now(), withWeekday: false);
+
+  /// 没按天分组的列表里，一笔是什么时候的：今天的写几点，更早的写哪天。
+  static String whenLabel(DateTime d, {DateTime? now}) {
+    final today = now ?? DateTime.now();
+    return _dateOnly(d) == _dateOnly(today) ? timeLabel(d) : shortDay(d, now: today);
+  }
+
+  static String _day(DateTime d, DateTime now, {required bool withWeekday}) {
+    final today = _dateOnly(now);
     final day = _dateOnly(d);
     final diff = today.difference(day).inDays;
     if (diff == 0) return '今天';
     if (diff == 1) return '昨天';
     if (diff == -1) return '明天';
-    if (day.year == today.year) return '${day.month}月${day.day}日 ${weekday(day)}';
-    return '${day.year}年${day.month}月${day.day}日';
+    if (day.year != today.year) return '${day.year}年${day.month}月${day.day}日';
+    return withWeekday ? '${day.month}月${day.day}日 ${weekday(day)}' : '${day.month}月${day.day}日';
   }
 
   /// `周五`

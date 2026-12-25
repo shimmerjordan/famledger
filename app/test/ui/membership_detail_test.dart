@@ -211,8 +211,7 @@ void main() {
   group('会员详情', () {
     testWidgets('头部信息、权益（去优酷领、领取路径、有效期、面值、限制、已带出的卡）、N 选 1 的选项', (tester) async {
       await pumpAssetsAt(tester, bootAssets(detailBackend()), '/assets/memberships/vip', size: tall);
-      expect(find.text('淘宝 · 会员'), findsOneWidget);
-      expect(find.text('全家共用'), findsOneWidget);
+      expect(find.text('淘宝 · 会员 · 全家共用'), findsOneWidget);
       expect(find.text('还有 158 天到期'), findsOneWidget);
       expect(find.text('2026-03-01 至 2027-02-28'), findsOneWidget);
       expect(find.text('¥88.00/年'), findsOneWidget);
@@ -221,7 +220,7 @@ void main() {
 
       expect(find.text('去优酷领'), findsOneWidget);
       expect(
-        find.text('会员/年卡 · 会籍期内 1 次\n领取：优酷App › 我的\n有效期至 2026-12-31\n面值 ¥248.00\n已带出：优酷 · 优酷VIP'),
+        find.text('会员/年卡 · 会籍期内 1 次 · 面值 ¥248.00\n领取：优酷App › 我的\n有效期至 2026-12-31\n已带出：优酷 · 优酷VIP'),
         findsOneWidget,
       );
       expect(find.text('持有人 仅限本人'), findsOneWidget);
@@ -229,11 +228,35 @@ void main() {
       expect(find.byKey(const ValueKey('add-option-c1')), findsOneWidget);
     });
 
+    testWidgets('明细只列填过的：没改过的提醒、说不准的续费、和续费价一样的实付都不占一行；一样都没有就没有这一段', (tester) async {
+      final backend = detailBackend();
+      backend.perks.memberships['vip']!
+        ..['termPaidCents'] = 8800
+        ..['autoRenew'] = 'yes';
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets/memberships/vip', size: tall);
+      expect(find.text('明细'), findsOneWidget);
+      expect(find.text('¥88.00/年 · 自动续费'), findsOneWidget);
+      expect(find.text('本期实付'), findsNothing);
+      expect(find.text('到期提醒'), findsNothing);
+
+      backend.perks.memberships['vip']!
+        ..['remindDays'] = 0
+        ..['isTrial'] = true;
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets/memberships/vip', size: tall);
+      expect(find.text('不提醒'), findsOneWidget);
+      expect(find.text('试用中'), findsOneWidget);
+
+      backend.perks.memberships['bare'] = membershipJson('bare', name: '图书卡', sort: 5);
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets/memberships/bare', size: tall);
+      expect(find.text('长期有效'), findsOneWidget);
+      expect(find.text('明细'), findsNothing);
+    });
+
     testWidgets('派生会员写明来自哪张卡的哪项权益，点过去是那张卡', (tester) async {
       await pumpAssetsAt(tester, bootAssets(detailBackend()), '/assets/memberships/ykvip', size: tall);
       expect(find.text('88VIP · 优酷年卡'), findsOneWidget);
       await tapVisible(tester, find.byKey(const ValueKey('membership-source')));
-      expect(find.text('淘宝 · 会员'), findsOneWidget);
+      expect(find.text('淘宝 · 会员 · 全家共用'), findsOneWidget);
     });
 
     testWidgets('归档 / 取消归档', (tester) async {
@@ -241,7 +264,7 @@ void main() {
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/memberships/vip', size: tall);
       await tapVisible(tester, find.byKey(const ValueKey('membership-archive')));
       expect(backend.lastBody('PATCH', '/memberships/vip'), {'archived': true});
-      expect(find.text('淘宝 · 会员 · 已归档'), findsOneWidget);
+      expect(find.text('淘宝 · 会员 · 全家共用 · 已归档'), findsOneWidget);
       await tapVisible(tester, find.byKey(const ValueKey('membership-archive')));
       expect(backend.lastBody('PATCH', '/memberships/vip'), {'archived': false});
     });
@@ -297,7 +320,7 @@ void main() {
       await tester.tap(find.text('算了'));
       await settle(tester);
       expect(backend.perks.memberships, hasLength(1));
-      expect(tester.widget<OutlinedButton>(find.byKey(const ValueKey('membership-delete'))).onPressed, isNotNull);
+      expect(tester.widget<IconButton>(find.byKey(const ValueKey('membership-delete'))).onPressed, isNotNull);
     });
 
     testWidgets('归档的权益收在底部「已归档」（归档的 N 选 1 连选项一起收）；点开能改；删卡时另外说', (tester) async {

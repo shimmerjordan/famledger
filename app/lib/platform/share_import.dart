@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../app/providers.dart';
+import '../capture/merchant_memory.dart';
 import '../capture/parser.dart';
 import '../capture/pipeline.dart';
 import '../data/models/models.dart';
@@ -21,7 +22,7 @@ import 'share_channel.dart';
 ///
 /// iOS 读不到别的 App 的通知，所以自动记账在这里退化成：
 /// 用户把支付页文本分享 / 复制过来 → 走**同一条** [CapturePipeline]，结果照常出通知。
-/// 「导入账单 → 粘贴导入」也走这条管线，所有平台都能用。
+/// 「导入账单 → 粘贴文字」也走这条管线，所有平台都能用。
 
 const String kShareSourceShare = 'share';
 const String kShareSourceShortcut = 'shortcut';
@@ -470,7 +471,7 @@ final shareImportProvider = Provider<ShareImportService>((ref) {
 
 /// 主引擎里的管线（headless 那份在 `CaptureRuntime`，两边共用同一个 [LocalCaptureStore]）。
 ///
-/// 会话 / 主数据 / 抓取设置任一变化就重建，其余时候复用 —— `bootstrap()` 要读模型、
+/// 会话 / 主数据 / 抓取设置 / 商户记忆任一变化就重建，其余时候复用 —— `bootstrap()` 要读模型、
 /// 没有还要训一份种子，每导入一条都重来太浪费。
 class _UiPipeline {
   _UiPipeline(this._ref);
@@ -486,11 +487,13 @@ class _UiPipeline {
     final store = await _store();
     final ledger = await _ref.read(ledgerProvider.future);
     final settings = (await _settings()).capture;
+    final memory = await _memory();
     final stamp = <Object>[
       session.token.hashCode,
       session.me.id,
       ledger.seq,
       jsonEncode(settings.toJson()),
+      memory.fingerprint,
     ].join('|');
     final cached = _pipeline;
     if (cached != null && stamp == _stamp) return cached;
@@ -504,6 +507,7 @@ class _UiPipeline {
       ledger: ledger,
       settings: settings,
       memberId: session.me.id,
+      memory: memory,
     );
     _pipeline = pipeline;
     _stamp = stamp;
@@ -516,6 +520,14 @@ class _UiPipeline {
       return await _ref.read(captureStoreProvider.future);
     } catch (_) {
       return _memoryStore ??= MemoryCaptureStore();
+    }
+  }
+
+  Future<MerchantMemory> _memory() async {
+    try {
+      return await _ref.read(merchantMemoryProvider.future);
+    } catch (_) {
+      return MerchantMemory.empty;
     }
   }
 

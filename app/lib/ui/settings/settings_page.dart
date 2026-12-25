@@ -2,15 +2,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../app/ledger_gate.dart';
 import '../../app/providers.dart';
 import '../../app/shell.dart';
 import '../../app/theme.dart';
 import '../../app/theme_mode.dart';
 import '../../core/colors.dart';
+import '../../platform/capture_providers.dart';
 import '../assets/asset_widgets.dart' show DetailPane;
-import '../import/import_page.dart';
+import '../recurring/recurring_page.dart';
 import '../widgets/widgets.dart';
 import 'about_page.dart';
+import 'accounts_page.dart';
 import 'ai_providers_page.dart';
 import 'backup_page.dart';
 import 'budgets_page.dart';
@@ -19,10 +22,11 @@ import 'categories_page.dart';
 import 'currency_page.dart';
 import 'members_page.dart';
 import '../funds/funds_page.dart';
-import 'rules_page.dart';
 import 'server_page.dart';
 
-/// 「我的」：一组一组的入口。手机上点进子页；≥ 840 宽时左边是入口列表、右边直接嵌着选中的子页
+/// 「我的」：三组入口——家里的人和钱怎么分、哪些事自己跑、数据和设备。
+///
+/// 手机上点进子页；≥ 840 宽时左边是入口列表、右边直接嵌着选中的子页
 /// （[selectedSettingsProvider]），右半屏不再空着。
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -34,6 +38,9 @@ class SettingsPage extends ConsumerWidget {
     final household = ref.watch(settingsProvider).valueOrNull?.name;
     final wide = widthClassOf(context) == WidthClass.expanded;
     final selected = wide ? ref.watch(selectedSettingsProvider) : null;
+    // 查不到就当不知道，不说。
+    final captureOff =
+        ref.watch(capturePlatformProvider).isSupported && ref.watch(listenerEnabledProvider).valueOrNull == false;
 
     final children = <Widget>[
         _Profile(
@@ -46,27 +53,33 @@ class SettingsPage extends ConsumerWidget {
           emoji: me?.avatarEmoji,
           color: hexColor(me?.color) ?? theme.colorScheme.primary,
         ),
-        // 账户、会员提醒挪进了资产 tab（净资产明细里的「管理账户」、会员权益的「更多」菜单）；
-        // 导入账单在账单页右上角有入口，这里的「智能与数据」再给一个（账单页那个藏在图标里，不好找）。
+        // 别处有正经入口的不在这儿再摆一份：导入账单在账单页右上角，识别规则在自动记账里，
+        // 会员提醒在会员权益的「更多」菜单里。
         _Group('家庭', [
           _Entry(Icons.people_outline, '成员', '/settings/members', selected: selected),
+          _Entry(Icons.account_balance_wallet_outlined, '账户', '/settings/accounts', selected: selected),
           _Entry(Icons.savings_outlined, '财富', '/funds', selected: selected),
           _Entry(Icons.local_offer_outlined, '类别', '/settings/categories', selected: selected),
           _Entry(Icons.pie_chart_outline, '预算', '/settings/budgets', selected: selected),
           _Entry(Icons.currency_exchange, '币种与汇率', '/settings/currency', selected: selected),
         ]),
-        _Group('自动记账', [
-          _Entry(Icons.auto_awesome_outlined, '自动记账', '/settings/capture', selected: selected),
-          _Entry(Icons.rule_outlined, '识别规则', '/settings/rules', selected: selected),
-        ]),
-        _Group('智能与数据', [
-          _Entry(Icons.upload_file_outlined, '导入账单', '/import', selected: selected),
+        _Group('自动化', [
+          _Entry(
+            Icons.auto_awesome_outlined,
+            '自动记账',
+            '/settings/capture',
+            note: captureOff ? '没开' : null,
+            selected: selected,
+          ),
+          _Entry(Icons.event_repeat, '周期账单', '/settings/recurring', selected: selected),
           _Entry(Icons.smart_toy_outlined, 'AI 渠道', '/settings/ai', selected: selected),
-          _Entry(Icons.backup_outlined, '备份与恢复', '/settings/backup', selected: selected),
         ]),
-        const _Group('外观', [_ThemeRow()]),
-        _Group('其他', [
+        _Group('数据与设备', [
+          // 备份只有管理员动得了，成员点进去什么都做不了，就不摆出来。
+          if (me?.isAdmin ?? false)
+            _Entry(Icons.backup_outlined, '备份与恢复', '/settings/backup', selected: selected),
           _Entry(Icons.dns_outlined, '服务器与账号', '/settings/server', selected: selected),
+          const _ThemeRow(),
           _Entry(Icons.info_outline, '关于', '/settings/about', selected: selected),
         ]),
     ];
@@ -83,7 +96,9 @@ class SettingsPage extends ConsumerWidget {
                 VerticalDivider(width: 1, color: theme.colorScheme.outlineVariant),
                 Expanded(
                   key: const ValueKey('settings-pane'),
-                  child: DetailPane(child: settingsPageFor(selected!)),
+                  child: DetailPane(
+                    child: LedgerGate(enabled: LedgerGate.needs(selected!), child: settingsPageFor(selected)),
+                  ),
                 ),
               ],
             )
@@ -98,12 +113,12 @@ final selectedSettingsProvider = StateProvider<String>((ref) => '/settings/membe
 /// 路由路径 → 子页（和 app/router.dart 里的一一对应，这里只是不经路由直接嵌进右栏）。
 Widget settingsPageFor(String path) => switch (path) {
   '/funds' => const FundsPage(),
-  '/import' => const ImportPage(),
+  '/settings/accounts' => const AccountsPage(),
   '/settings/currency' => const CurrencyPage(),
   '/settings/categories' => const CategoriesPage(),
   '/settings/budgets' => const BudgetsPage(),
   '/settings/capture' => const CapturePage(),
-  '/settings/rules' => const RulesPage(),
+  '/settings/recurring' => const RecurringPage(),
   '/settings/ai' => const AiProvidersPage(),
   '/settings/backup' => const BackupPage(),
   '/settings/server' => const ServerPage(),
@@ -111,40 +126,47 @@ Widget settingsPageFor(String path) => switch (path) {
   _ => const MembersPage(),
 };
 
-/// 外观：跟随系统 / 浅色 / 深色。手机顶栏放不下那个按钮，这一行所有宽度都有。
-class _ThemeRow extends ConsumerWidget {
+/// 外观：跟随系统 / 浅色 / 深色，右边写着现在是哪个。
+class _ThemeRow extends ConsumerStatefulWidget {
   const _ThemeRow();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_ThemeRow> createState() => _ThemeRowState();
+}
+
+class _ThemeRowState extends ConsumerState<_ThemeRow> {
+  final _menu = GlobalKey<PopupMenuButtonState<ThemeMode>>();
+
+  @override
+  Widget build(BuildContext context) {
     final mode = ref.watch(themeModeProvider);
     final theme = Theme.of(context);
-    // 分段按钮单独占一行、撑满：宽屏左栏只有 320，和图标挤一行「跟随系统」会折行。
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 4, LedgerLayout.pagePadding, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.contrast_outlined, color: theme.colorScheme.onSurfaceVariant),
-              const SizedBox(width: 16),
-              Text('外观', style: theme.textTheme.bodyLarge),
-            ],
-          ),
-          const SizedBox(height: 8),
-          SegmentedButton<ThemeMode>(
-            key: const ValueKey('theme-mode-row'),
-            showSelectedIcon: false,
-            expandedInsets: EdgeInsets.zero,
-            segments: [
-              for (final m in ThemeMode.values) ButtonSegment(value: m, label: Text(themeModeLabel(m))),
-            ],
-            selected: {mode},
-            onSelectionChanged: (s) => ref.read(themeModeProvider.notifier).set(s.first),
-          ),
+    return ListTile(
+      key: const ValueKey('theme-mode-row'),
+      leading: const Icon(Icons.contrast_outlined),
+      title: const Text('外观'),
+      // 菜单贴着右边的值弹出来，整行都点得开。
+      trailing: PopupMenuButton<ThemeMode>(
+        key: _menu,
+        tooltip: '',
+        initialValue: mode,
+        position: PopupMenuPosition.under,
+        onSelected: ref.read(themeModeProvider.notifier).set,
+        itemBuilder: (context) => [
+          for (final m in ThemeMode.values) PopupMenuItem(value: m, child: Text(themeModeLabel(m))),
         ],
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              themeModeLabel(mode),
+              style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
+            const Icon(Icons.arrow_drop_down, size: 20),
+          ],
+        ),
       ),
+      onTap: () => _menu.currentState?.showButtonMenu(),
     );
   }
 }
@@ -233,11 +255,14 @@ class _Group extends StatelessWidget {
 }
 
 class _Entry extends ConsumerWidget {
-  const _Entry(this.icon, this.label, this.path, {this.selected});
+  const _Entry(this.icon, this.label, this.path, {this.note, this.selected});
 
   final IconData icon;
   final String label;
   final String path;
+
+  /// 写在行尾的一句现状，不点进去也该知道的才写。
+  final String? note;
 
   /// 宽屏：右栏当前嵌着哪个子页（null = 手机，点了整页打开）。
   final String? selected;
@@ -245,12 +270,25 @@ class _Entry extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final wide = selected != null;
+    final theme = Theme.of(context);
+    final chevron = wide ? null : const Icon(Icons.chevron_right, size: 20);
     return ListTile(
       key: ValueKey('settings-entry-$path'),
       leading: Icon(icon),
       title: Text(label),
       selected: wide && selected == path,
-      trailing: wide ? null : const Icon(Icons.chevron_right, size: 20),
+      trailing: note == null
+          ? chevron
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  note!,
+                  style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                ),
+                ?chevron,
+              ],
+            ),
       onTap: wide
           ? () => ref.read(selectedSettingsProvider.notifier).state = path
           : () => context.push(path),

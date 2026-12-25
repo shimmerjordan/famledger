@@ -141,25 +141,25 @@ Future<void> pumpHome(
 void main() {
   Finder inTile(String key, Finder f) => find.descendant(of: find.byKey(ValueKey(key)), matching: f);
 
-  testWidgets('净资产一行 + 五格：现金流、理财、债务、物品、会员权益，各写一句', (tester) async {
+  testWidgets('净资产一行 + 五格：现金流、理财、债务、物品、会员权益，各一个名目一个数', (tester) async {
     await pumpHome(tester, LedgerData(assets: someAssets, holdings: someHoldings, debts: someDebts));
 
     expect(find.byKey(const ValueKey('assets-card')), findsOneWidget);
     expect(find.descendant(of: find.byKey(const ValueKey('home-net-worth')), matching: find.text('¥15,000.00')), findsOneWidget);
     expect(inTile('home-asset-cash', find.text('¥10,000.00')), findsOneWidget);
-    expect(inTile('home-asset-cash', find.text('可支配 ¥10,000.00')), findsOneWidget);
-    // 理财：白酒 ¥1,200（成本 1000）+ 茅台 ¥150,000（平价）；基金、股票两类。
+    // 理财：白酒 ¥1,200（成本 1000）+ 茅台 ¥150,000（平价）。
     expect(inTile('home-asset-invest', find.text('¥151,200.00')), findsOneWidget);
-    expect(inTile('home-asset-invest', find.text('浮动 +¥200.00 · 2 类')), findsOneWidget);
     expect(inTile('home-asset-debts', find.text('+¥3,000.00')), findsOneWidget);
-    expect(inTile('home-asset-debts', find.text('别人欠 ¥5,000.00 · 欠别人 ¥2,000.00')), findsOneWidget);
-    // 物品：估值 iPhone ¥5,895.88 + 洗衣机（闲置也算）¥2,596.82；每天 ¥272.86。
+    // 物品：估值 iPhone ¥5,895.88 + 洗衣机（闲置也算）¥2,596.82。
     expect(inTile('home-asset-items', find.text('¥8,492.70')), findsOneWidget);
-    expect(inTile('home-asset-items', find.text('每天 ¥272.86')), findsOneWidget);
     expect(inTile('home-asset-perks', find.text('还没记')), findsOneWidget);
+    // 可支配、浮动盈亏、谁欠谁、每天多少：点进各段看，首页不再各写一句。
+    for (final key in ['cash', 'invest', 'debts', 'items', 'perks']) {
+      expect(inTile('home-asset-$key', find.byType(Text)), findsNWidgets(2), reason: key);
+    }
   });
 
-  testWidgets('什么都没记：净资产、现金流照写，其余几格「还没记」并说能记什么；点理财进理财段', (tester) async {
+  testWidgets('什么都没记：净资产、现金流照写，其余几格「还没记」；点理财进理财段', (tester) async {
     await pumpHome(tester, const LedgerData(), overview: const StatsOverview(
       netWorthCents: 1000000,
       assetsCents: 1000000,
@@ -170,8 +170,6 @@ void main() {
     for (final key in ['home-asset-invest', 'home-asset-debts', 'home-asset-items', 'home-asset-perks']) {
       expect(inTile(key, find.text('还没记')), findsOneWidget, reason: key);
     }
-    expect(inTile('home-asset-invest', find.text('基金、股票账户、定期、活期……')), findsOneWidget);
-    expect(inTile('home-asset-debts', find.text('借出、借入、人情')), findsOneWidget);
     await tapVisible(tester, find.byKey(const ValueKey('home-asset-invest')));
     expect(find.text('还没有理财'), findsOneWidget);
   });
@@ -183,12 +181,13 @@ void main() {
     expect(inTile('home-asset-items', find.text('¥8,492.70')), findsOneWidget, reason: '物品是本地算的，照样有');
   });
 
-  testWidgets('物品全卖掉了：物品那格说都退役或卖掉了', (tester) async {
+  testWidgets('物品全卖掉了：物品那格是 0，不说「还没记」', (tester) async {
     await pumpHome(tester, LedgerData(assets: [Asset.fromJson(assetJson('a1', status: 'sold', endedOn: '2026-09-01', saleCents: 100000))]));
-    expect(inTile('home-asset-items', find.text('都退役或卖掉了')), findsOneWidget);
+    expect(inTile('home-asset-items', find.text('¥0.00')), findsOneWidget);
+    expect(inTile('home-asset-items', find.text('还没记')), findsNothing);
   });
 
-  testWidgets('不用 Card：卡片只留给基金横滑和待确认（DESIGN.md）', (tester) async {
+  testWidgets('不用 Card：卡片只留给板块横滑（DESIGN.md）', (tester) async {
     await pumpHome(tester, LedgerData(assets: someAssets, holdings: someHoldings));
     expect(find.descendant(of: find.byKey(const ValueKey('assets-card')), matching: find.byType(Card)), findsNothing);
   });

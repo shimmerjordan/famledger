@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import '../ui/assets/asset_routes.dart';
+import '../ui/assets/assets_add.dart';
+import '../ui/assets/assets_page.dart';
+import 'ledger_gate.dart';
 import 'page_frame.dart';
 import 'theme.dart';
 
@@ -73,16 +77,25 @@ WidthClass widthClassFor(double width) {
 }
 
 /// 自适应外壳：
-/// - < 600：底部 NavigationBar + 「记一笔」FAB
+/// - < 600：底部 NavigationBar + 右下角跟着页面走的 FAB（[_fab]）
 /// - 600–839：NavigationRail（图标）+ 轨首 FAB
 /// - ≥ 840：NavigationRail（展开标签）+ 轨首 FAB，内容限宽
 ///
 /// 宽屏右侧栏由各页面自己用 [AdaptiveTwoPane] 排（内容因页而异，
 /// 外壳不知道该放什么）。
 class AdaptiveShell extends StatelessWidget {
-  const AdaptiveShell({super.key, required this.navigationShell});
+  const AdaptiveShell({super.key, required this.navigationShell, this.location});
 
   final StatefulNavigationShell navigationShell;
+
+  /// 当前地址：资产页在哪一段写在 `?tab=` 里，手机右下角的按钮跟着它走。
+  final Uri? location;
+
+  /// 「我的」不等主数据：连不上时正要去那里看原因、换服务器。
+  Widget get _body => LedgerGate(
+    enabled: kShellDestinations[navigationShell.currentIndex].path != '/settings',
+    child: navigationShell,
+  );
 
   void _go(int index) => navigationShell.goBranch(
     index,
@@ -91,25 +104,38 @@ class AdaptiveShell extends StatelessWidget {
 
   void _addTx(BuildContext context) => context.push('/transactions/new');
 
+  /// 手机右下角的按钮做的就是这一页最常做的那件事：首页、账单、分析是「记一笔」，资产页是当前段的
+  /// 「新建」，「我的」没有。画在外壳这层 Scaffold 上：提示条弹出来时只有最外层的按钮会让开。
+  Widget? _fab(BuildContext context) => switch (kShellDestinations[navigationShell.currentIndex].path) {
+    '/settings' => null,
+    '/assets' => AssetsAddFab(
+      key: const ValueKey('assets-add'),
+      tab: requestedAssetsTab(location ?? Uri()) ?? AssetsPage.defaultTab,
+    ),
+    _ => FloatingActionButton(
+      key: const ValueKey('add-tx'),
+      onPressed: () => _addTx(context),
+      tooltip: '记一笔',
+      child: const Icon(Icons.add),
+    ),
+  };
+
   @override
   Widget build(BuildContext context) {
     final width = widthClassOf(context);
     if (width == WidthClass.compact) {
       return Scaffold(
-        body: navigationShell,
-        floatingActionButton: FloatingActionButton(
-          onPressed: () => _addTx(context),
-          tooltip: '记一笔',
-          child: const Icon(Icons.add),
-        ),
+        body: _body,
+        floatingActionButton: _fab(context),
         bottomNavigationBar: NavigationBar(
           selectedIndex: navigationShell.currentIndex,
           onDestinationSelected: _go,
+          indicatorColor: Colors.transparent, // 底色由 _SelectedIcon 画
           destinations: [
             for (final d in kShellDestinations)
               NavigationDestination(
                 icon: Icon(d.icon),
-                selectedIcon: Icon(d.selectedIcon),
+                selectedIcon: _SelectedIcon(d.selectedIcon),
                 label: d.label,
               ),
           ],
@@ -130,11 +156,42 @@ class AdaptiveShell extends StatelessWidget {
             width: 1,
             color: Theme.of(context).colorScheme.outlineVariant,
           ),
-          Expanded(child: navigationShell),
+          Expanded(child: _body),
         ],
       ),
     );
   }
+}
+
+/// 底栏里选中的图标，连同底下那块底色。
+///
+/// 底色本来该 [NavigationBar] 画，但它不是手指点出来的切换（点首页的「全部」、按系统返回）不会重画，
+/// 底色停在上一个标签上（Flutter 3.32：底色画在整条底栏上，图标外面却隔着一层 RepaintBoundary）。
+class _SelectedIcon extends StatelessWidget {
+  const _SelectedIcon(this.icon);
+
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    alignment: Alignment.center,
+    children: [
+      TweenAnimationBuilder<double>(
+        tween: Tween(begin: 0.4, end: 1),
+        duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 250),
+        curve: Curves.easeOutCubic,
+        builder: (context, scale, child) => Transform.scale(scaleX: scale, child: child),
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            shape: const StadiumBorder(),
+            color: NavigationBarTheme.of(context).indicatorColor,
+          ),
+          child: const SizedBox(width: 64, height: 32),
+        ),
+      ),
+      Icon(icon),
+    ],
+  );
 }
 
 /// 宽屏（≥ 840）双栏：左 8/12 主内容，右 4/12 侧栏；窄屏则把侧栏接在下面。

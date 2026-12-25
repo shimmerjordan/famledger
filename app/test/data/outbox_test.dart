@@ -361,4 +361,29 @@ void main() {
       expect(pending.single.attempted, isTrue);
     });
   });
+  group('undoDelete', () {
+    test('本来没排着：撤销就是把这条删除拿掉', () async {
+      await outbox.enqueue(item('t1', 'delete', {'id': 't1'}));
+      expect(await outbox.undoDelete('t1', null), isTrue);
+      expect(await outbox.pending(), isEmpty);
+    });
+
+    test('删之前排着一条改动：撤销后那条改动还在', () async {
+      final before = item('t1', 'patch', {'id': 't1', 'amountCents': 500});
+      await outbox.enqueue(before);
+      await outbox.enqueue(item('t1', 'delete', {'id': 't1'}));
+      expect((await outbox.pending()).single.op, 'delete');
+
+      expect(await outbox.undoDelete('t1', before), isTrue);
+      final left = (await outbox.pending()).single;
+      expect(left.op, 'patch');
+      expect(left.payload['amountCents'], 500);
+    });
+
+    test('删除已经发出去了（队列里没有）：说一声没撤成，别的不动', () async {
+      await outbox.enqueue(item('t2', 'patch', {'id': 't2', 'note': '别碰我'}));
+      expect(await outbox.undoDelete('t1', null), isFalse);
+      expect((await outbox.pending()).single.clientId, 't2');
+    });
+  });
 }

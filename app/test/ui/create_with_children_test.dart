@@ -251,11 +251,13 @@ void main() {
     testWidgets('借出 5000、已经收回 2000：请求带 settledCents，提示还剩多少；比金额多行内拦下', (tester) async {
       final backend = AssetsBackend();
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/debts/new', size: tall);
-      expect(find.text('已经收回（选填）'), findsOneWidget);
+      expect(find.text('已经收回、计入净资产、备注'), findsOneWidget, reason: '收在「更多」里，折着也看得见有这一项');
+      await tapVisible(tester, find.byKey(const ValueKey('debt-more')));
+      expect(find.text('已经收回'), findsOneWidget);
       await tester.enterText(find.byKey(const ValueKey('debt-counterparty')), '张三');
       await tester.enterText(find.byKey(const ValueKey('debt-amount')), '5000');
-      await tapVisible(tester, find.byKey(const ValueKey('debt-record')));
-      expect(find.text('只调还剩多少，不记账'), findsOneWidget, reason: '关了「同时记一笔」');
+      await tapVisible(tester, find.text('不记'));
+      expect(find.text('只调还剩多少，不记账'), findsOneWidget, reason: '流水选了「不记」');
       await tester.enterText(find.byKey(const ValueKey('debt-settled')), '6000');
       await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
       expect(find.text('收回的不能比借出去的还多'), findsOneWidget);
@@ -272,9 +274,10 @@ void main() {
       expect(find.text('记好了，还剩 ¥3,000.00'), findsOneWidget);
     });
 
-    testWidgets('开着「同时记一笔」：已经收回的也经同一个账户记，说清记了两笔；全收回了说已结清', (tester) async {
+    testWidgets('流水选「记一笔」：已经收回的也经同一个账户记，说清记了两笔；全收回了说已结清', (tester) async {
       final backend = AssetsBackend();
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/debts/new', size: tall);
+      await tapVisible(tester, find.byKey(const ValueKey('debt-more')));
       expect(find.text('也经选的账户记一笔'), findsOneWidget);
       await tester.enterText(find.byKey(const ValueKey('debt-counterparty')), '张三');
       await tester.enterText(find.byKey(const ValueKey('debt-amount')), '5000');
@@ -291,10 +294,11 @@ void main() {
       final backend = AssetsBackend();
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/debts/new', size: tall);
       await tapVisible(tester, find.text('我欠别人'));
-      expect(find.text('已经还了（选填）'), findsOneWidget);
+      await tapVisible(tester, find.byKey(const ValueKey('debt-more')));
+      expect(find.text('已经还了'), findsOneWidget);
       await tester.enterText(find.byKey(const ValueKey('debt-counterparty')), '李四');
       await tester.enterText(find.byKey(const ValueKey('debt-amount')), '3000');
-      await tapVisible(tester, find.byKey(const ValueKey('debt-record')));
+      await tapVisible(tester, find.text('不记'));
       await tester.enterText(find.byKey(const ValueKey('debt-settled')), '3000.01');
       await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
       expect(find.text('还掉的不能比借来的还多'), findsOneWidget);
@@ -308,8 +312,9 @@ void main() {
     testWidgets('定期叫「已领利息」、基金叫「已领分红」；活期、黄金没有这一栏', (tester) async {
       final backend = AssetsBackend();
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/holdings/new', size: tall);
-      await tapVisible(tester, find.byKey(const ValueKey('holding-kind-fixed')));
-      expect(find.text('已领利息（选填）'), findsOneWidget);
+      await pickKind(tester, 'fixed');
+      await tapVisible(tester, find.byKey(const ValueKey('holding-more')));
+      expect(find.text('已领利息'), findsOneWidget);
       await tester.enterText(find.byKey(const ValueKey('holding-name')), '大额存单');
       await tester.enterText(find.byKey(const ValueKey('holding-cost')), '100000');
       await tester.enterText(find.byKey(const ValueKey('holding-rate')), '2.6');
@@ -323,10 +328,13 @@ void main() {
       expect(backend.lastBody('POST', '/holdings')['realizedCents'], 65000);
 
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/holdings/new', size: tall);
-      expect(find.text('已领分红（选填）'), findsOneWidget, reason: '默认是基金');
-      await tapVisible(tester, find.byKey(const ValueKey('holding-kind-demand')));
+      expect(rowText('holding-kind', '定期存款'), findsOneWidget, reason: '照最近一笔的来');
+      await tapVisible(tester, find.byKey(const ValueKey('holding-more')));
+      await pickKind(tester, 'fund');
+      expect(find.text('已领分红'), findsOneWidget);
+      await pickKind(tester, 'demand');
       expect(find.byKey(const ValueKey('holding-realized')), findsNothing);
-      await tapVisible(tester, find.byKey(const ValueKey('holding-kind-gold')));
+      await pickKind(tester, 'gold');
       expect(find.byKey(const ValueKey('holding-realized')), findsNothing);
     });
   });

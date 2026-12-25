@@ -14,7 +14,7 @@ import 'perk_alert_tile.dart';
 import 'perk_providers.dart';
 import 'perk_widgets.dart';
 
-/// 会员权益 tab 的「本期」（spec §5），自上而下：要处理 → 本期待领（按领取平台分组）→ 随时可用（折叠）→ 已完成（折叠）。
+/// 会员权益 tab 的「本期」（spec §5），自上而下：待处理 → 本期待领（按领取平台分组）→ 随时可用（折叠）→ 已完成（折叠）。
 /// 每行右边一个大按钮一键打卡（snackbar 撤销），长按记多份、改日期、改价值、本期跳过；N 选 1 一行，点选项打卡。
 class PerksCurrentView extends ConsumerWidget {
   const PerksCurrentView({
@@ -53,7 +53,7 @@ class PerksCurrentView extends ConsumerWidget {
     final waiting = fetched.hasValue
         ? const <String>{}
         : {for (final m in data.memberships) if (mine.contains(m.id) && mayHaveChargeHint(m, today)) m.id};
-    // 和首页同一张单子（「本期没领完」那一句也在）：从首页「全部 N 项」、提醒、通知过来，看到的就是那 N 项、同一句话。
+    // 和首页「待处理」里的会员那几行同一份、同一句话（「本期没领完」那一句也在）：从首页、通知过来不会对不上。
     // 有扣费线索的卡，它的续费 / 到期 / 过期待确认那一条由线索那一行替掉（一张卡不说两遍）。
     final alerts = [
       for (final a in data.perkAlerts(today, memberId: memberId))
@@ -72,17 +72,20 @@ class PerksCurrentView extends ConsumerWidget {
         padding: (wide ? EdgeInsets.zero : readableInsets(box.maxWidth)).copyWith(bottom: 96),
         children: [
           header,
+          const SizedBox(height: LedgerLayout.pagePadding),
           if (hints.isNotEmpty || alerts.isNotEmpty) ...[
-            SectionHeader('要处理 · ${hints.length + alerts.length}', key: const ValueKey('perks-todo')),
+            SectionHeader('待处理 · ${hints.length + alerts.length}', key: const ValueKey('perks-todo')),
             for (final h in hints) ChargeHintTile(hint: h, data: data, onOpen: onOpen),
             for (final a in alerts)
               PerkAlertTile(alert: a, data: data, onOpen: onOpen, hold: _cardKinds.contains(a.kind) && waiting.contains(a.membershipId)),
-            const SizedBox(height: LedgerLayout.itemGap),
+            const SizedBox(height: LedgerLayout.groupGap),
           ],
           if (now.toClaim.isNotEmpty) ...[
             SectionHeader(
               '本期待领 · ${now.toClaimCount} 项',
               key: const ValueKey('perks-to-claim'),
+              // 「?」在 48 的按钮里居中，自己两边各有 14 的空：右边只留 2，图标正好落在页边距上。
+              padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 0, 2, 8),
               // 长按藏着记多份、改日期这些，用一个「?」说，不常驻占一行（网页上用鼠标右键）。
               trailing: IconButton(
                 key: const ValueKey('perks-long-press-help'),
@@ -162,7 +165,8 @@ class _GroupHeader extends ConsumerWidget {
     final url = group.platform?.url;
     return Padding(
       key: ValueKey('current-group-${group.platformId}'),
-      padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 0, 8, 0),
+      // 文字按钮自带 12 的内边距，让「打开」两个字的右边正好落在页边距上。
+      padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 0, LedgerLayout.pagePadding - 12, 0),
       child: Row(
         children: [
           Expanded(
@@ -212,7 +216,7 @@ class CurrentPerkTile extends ConsumerWidget {
     return GestureDetector(
       onSecondaryTap: more,
       child: ListTile(
-        contentPadding: const EdgeInsets.only(left: LedgerLayout.pagePadding, right: 8),
+        contentPadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
         onTap: () => onOpen(entry.membership.id),
         onLongPress: more,
         title: Text(b.name, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -314,7 +318,7 @@ class ChoicePerkTile extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         ListTile(
-          contentPadding: const EdgeInsets.only(left: LedgerLayout.pagePadding, right: 8),
+          contentPadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
           onTap: () => onOpen(entry.membership.id),
           title: Text(parent.name, maxLines: 1, overflow: TextOverflow.ellipsis),
           subtitle: Padding(

@@ -2,12 +2,14 @@ import 'dart:async';
 
 import 'package:famledger/app/providers.dart';
 import 'package:famledger/app/theme.dart';
+import 'package:famledger/capture/pipeline.dart' show kTransferNote;
 import 'package:famledger/data/api/api_client.dart';
 import 'package:famledger/data/local/local_store.dart';
 import 'package:famledger/data/local/outbox.dart';
 import 'package:famledger/data/local/secure_store.dart';
 import 'package:famledger/data/models/models.dart';
 import 'package:famledger/data/repos/ledger_repo.dart';
+import 'package:famledger/data/repos/recurring_repo.dart';
 import 'package:famledger/data/repos/session_repo.dart';
 import 'package:famledger/data/repos/transactions_repo.dart';
 import 'package:famledger/ui/transactions/tx_detail_page.dart';
@@ -40,16 +42,19 @@ Transaction tx({
   String source = 'manual',
   bool pendingSync = false,
   String? merchant = '巷口面馆',
+  String? note,
+  DateTime? occurredAt,
 }) => Transaction(
   id: 't1',
   clientId: 'c-1',
   type: type,
   amountCents: amountCents,
-  occurredAt: DateTime(2026, 9, 12, 12, 30),
+  occurredAt: occurredAt ?? DateTime(2026, 9, 12, 12, 30),
   fundId: 'f1',
   accountId: 'a1',
   categoryId: 'c1',
   merchant: merchant,
+  note: note,
   status: status,
   source: source,
   pendingSync: pendingSync,
@@ -99,6 +104,53 @@ void main() {
     expect(find.text('巷口面馆'), findsOneWidget);
     // 基金名、账户、时间是一整段富文本（一个省略号），不再是三个 Text。
     expect(find.textContaining('家庭公共 · 微信 · 12:30'), findsOneWidget);
+  });
+
+  testWidgets('没按天分组的列表：写上是哪天的，放在账户前面；今天的写几点', (tester) async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day, 8, 5);
+    await tester.pumpWidget(
+      wrap(
+        Column(
+          children: [
+            TxTile(tx: tx(occurredAt: today), ledger: ledger, dated: true),
+            TxTile(tx: tx(occurredAt: today.subtract(const Duration(hours: 12))), ledger: ledger, dated: true),
+            TxTile(tx: tx(occurredAt: DateTime(2020, 9, 12, 12, 30)), ledger: ledger, dated: true),
+          ],
+        ),
+      ),
+    );
+
+    expect(find.textContaining('家庭公共 · 08:05 · 微信'), findsOneWidget);
+    expect(find.textContaining('家庭公共 · 昨天 · 微信'), findsOneWidget);
+    expect(find.textContaining('家庭公共 · 2020年9月12日 · 微信'), findsOneWidget);
+    expect(find.textContaining('12:30'), findsNothing);
+  });
+
+  testWidgets('这一页说的就是某个板块或账户时，行里不再念它的名字', (tester) async {
+    await tester.pumpWidget(
+      wrap(
+        Column(
+          children: [
+            TxTile(key: const ValueKey('fund'), tx: tx(), ledger: ledger, aboutId: 'f1'),
+            TxTile(key: const ValueKey('account'), tx: tx(), ledger: ledger, aboutId: 'a1'),
+          ],
+        ),
+      ),
+    );
+
+    Finder inRow(String key, String text) =>
+        find.descendant(of: find.byKey(ValueKey(key)), matching: find.textContaining(text));
+    expect(inRow('fund', '微信 · 12:30'), findsOneWidget);
+    expect(inRow('fund', '家庭公共'), findsNothing);
+    expect(inRow('account', '家庭公共 · 12:30'), findsOneWidget);
+    expect(inRow('account', '微信'), findsNothing);
+  });
+
+  testWidgets('自动记的那笔，列表里不写来源（点进详情才看得到）', (tester) async {
+    await tester.pumpWidget(wrap(TxTile(tx: tx(source: 'notification'), ledger: ledger)));
+    expect(find.textContaining('家庭公共 · 微信 · 12:30'), findsOneWidget);
+    expect(find.textContaining('通知'), findsNothing);
   });
 
   testWidgets('没有商户时退回类别名', (tester) async {
@@ -229,6 +281,7 @@ void transactionsPageTests() {
 
     expect(find.text('还没有流水'), findsOneWidget);
     expect(find.widgetWithText(FilledButton, '记一笔'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, '导入账单'), findsOneWidget, reason: '一条都没有时，最省事的是把旧账单一次导进来');
   });
 
   testWidgets('换筛选条件时有一条细进度条（骨架被 skipLoadingOnReload 跳过了）', (
@@ -398,7 +451,7 @@ class DetailRepo extends TransactionsRepo {
   }) async {
     lastPatch = patch;
     if (offline) queued++;
-    return tx().copyWith(pendingSync: offline);
+    return tx().copyWith(pendingSync: offline, balanceHeld: held);
   }
 
   @override
@@ -407,19 +460,38 @@ class DetailRepo extends TransactionsRepo {
     if (offline) queued++;
   }
 
+  /// 服务端说账户余额没跟着动。
+  bool held = false;
+
   @override
-  Future<void> delete(String id) async {
+  Future<bool> delete(String id) async {
     deleted.add(id);
     if (offline) queued++;
+    return held;
   }
+
+  final List<String> restored = [];
+
+  @override
+  Future<Transaction> restore(String id) async {
+    restored.add(id);
+    return tx();
+  }
+
+  final List<Map<String, dynamic>> learned = [];
+
+  @override
+  Future<void> learn(List<Map<String, dynamic>> samples) async => learned.addAll(samples);
 }
 
 void detailPageTests() {
   Future<void> pumpDetail(
     WidgetTester tester,
     Transaction detail,
-    DetailRepo repo,
-  ) async {
+    DetailRepo repo, {
+    LedgerData? data,
+    RecurringRepo? recurring,
+  }) async {
     tester.view.physicalSize = const Size(390, 1200);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -442,9 +514,10 @@ void detailPageTests() {
           sessionRepoProvider.overrideWithValue(
             SessionRepo(secure: MemorySecureStore()),
           ),
-          ledgerProvider.overrideWith(() => FakeLedger(ledger)),
+          ledgerProvider.overrideWith(() => FakeLedger(data ?? ledger)),
           txDetailProvider.overrideWith((ref, id) async => detail),
           transactionsRepoProvider.overrideWithValue(repo),
+          if (recurring != null) recurringRepoProvider.overrideWithValue(recurring),
         ],
         child: MaterialApp.router(
           theme: buildTheme(Brightness.light),
@@ -459,23 +532,116 @@ void detailPageTests() {
     final repo = DetailRepo();
     await pumpDetail(tester, tx(), repo);
 
+    await tester.tap(find.byKey(const ValueKey('tx-section-type')));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('收入'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('保存修改'));
+    await tester.tap(find.byKey(const ValueKey('tx-submit')));
     await tester.pumpAndSettle();
 
     expect(repo.lastPatch, isNotNull);
     expect(repo.lastPatch!['type'], Transaction.typeIncome);
+    expect(repo.lastPatch!['followDuplicate'], isTrue, reason: '开着这一页的工夫它要是并进了别的一笔，改留下的那笔');
     // 留着 c1（餐饮）就是一笔挂着支出类别的收入 —— 服务端不拦，是脏数据。
     expect(repo.lastPatch!.containsKey('categoryId'), isTrue);
     expect(repo.lastPatch!['categoryId'], isNull);
+  });
+
+  group('改成转账', () {
+    final submit = find.byKey(const ValueKey('tx-submit'));
+    Finder label(String text) => find.descendant(of: submit, matching: find.text(text));
+    Future<void> tap(WidgetTester tester, Finder finder) async {
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> chooseType(WidgetTester tester, String name) async {
+      if (find.byType(SegmentedButton<String>).evaluate().isEmpty) {
+        await tap(tester, find.byKey(const ValueKey('tx-section-type')));
+      }
+      await tap(tester, find.descendant(of: find.byType(SegmentedButton<String>), matching: find.text(name)));
+    }
+
+    testWidgets('疑似转账的支出：按钮直说「记成支出」，点了带着类型去存，不走 confirm', (tester) async {
+      final repo = DetailRepo();
+      await pumpDetail(tester, tx(status: 'pending', note: kTransferNote), repo, data: twoAccounts);
+
+      expect(label('记成支出'), findsOneWidget, reason: '写「确认」，人会当成「对，是转账」');
+      expect(find.textContaining('像是转账。还信用卡、充值、提现这类'), findsOneWidget);
+      expect(find.textContaining(kTransferNote), findsNothing, reason: '那是系统的标记，不是谁写的备注');
+      await tap(tester, submit);
+
+      expect(repo.confirmed, isEmpty);
+      expect(repo.lastPatch!['type'], Transaction.typeExpense);
+      expect(repo.lastPatch!['status'], 'confirmed');
+      expect(repo.lastPatch!['note'], '');
+    });
+
+    testWidgets('支出：账户是转出的那头，接着就挑转到哪；板块不留半对', (tester) async {
+      final repo = DetailRepo();
+      await pumpDetail(tester, tx(status: 'pending', note: kTransferNote), repo, data: twoAccounts);
+
+      await chooseType(tester, '转账・拨款');
+      expect(label('确认'), findsOneWidget);
+      await tap(tester, submit);
+      expect(find.text('账户只填了一边：两边都填，或者都留空'), findsOneWidget);
+      expect(repo.lastPatch, isNull);
+
+      await tap(tester, find.byKey(const ValueKey('to-account-a2')));
+      await tap(tester, submit);
+      final sent = repo.lastPatch!;
+      expect((sent['type'], sent['status']), (Transaction.typeTransfer, 'confirmed'));
+      expect((sent['accountId'], sent['toAccountId']), ('a1', 'a2'));
+      expect((sent['fundId'], sent['toFundId'], sent['categoryId']), (null, null, null));
+    });
+
+    testWidgets('收入：账户是转入的那头，接着就挑从哪来；钱不会走反', (tester) async {
+      final repo = DetailRepo();
+      await pumpDetail(tester, tx(type: Transaction.typeIncome, status: 'pending', note: kTransferNote), repo, data: twoAccounts);
+
+      expect(label('记成收入'), findsOneWidget);
+      await chooseType(tester, '转账・拨款');
+      await tap(tester, find.byKey(const ValueKey('account-a2')));
+      await tap(tester, submit);
+      expect((repo.lastPatch!['accountId'], repo.lastPatch!['toAccountId']), ('a2', 'a1'));
+    });
+
+    testWidgets('点错了改回支出：账户、板块、类别都还是原来的', (tester) async {
+      final repo = DetailRepo();
+      await pumpDetail(tester, tx(), repo, data: twoAccounts);
+
+      await chooseType(tester, '转账・拨款');
+      expect(submit, findsOneWidget);
+      await chooseType(tester, '支出');
+      expect(submit, findsNothing, reason: '和原来一样，没有要存的');
+    });
+
+    testWidgets('原来就是转账的，改成收入：留下进来的那头', (tester) async {
+      final repo = DetailRepo();
+      final moved = tx(type: Transaction.typeTransfer).copyWith(toAccountId: 'a2');
+      await pumpDetail(tester, moved, repo, data: twoAccounts);
+
+      await chooseType(tester, '收入');
+      await tap(tester, submit);
+      final sent = repo.lastPatch!;
+      expect((sent['type'], sent['accountId'], sent['toAccountId']), (Transaction.typeIncome, 'a2', null));
+      expect((sent['fundId'], sent['toFundId']), ('f1', null));
+    });
+
+    testWidgets('记重了的疑似转账：说「不是重复」也要说清记成什么', (tester) async {
+      final repo = DetailRepo();
+      await pumpDetail(tester, tx(status: 'duplicate', note: kTransferNote), repo, data: twoAccounts);
+      expect(label('不是重复，记成支出'), findsOneWidget);
+      await chooseType(tester, '转账・拨款');
+      expect(label('不是重复，照记'), findsOneWidget);
+    });
   });
 
   testWidgets('离线确认：详情页也说「已离线保存」', (tester) async {
     final repo = DetailRepo(offline: true);
     await pumpDetail(tester, tx(status: 'pending'), repo);
 
-    await tester.tap(find.text('确认这笔'));
+    await tester.tap(find.byKey(const ValueKey('tx-submit')));
     await tester.pumpAndSettle();
 
     expect(repo.confirmed, ['t1']);
@@ -486,24 +652,196 @@ void detailPageTests() {
     final repo = DetailRepo();
     await pumpDetail(tester, tx(status: 'pending'), repo);
 
-    await tester.tap(find.text('确认这笔'));
+    await tester.tap(find.byKey(const ValueKey('tx-submit')));
     await tester.pumpAndSettle();
 
     expect(find.text('已确认'), findsOneWidget);
   });
 
-  testWidgets('删除要二次确认，离线删除也说清楚', (tester) async {
+  testWidgets('删除立刻生效，后悔了点「撤销」找回来', (tester) async {
+    final repo = DetailRepo();
+    await pumpDetail(tester, tx(), repo);
+
+    await tester.tap(find.byTooltip('删除'));
+    await tester.pumpAndSettle();
+
+    expect(repo.deleted, ['t1'], reason: '不再先弹一个框问一遍');
+    expect(find.text('已删除 ¥35.50'), findsOneWidget);
+
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+    expect(repo.restored, ['t1']);
+    expect(find.text('已恢复 ¥35.50'), findsOneWidget);
+  });
+
+  testWidgets('余额是后来填准的：删旧账不动它，说一声', (tester) async {
+    await pumpDetail(tester, tx(), DetailRepo()..held = true);
+    await tester.tap(find.byTooltip('删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('已删除 ¥35.50，账户余额是后来填准的，没再动它'), findsOneWidget);
+  });
+
+  testWidgets('余额是后来填准的：改旧账也一样', (tester) async {
+    await pumpDetail(tester, tx(), DetailRepo()..held = true);
+    await tester.tap(find.byKey(const ValueKey('tx-section-type')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('收入'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('tx-submit')));
+    await tester.pumpAndSettle();
+    expect(find.text('已保存，账户余额是后来填准的，没再动它'), findsOneWidget);
+  });
+
+  testWidgets('离线删除说清楚：联网后才同步', (tester) async {
     final repo = DetailRepo(offline: true);
     await pumpDetail(tester, tx(), repo);
 
     await tester.tap(find.byTooltip('删除'));
     await tester.pumpAndSettle();
-    expect(find.text('删除这笔流水？'), findsOneWidget);
-
-    await tester.tap(find.widgetWithText(FilledButton, '删除'));
-    await tester.pumpAndSettle();
 
     expect(repo.deleted, ['t1']);
-    expect(find.text('已离线保存，联网后自动上传'), findsOneWidget);
+    expect(find.text('已删除 ¥35.50，联网后同步'), findsOneWidget);
   });
+
+  testWidgets('没动过就没有「保存」；动过才出现，改回去又收起来', (tester) async {
+    final repo = DetailRepo();
+    await pumpDetail(tester, tx(), repo);
+    final submit = find.byKey(const ValueKey('tx-submit'));
+    expect(submit, findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('tx-section-note')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, '巷口面馆'), '巷口面馆二店');
+    await tester.pumpAndSettle();
+    expect(submit, findsOneWidget);
+    expect(find.descendant(of: submit, matching: find.text('保存')), findsOneWidget);
+
+    await tester.enterText(find.widgetWithText(TextField, '巷口面馆二店'), '巷口面馆');
+    await tester.pumpAndSettle();
+    expect(submit, findsNothing);
+  });
+
+  testWidgets('待确认的改了类别：点一次「确认」，改动和确认一起存，并拿去教模型', (tester) async {
+    final repo = DetailRepo();
+    await pumpDetail(tester, tx(status: 'pending'), repo, data: twoCategories);
+
+    expect(find.byKey(const ValueKey('tx-submit')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('tx-section-category')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('category-c2')));
+    await tester.pumpAndSettle();
+    expect(find.text('保存'), findsNothing, reason: '一屏只有一个主按钮');
+    await tester.tap(find.byKey(const ValueKey('tx-submit')));
+    await tester.pumpAndSettle();
+
+    expect(repo.lastPatch!['categoryId'], 'c2');
+    expect(repo.lastPatch!['status'], 'confirmed');
+    expect(repo.confirmed, isEmpty, reason: '不用先保存再确认');
+    expect(find.text('已确认'), findsOneWidget);
+    expect(repo.learned, hasLength(1));
+    expect(repo.learned.single['categoryId'], 'c2');
+    expect(repo.learned.single['text'], '巷口面馆');
+    expect(repo.learned.single.containsKey('fundId'), isFalse, reason: '没动过的板块不教');
+  });
+
+  testWidgets('没改类别只点确认：不拿去教模型（模型自己猜的不能当成人说的）', (tester) async {
+    final repo = DetailRepo();
+    await pumpDetail(tester, tx(status: 'pending'), repo);
+
+    await tester.tap(find.byKey(const ValueKey('tx-submit')));
+    await tester.pumpAndSettle();
+
+    expect(repo.confirmed, ['t1']);
+    expect(repo.learned, isEmpty);
+  });
+
+  testWidgets('疑似重复的：主按钮是「不是重复，照记」', (tester) async {
+    final repo = DetailRepo();
+    await pumpDetail(tester, tx(status: 'duplicate'), repo);
+
+    expect(find.text('不是重复，照记'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('tx-submit')));
+    await tester.pumpAndSettle();
+
+    expect(repo.lastPatch?['status'], 'confirmed');
+    expect(repo.confirmed, isEmpty, reason: '确认接口说的是留下的那笔，不是这一条');
+    expect(repo.lastPatch!.containsKey('followDuplicate'), isFalse);
+  });
+
+  testWidgets('选了「重复」：保存时顺手建一条周期账单，那笔算第一期', (tester) async {
+    final repo = DetailRepo();
+    final recurring = FakeRecurringRepo();
+    await pumpDetail(tester, tx(), repo, recurring: recurring);
+
+    await tester.tap(find.byKey(const ValueKey('tx-section-repeat')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('repeat-month')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('tx-submit')));
+    await tester.pumpAndSettle();
+
+    expect(recurring.createdFrom, [('t1', Recurring.month)]);
+    expect(find.text('已保存，以后每月 12 号自动记一笔'), findsOneWidget);
+  });
+
+  testWidgets('有没保存的改动就离开：先问一声', (tester) async {
+    final repo = DetailRepo();
+    await pumpDetail(tester, tx(), repo);
+    await tester.tap(find.byKey(const ValueKey('tx-section-note')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, '巷口面馆'), '别的店');
+    await tester.pumpAndSettle();
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('改动还没保存'), findsOneWidget);
+    await tester.tap(find.text('接着改'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(TextField, '别的店'), findsOneWidget);
+  });
+}
+
+/// 两个支出类别：测「改类别」用。
+final LedgerData twoAccounts = LedgerData(
+  funds: ledger.funds,
+  categories: ledger.categories,
+  accounts: [...ledger.accounts, const Account(id: 'a2', name: '招行', kind: 'bank')],
+);
+
+final LedgerData twoCategories = LedgerData(
+  funds: ledger.funds,
+  categories: const [
+    Category(id: 'c1', name: '餐饮', icon: 'restaurant'),
+    Category(id: 'c2', name: '交通', icon: 'directions_bus'),
+  ],
+  accounts: ledger.accounts,
+);
+
+/// 记下「从哪笔流水、按什么周期」建的规则。
+class FakeRecurringRepo implements RecurringRepo {
+  final List<(String, String?)> createdFrom = [];
+
+  @override
+  Future<Recurring> createFrom(
+    String transactionId, {
+    String? name,
+    String? period,
+    bool? amountVaries,
+    String? nextOn,
+    String? endOn,
+  }) async {
+    createdFrom.add((transactionId, period));
+    return Recurring(
+      id: 'r1',
+      name: '巷口面馆',
+      amountCents: 3550,
+      accountId: 'a1',
+      fundId: 'f1',
+      period: period ?? Recurring.month,
+      nextOn: '2026-10-12',
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

@@ -18,6 +18,7 @@ class Asset {
     this.note,
     this.memberId,
     this.transactionId,
+    this.alreadyRecorded = false,
     this.saleTransactionId,
     this.sortOrder = 0,
     this.archived = false,
@@ -30,6 +31,9 @@ class Asset {
     this.netWorth = netWorthAuto,
     this.origin = const {},
   });
+
+  /// 仅本次响应：「同时记一笔」认的是付款时就在账上的那笔，没有再记一遍。
+  final bool alreadyRecorded;
 
   /// 顺序同服务端 `lib/valuation.js` 的 CATEGORY_DEFAULTS，也是表单里类别 chip 的顺序。
   /// 加类别四处一起改：服务端估值表、这里、`asset_widgets.dart` 的图标、`asset_valuation.dart` 的默认表。
@@ -159,6 +163,7 @@ class Asset {
     note: jsonStringOrNull(json['note']),
     memberId: jsonStringOrNull(json['memberId']),
     transactionId: jsonStringOrNull(json['transactionId']),
+    alreadyRecorded: jsonBool(json['alreadyRecorded']),
     saleTransactionId: jsonStringOrNull(json['saleTransactionId']),
     sortOrder: jsonInt(json['sortOrder']),
     archived: jsonBool(json['archived']),

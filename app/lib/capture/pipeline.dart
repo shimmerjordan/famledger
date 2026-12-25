@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'accuracy_stats.dart';
 import 'capture_types.dart';
 import 'classifier.dart';
+import 'merchant_memory.dart';
 import 'naive_bayes.dart';
 import 'parser.dart';
 import 'quick_reply.dart';
@@ -25,12 +26,24 @@ enum CaptureDecision { recorded, pending, duplicate, ignored }
 
 /// 创建流水的结果。
 class CaptureApiResult {
-  const CaptureApiResult({this.id, this.duplicate = false});
+  const CaptureApiResult({
+    this.id,
+    this.duplicate = false,
+    this.status,
+    this.categoryId,
+    this.fundId,
+  });
 
   final String? id;
 
   /// 服务端判定这是重复流水。
   final bool duplicate;
+
+  /// 服务端最后存成的样子。它替下周期账单自动记的那笔时，类别、板块、是否确认都跟着那笔走，
+  /// 可能和发出去的不一样；通知要照这份说。
+  final String? status;
+  final String? categoryId;
+  final String? fundId;
 }
 
 /// 服务端明确拒绝（HTTP 4xx/5xx）。网络层的超时/断网请照常抛 IO 异常，
@@ -340,6 +353,7 @@ class CapturePipeline {
     List<CaptureRule> rules = const <CaptureRule>[],
     String? defaultFundId,
     String? defaultAccountId,
+    MerchantMemory? memory,
     NotificationParser parser = const NotificationParser(),
     QuickReplyInterpreter quickReply = const QuickReplyInterpreter(),
     DateTime Function()? now,
@@ -374,6 +388,7 @@ class CapturePipeline {
         accounts: accounts,
         defaultFundId: defaultFundId,
         defaultAccountId: defaultAccountId,
+        memory: memory,
       ),
       config: config,
       parser: parser,
@@ -404,7 +419,7 @@ class CapturePipeline {
       return CaptureOutcome(
         decision: CaptureDecision.duplicate,
         title: '${_sourceName(payment.sourceApp)} '
-            '${_signed(_typeOf(payment, rawText), payment.amountCents!)} · 重复通知',
+            '${_signed(payment.type, payment.amountCents!)} · 重复通知',
         body: '${config.dedupeWindow.inMinutes} 分钟内已记过这笔，已忽略',
       );
     }
@@ -415,7 +430,9 @@ class CapturePipeline {
       memberId: config.memberId,
     );
     var result = classifier.classify(input);
-    if (result.confidence < config.threshold) {
+    final suspectedTransfer = payment.direction == PayDirection.transfer;
+    // 疑似转账要人来选转到哪，AI 帮不上忙，不花这次 token。
+    if (!suspectedTransfer && result.confidence < config.threshold) {
       switch (config.aiTrigger) {
         case AiTrigger.off:
           break;
@@ -437,20 +454,21 @@ class CapturePipeline {
     final captureId = _newId();
     // 转账永远不自动入账：服务端要求 transfer 必须成对（账户→账户 或
     // 基金→基金），通知里只看得到单边，硬发只会吃 400 invalid_transfer。
-    final suspectedTransfer = payment.direction == PayDirection.transfer;
+    // 门槛能调到多低都一样：当成支出入了账，还信用卡就把消费又算了一遍。
     final confidence = suspectedTransfer
         ? math.min(result.confidence, kTransferConfidenceCap)
         : result.confidence;
     // AI 的判断默认不能自己拍板：除非显式开了「AI 结果可以自动入账」，
     // 不管这次置信度多高，都要停在待确认等人点头。
     final aiForcedPending = result.reason == 'ai' && !config.aiAutoConfirm;
-    final confirmed = !aiForcedPending && confidence >= config.threshold;
+    final confirmed = !suspectedTransfer && !aiForcedPending && confidence >= config.threshold;
     final draft = CaptureDraft(
       clientId: captureId,
-      type: _typeOf(payment, rawText),
+      type: payment.type,
       amountCents: payment.amountCents!,
       occurredAt: payment.occurredAt,
       accountId: result.accountId,
+      accountGuessed: result.accountGuessed,
       fundId: result.fundId,
       categoryId: result.categoryId,
       memberId: config.memberId,
@@ -513,21 +531,38 @@ class CapturePipeline {
       );
     }
 
-    record = record.copyWith(
-      transactionId: apiResult?.id,
-      synced: apiResult != null,
-    );
+    record = apiResult == null ? record : _saved(record, apiResult);
     await store.saveCapture(record);
 
     return CaptureOutcome(
       decision: record.decision,
-      draft: draft,
+      draft: record.draft,
       captureId: captureId,
-      title: _title(draft),
-      body: _body(draft,
-          pending: !confirmed, extra: suspectedTransfer ? '疑似转账' : null),
+      title: _title(record.draft),
+      body: _body(record.draft,
+          pending: record.decision == CaptureDecision.pending,
+          extra: suspectedTransfer ? '疑似转账' : null),
       offline: apiResult == null,
       transactionId: record.transactionId,
+    );
+  }
+
+  /// 服务端收下了：记下流水 id，类别、板块、是否确认以服务端存的那份为准。
+  static CaptureRecord _saved(CaptureRecord record, CaptureApiResult result) {
+    final draft = result.status == null
+        ? record.draft
+        : record.draft.copyWith(
+            status: result.status,
+            categoryId: result.categoryId,
+            fundId: result.fundId,
+          );
+    return record.copyWith(
+      decision: draft.status == 'confirmed'
+          ? CaptureDecision.recorded
+          : CaptureDecision.pending,
+      draft: draft,
+      transactionId: result.id,
+      synced: true,
     );
   }
 
@@ -537,17 +572,17 @@ class CapturePipeline {
     final record = await store.loadCapture(captureId);
     if (record == null) return null;
     final draft = record.draft;
-    CaptureOutcome outcome({required bool offline, String? transactionId}) =>
+    CaptureOutcome outcome(CaptureRecord r, {required bool offline}) =>
         CaptureOutcome(
-          decision: record.decision,
-          draft: draft,
+          decision: r.decision,
+          draft: r.draft,
           captureId: captureId,
-          title: _title(draft),
-          body: _body(draft,
-              pending: record.decision == CaptureDecision.pending,
-              extra: draft.note == kTransferNote ? '疑似转账' : null),
+          title: _title(r.draft),
+          body: _body(r.draft,
+              pending: r.decision == CaptureDecision.pending,
+              extra: r.draft.note == kTransferNote ? '疑似转账' : null),
           offline: offline,
-          transactionId: offline ? null : transactionId ?? record.transactionId,
+          transactionId: offline ? null : r.transactionId,
         );
     CaptureOutcome rejected(String message) => CaptureOutcome(
           decision: CaptureDecision.pending,
@@ -558,7 +593,7 @@ class CapturePipeline {
         );
 
     // Android 上后台的离线重放可能已经替它补上了。
-    if (record.synced) return outcome(offline: false);
+    if (record.synced) return outcome(record, offline: false);
     final syncError = record.syncError;
     if (syncError != null) return rejected(syncError);
 
@@ -566,7 +601,7 @@ class CapturePipeline {
     try {
       result = await api.createTransaction(draft.toJson());
     } on CaptureApiException catch (e) {
-      if (!e.isClientError) return outcome(offline: true);
+      if (!e.isClientError) return outcome(record, offline: true);
       await store.saveCapture(record.copyWith(
         decision: CaptureDecision.pending,
         draft: draft.copyWith(status: 'pending'),
@@ -574,7 +609,7 @@ class CapturePipeline {
       ));
       return rejected(e.message);
     } catch (_) {
-      return outcome(offline: true);
+      return outcome(record, offline: true);
     }
 
     if (result.duplicate) {
@@ -587,9 +622,9 @@ class CapturePipeline {
         body: '服务端已有同一笔，已忽略',
       );
     }
-    await store.saveCapture(
-        record.copyWith(transactionId: result.id, synced: true));
-    return outcome(offline: false, transactionId: result.id);
+    final saved = _saved(record, result);
+    await store.saveCapture(saved);
+    return outcome(saved, offline: false);
   }
 
 
@@ -598,6 +633,7 @@ class CapturePipeline {
   /// 调用方各自决定「出错了怎么办」——自动路径悄悄保留本地结果，
   /// 手动路径要给用户一句「AI 没回上来」。
   Future<Map<String, dynamic>?> _requestAiClassify({
+    required String type,
     required String rawText,
     required String merchant,
     required int? amountCents,
@@ -613,7 +649,7 @@ class CapturePipeline {
         'channel': channel,
         'categories': <Map<String, String>>[
           for (final c in classifier.categories)
-            <String, String>{'id': c.id, 'name': c.name},
+            if (c.fits(type)) <String, String>{'id': c.id, 'name': c.name},
         ],
         'funds': <Map<String, String>>[
           for (final f in classifier.funds)
@@ -630,6 +666,7 @@ class CapturePipeline {
     ClassifyResult local,
   ) async {
     final answer = await _requestAiClassify(
+      type: input.payment.type,
       rawText: input.rawText,
       merchant: input.payment.merchant,
       amountCents: input.payment.amountCents,
@@ -654,6 +691,7 @@ class CapturePipeline {
 
     final draft = record.draft;
     final answer = await _requestAiClassify(
+      type: draft.type,
       rawText: draft.rawText,
       merchant: draft.merchant,
       amountCents: draft.amountCents,
@@ -670,7 +708,8 @@ class CapturePipeline {
     final confidence = (answer['confidence'] as num?)?.toDouble() ?? 0.0;
     final categoryId = answer['categoryId'] as String? ?? draft.categoryId;
     final fundId = answer['fundId'] as String? ?? draft.fundId;
-    final confirmed = config.aiAutoConfirm && confidence >= config.threshold;
+    // AI 猜得再准，猜的也是类别，不是「这笔算不算花掉了」。
+    final confirmed = config.aiAutoConfirm && confidence >= config.threshold && draft.note != kTransferNote;
     final newDraft = draft.copyWith(
       categoryId: categoryId,
       fundId: fundId,
@@ -754,6 +793,7 @@ class CapturePipeline {
 
     final patch = quickReply.interpret(
       text,
+      type: record.draft.type,
       funds: classifier.funds,
       categories: classifier.categories,
     );
@@ -764,6 +804,8 @@ class CapturePipeline {
         draft: record.draft,
       );
     }
+    final undecided = record.draft.note == kTransferNote && patch.type == null && patch.categoryId == null;
+    if (patch.type == 'transfer' || undecided) return _mustChoose(record.draft);
 
     // 真的碰了类别或基金、且改成不一样的值才算「分类错了」；只改金额/备注/
     // 类型时没提类别基金，没证据说它错，宁可当一次隐性认可，不污染样本。
@@ -777,7 +819,9 @@ class CapturePipeline {
       categoryId: patch.categoryId,
       amountCents: patch.amountCents,
       type: patch.type,
-      note: patch.note,
+      // 只说了「收入」没说类别：原来那个支出的类别不能留着。
+      clearCategory: patch.type != null && classifier.isWrongSide(record.draft.categoryId, patch.type!),
+      note: patch.note ?? (record.draft.note == kTransferNote ? '' : null),
       status: 'confirmed',
       confidence: 1.0,
     );
@@ -824,6 +868,7 @@ class CapturePipeline {
   Future<CaptureActionResult> confirm(String captureId) async {
     final record = await store.loadCapture(captureId);
     if (record == null) return _notFound();
+    if (record.draft.note == kTransferNote) return _mustChoose(record.draft);
     await _recordAccuracy(record, hit: true);
 
     final draft = record.draft.copyWith(status: 'confirmed', confidence: 1.0);
@@ -931,6 +976,13 @@ class CapturePipeline {
   CaptureActionResult _notFound() =>
       const CaptureActionResult(title: '找不到这笔自动记账', body: '可能已被撤销或清理');
 
+  /// 转账要选从哪到哪，通知里选不了；「疑似转账」光说一句「对」，也不知道说的是哪样。一样都不改，请人点开选。
+  CaptureActionResult _mustChoose(CaptureDraft draft) => CaptureActionResult(
+        title: '还没改：转账要选从哪到哪',
+        body: '点击打开处理 · 真${draft.type == 'income' ? '收到' : '花掉'}了就回类别名',
+        draft: draft,
+      );
+
   /// 用户确认/纠正后的样本：本地模型 + 服务端共享模型都学一份。
   Future<void> _learn(CaptureRecord record) async {
     final categoryId = record.draft.categoryId;
@@ -999,28 +1051,6 @@ class CapturePipeline {
     }
     return null;
   }
-
-  /// 通知能看到的永远是单边，所以草稿只会是 expense / income。
-  ///
-  /// 方向识别不出来时按支出处理（占绝大多数）；识别成转账时按措辞落到
-  /// 更可能的那一边（还款/提现/取款/转出＝支出，转入/已被接收/到账＝收入），
-  /// 同时置信度被压到 [kTransferConfidenceCap] 以下，一定会进待确认。
-  static String _typeOf(ParsedPayment payment, String text) {
-    switch (payment.direction) {
-      case PayDirection.income:
-        return 'income';
-      case PayDirection.transfer:
-        if (_transferOutRe.hasMatch(text)) return 'expense';
-        if (_transferInRe.hasMatch(text)) return 'income';
-        return 'expense';
-      case PayDirection.expense:
-      case PayDirection.unknown:
-        return 'expense';
-    }
-  }
-
-  static final RegExp _transferOutRe = RegExp(r'还款|提现|取款|转出');
-  static final RegExp _transferInRe = RegExp(r'转入|已被接收|已被领取|到账|入账');
 
   static String _signed(String type, int amountCents) => switch (type) {
         'income' => '+¥${formatYuan(amountCents)}',

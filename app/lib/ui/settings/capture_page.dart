@@ -20,9 +20,9 @@ import '../widgets/widgets.dart';
 import 'capture_apps_sheet.dart';
 import 'capture_widgets.dart';
 
-/// 自动记账：权限状态、允许的应用、识别参数、测试解析、最近捕获。
+/// 自动记账：在不在记、看哪些应用、按什么规则记；装好之后不动的参数都在「高级」里，最后是最近捕获。
 ///
-/// Android 之外只剩识别参数与测试解析（iOS 走分享/快捷指令，网页版没有自动记账）。
+/// Android 之外没有通知可读，只剩规则和「高级」（iOS 另有分享/快捷指令的入口）。
 class CapturePage extends ConsumerStatefulWidget {
   const CapturePage({super.key});
 
@@ -30,7 +30,7 @@ class CapturePage extends ConsumerStatefulWidget {
   ConsumerState<CapturePage> createState() => _CapturePageState();
 }
 
-/// 「测试解析」可选的来源。
+/// 「试一条通知」可选的来源。
 class _DrySource {
   const _DrySource(this.label, this.package, this.title);
 
@@ -83,11 +83,16 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
     if (state == AppLifecycleState.resumed) _refreshStatus();
   }
 
-  void _refreshStatus() {
+  Future<void> _refreshStatus() async {
     ref.invalidate(listenerEnabledProvider);
     ref.invalidate(notificationPermissionProvider);
     ref.invalidate(allowedPackagesProvider);
     ref.invalidate(recentCapturesProvider);
+    try {
+      await ref.read(recentCapturesProvider.future);
+    } catch (_) {
+      // 取不到的原因，「最近捕获」那一段会说。
+    }
   }
 
   void _toast(String message) {
@@ -150,6 +155,7 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
         ledger: ledger,
         settings: settings,
         memberId: memberId,
+        memory: ref.read(merchantMemoryProvider).valueOrNull,
         modelSource: store,
       );
       if (mounted) setState(() => _dryResult = result);
@@ -206,64 +212,382 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
   Widget build(BuildContext context) {
     final platform = ref.watch(capturePlatformProvider);
     final supported = platform.isSupported;
-    final isAdmin = ref.watch(sessionProvider)?.me.isAdmin ?? false;
+    final ios = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
+    final list = ReadableListView(
+      maxWidth: 720,
+      padding: const EdgeInsets.only(top: 8, bottom: 32),
+      physics: const AlwaysScrollableScrollPhysics(),
+      children: [
+        if (supported) ...[
+          ..._status(platform),
+          _allowedRow(),
+          _rulesRow(),
+          ?_miuiRow(platform),
+        ] else ...[
+          CapturePlatformNotice(isWeb: kIsWeb),
+          if (ios) ...[
+            const SizedBox(height: LedgerLayout.groupGap),
+            _iosImportSection(),
+            const SizedBox(height: LedgerLayout.groupGap),
+          ],
+          _rulesRow(),
+        ],
+        _advanced(supported),
+        if (supported) ...[
+          const SizedBox(height: LedgerLayout.groupGap),
+          _recentSection(),
+        ],
+      ],
+    );
+    return Scaffold(
+      appBar: AppBar(title: const Text('自动记账')),
+      body: supported ? RefreshIndicator(onRefresh: _refreshStatus, child: list) : list,
+    );
+  }
+
+  /// 在不在记：正常就一行；哪儿没开就只说哪儿，右边直接给按钮。
+  List<Widget> _status(CapturePlatform platform) {
+    final enabled = ref.watch(listenerEnabledProvider);
+    final nothingAllowed = ref.watch(allowedPackagesProvider).valueOrNull?.isEmpty ?? false;
+    final permission = ref.watch(notificationPermissionProvider).valueOrNull;
+    return [
+      if (enabled.isLoading && !enabled.hasValue)
+        const CaptureStatusTile(title: '自动记账', subtitle: '正在检查…', ok: false, pending: true)
+      else if (!(enabled.valueOrNull ?? false))
+        CaptureStatusTile(
+          title: '自动记账还没开',
+          subtitle: '在系统里打开「通知使用权」，家账才读得到支付通知',
+          ok: false,
+          actionLabel: '去开启',
+          onAction: platform.openListenerSettings,
+        )
+      else if (nothingAllowed)
+        CaptureStatusTile(
+          title: '还没选应用',
+          subtitle: '一个应用都没允许，什么通知都不会看',
+          ok: false,
+          actionLabel: '去选',
+          onAction: () => _editAllowed(const []),
+        )
+      else
+        const CaptureStatusTile(
+          title: '正在自动记账',
+          subtitle: '支付通知一到就记下来，拿不准的进「待确认」',
+          ok: true,
+        ),
+      if (permission == NotificationPermission.denied)
+        CaptureStatusTile(
+          title: '通知权限没开',
+          subtitle: '看不到记账结果，也没有「正确 / 修改」按钮',
+          ok: false,
+          actionLabel: '允许',
+          onAction: platform.requestNotificationPermission,
+        ),
+    ];
+  }
+
+  Widget _allowedRow() {
+    final allowed = ref.watch(allowedPackagesProvider).valueOrNull;
+    final apps = ref.watch(installedAppsProvider).valueOrNull ?? const <InstalledApp>[];
+    return _EntryRow(
+      key: const ValueKey('capture-apps'),
+      icon: Icons.apps_outlined,
+      title: '允许的应用',
+      detail: allowed == null ? '正在读取…' : allowedSummary(allowed, {for (final a in apps) a.package: a.label}),
+      // 名单没取到就别让点：拿空名单打开，一保存就把原来的全清了。
+      onTap: allowed == null ? null : () => _editAllowed(allowed),
+    );
+  }
+
+  Widget _rulesRow() {
+    final count = ref.watch(ledgerProvider).valueOrNull?.rules.length ?? 0;
+    return _EntryRow(
+      key: const ValueKey('capture-rules'),
+      icon: Icons.rule_outlined,
+      title: '识别规则',
+      detail: count == 0 ? '指定某个商户固定归到哪个类别、板块' : '$count 条，比自动识别优先',
+      onTap: () => context.push('/settings/rules'),
+    );
+  }
+
+  Widget? _miuiRow(CapturePlatform platform) {
+    final device = ref.watch(deviceInfoProvider).valueOrNull;
+    if (device == null || !device.isMiui) return null;
+    return _EntryRow(
+      icon: Icons.battery_saver_outlined,
+      title: '后台保活（MIUI）',
+      detail: '允许「自启动」，省电策略选「无限制」，否则系统会悄悄停掉监听',
+      onTap: () async {
+        final opened = await platform.openAutoStartSettings();
+        if (opened == 'app_details') _toast('没找到 MIUI 的自启动页，已打开应用详情');
+      },
+    );
+  }
+
+  /// 装好之后基本不动的参数，折成一行；摘要就是现在的设置。
+  Widget _advanced(bool supported) {
+    final theme = Theme.of(context);
     final settings = ref.watch(settingsProvider);
     final ledger = ref.watch(ledgerProvider).valueOrNull;
+    final isAdmin = ref.watch(sessionProvider)?.me.isAdmin ?? false;
+    final capture = settings.valueOrNull?.capture ?? const CaptureSettings();
+    final threshold = _threshold ?? capture.autoConfirmThreshold.clamp(0.5, 0.95);
+    final canEdit = isAdmin && !_savingSettings;
+    final funds = ledger?.activeFunds ?? const <Fund>[];
+    final accounts = ledger?.activeAccounts ?? const <Account>[];
+    // 一个能用的渠道时没得选；一个都没有时那一行是「先配一个」。
+    final channels = usableAiProviders(ref);
+    final error = _settingsError;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('自动记账'),
-        actions: [
-          if (supported)
-            IconButton(
-              tooltip: '重新检查',
-              icon: const Icon(Icons.refresh),
-              onPressed: _refreshStatus,
+    return MoreSection(
+      key: const ValueKey('capture-advanced'),
+      icon: Icons.tune,
+      title: '高级',
+      summary: settings.hasValue
+          ? '可信度 ${(threshold * 100).round()}% 以上直接入账、AI 兜底${_aiTriggerLabels[capture.aiTrigger] ?? '关闭'}'
+          : '直接入账的可信度、默认板块和账户、AI 兜底',
+      children: [
+        if (!isAdmin) _note('只有管理员能改识别设置。', theme.textTheme.bodySmall),
+        if (error != null)
+          _note(error, theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.error)),
+        ListTile(
+          title: const Text('可信度多高才直接入账'),
+          subtitle: const Text('不到这个数的先进「待确认」'),
+          trailing: Text('${(threshold * 100).round()}%', style: theme.textTheme.titleMedium),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
+          child: Slider(
+            value: threshold,
+            min: 0.5,
+            max: 0.95,
+            divisions: 9,
+            label: '${(threshold * 100).round()}%',
+            onChanged: canEdit ? (v) => setState(() => _threshold = v) : null,
+            onChangeEnd: canEdit
+                ? (v) => _patchCapture({'autoConfirmThreshold': double.parse(v.toStringAsFixed(2))})
+                : null,
+          ),
+        ),
+        _SelectRow(
+          title: '默认板块',
+          detail: '拿不准归哪个板块时用它',
+          value: funds.any((f) => f.id == capture.defaultFundId) ? capture.defaultFundId : null,
+          options: [(null, '自动'), for (final f in funds) (f.id, f.name)],
+          onChanged: canEdit ? (v) => _patchCapture({'defaultFundId': v}) : null,
+        ),
+        _SelectRow(
+          title: '默认账户',
+          detail: '看不出是哪个账户时用它；没登记过的卡除外',
+          value: accounts.any((a) => a.id == capture.defaultAccountId) ? capture.defaultAccountId : null,
+          options: [(null, '不指定'), for (final a in accounts) (a.id, a.name)],
+          onChanged: canEdit ? (v) => _patchCapture({'defaultAccountId': v}) : null,
+        ),
+        _SelectRow(
+          key: const ValueKey('capture-ai-trigger'),
+          title: 'AI 兜底',
+          detail: switch (capture.aiTrigger) {
+            'manual' => '拿不准时只提示；在通知「修改…」里回「AI」或「再想想」才调用',
+            'auto' => '拿不准就问一次 AI；本地识别最近够准时自动跳过',
+            _ => '只用规则和本机的识别，不调用 AI',
+          },
+          value: capture.aiTrigger,
+          options: [for (final e in _aiTriggerLabels.entries) (e.key, e.value)],
+          onChanged: canEdit ? (v) => _patchCapture({'aiTrigger': v}) : null,
+        ),
+        if (capture.aiTrigger != 'off') ...[
+          SwitchListTile(
+            title: const Text('AI 结果可以自动入账'),
+            subtitle: const Text('关着时，AI 判断的一律先进「待确认」'),
+            value: capture.aiAutoConfirm,
+            onChanged: canEdit ? (v) => _patchCapture({'aiAutoConfirm': v}) : null,
+          ),
+          if (channels != null && channels.length != 1)
+            // AiProviderChip 里是 Flexible + Row，塞进 ListTile.trailing 会让 ListTile 去问它的固有宽度、
+            // 算出 infinity 触发断言，只能让它当 Row 里的 Flexible。
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding, vertical: 4),
+              child: Row(
+                children: [
+                  const Expanded(child: Text('用哪个 AI 渠道')),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: IgnorePointer(
+                      ignoring: !canEdit,
+                      child: AiProviderChip(
+                        providerId: capture.aiProviderId,
+                        onChanged: (id) => _patchCapture({'aiProviderId': id}),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
         ],
-      ),
-      body: ReadableListView(
-        maxWidth: 720,
-        padding: const EdgeInsets.only(bottom: 32),
-        children: [
-          if (!supported) ...[
-            CapturePlatformNotice(isWeb: kIsWeb),
-            if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) ...[
-              const SizedBox(height: LedgerLayout.groupGap),
-              _iosImportSection(),
-            ],
-            const SizedBox(height: LedgerLayout.groupGap),
-          ] else ...[
-            const SectionHeader('权限'),
-            _listenerTile(platform),
-            _notificationTile(platform),
-            _miuiTile(platform),
-            const SizedBox(height: LedgerLayout.groupGap),
-            _allowedSection(),
-            const SizedBox(height: LedgerLayout.groupGap),
-          ],
-          const SectionHeader('识别'),
-          _recognitionSection(settings, ledger, isAdmin),
-          const SizedBox(height: LedgerLayout.groupGap),
-          const SectionHeader('测试解析'),
-          _dryRunSection(ledger),
-          if (supported) ...[
-            const SizedBox(height: LedgerLayout.groupGap),
-            _recentSection(),
-            if (kDebugMode) ...[
-              const SizedBox(height: LedgerLayout.groupGap),
-              const SectionHeader('调试'),
-              ListTile(
-                leading: const Icon(Icons.bug_report_outlined),
-                title: const Text('发送测试通知'),
-                subtitle: const Text('从本机发一条假的支付宝支出通知，走一遍完整管线'),
-                trailing: const Icon(Icons.chevron_right, size: 20),
-                onTap: _sendTestNotification,
+        ?_accuracyPanel(),
+        ..._dryRunSection(ledger),
+        if (supported && kDebugMode)
+          ListTile(
+            title: const Text('发送测试通知'),
+            subtitle: const Text('只在调试构建里有：从本机发一条假的支付宝支出通知，走一遍完整管线'),
+            trailing: const Icon(Icons.chevron_right, size: 20),
+            onTap: _sendTestNotification,
+          ),
+      ],
+    );
+  }
+
+  static const Map<String, String> _aiTriggerLabels = {'off': '关闭', 'manual': '手动', 'auto': '自动'};
+
+  Widget _note(String text, TextStyle? style) => Padding(
+    padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 4, LedgerLayout.pagePadding, 4),
+    child: Text(text, style: style),
+  );
+
+  /// 「高级」里的小标题：上面空得比下面多，归下面那一段。
+  Widget _subhead(String text) => Padding(
+    padding: const EdgeInsets.fromLTRB(
+      LedgerLayout.pagePadding,
+      LedgerLayout.groupGap,
+      LedgerLayout.pagePadding,
+      LedgerLayout.itemGap,
+    ),
+    child: Text(text, style: Theme.of(context).textTheme.labelLarge),
+  );
+
+  /// 「最近这个来源准不准」的只读小面板；一条样本都没有的来源不显示，样本不够的照实说，
+  /// 免得拿一个「3 次 3 中」的数字唬人。
+  Widget? _accuracyPanel() {
+    final theme = Theme.of(context);
+    final stats = ref.watch(accuracyStatsProvider).valueOrNull;
+    if (stats == null) return null;
+    const rows = [
+      ('本地规则', AccuracySource.rule),
+      ('商户记忆', AccuracySource.memory),
+      ('本地模型', AccuracySource.nb),
+      ('AI 兜底', AccuracySource.ai),
+    ];
+    final visible = [
+      for (final row in rows)
+        if (stats.sampleCountOf(row.$2) > 0) row,
+    ];
+    if (visible.isEmpty) return null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _subhead('最近识别情况'),
+        for (final row in visible)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding, vertical: 2),
+            child: Row(
+              children: [
+                SizedBox(width: 72, child: Text(row.$1, style: theme.textTheme.bodySmall)),
+                Expanded(child: Text(_hitRateLabel(stats, row.$2), style: theme.textTheme.bodySmall)),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  String _hitRateLabel(AccuracyStats stats, AccuracySource source) {
+    final count = stats.sampleCountOf(source);
+    final rate = stats.hitRateOf(source);
+    if (rate == null) return '样本还不够（$count/${AccuracyStats.minSamples}）';
+    return '${(rate * 100).round()}% 准 · 最近 $count 次';
+  }
+
+  /// 粘一条通知看会记成什么样：改完规则、阈值拿它试，不用真去花一笔钱。
+  List<Widget> _dryRunSection(LedgerData? ledger) {
+    final result = _dryResult;
+    return [
+      _subhead('试一条通知'),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            DropdownButtonFormField<_DrySource>(
+              value: _drySource,
+              decoration: const InputDecoration(labelText: '来源'),
+              items: [
+                for (final s in _DrySource.all) DropdownMenuItem(value: s, child: Text(s.label)),
+              ],
+              onChanged: (v) => setState(() => _drySource = v ?? _drySource),
+            ),
+            const SizedBox(height: LedgerLayout.itemGap),
+            TextField(
+              controller: _dryText,
+              minLines: 2,
+              maxLines: 5,
+              decoration: const InputDecoration(
+                labelText: '通知正文',
+                hintText: '粘贴一条支付通知，比如：你有一笔35.00元的支出，来自美团',
               ),
-            ],
+            ),
+            const SizedBox(height: LedgerLayout.itemGap),
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.tonal(
+                onPressed: _dryBusy ? null : _runDryRun,
+                child: const Text('看看会怎么记'),
+              ),
+            ),
           ],
-        ],
+        ),
       ),
+      if (result != null) ...[
+        const SizedBox(height: LedgerLayout.itemGap),
+        DryRunResultPanel(result: result, ledger: ledger),
+      ],
+      const SizedBox(height: LedgerLayout.itemGap),
+    ];
+  }
+
+  Widget _recentSection() {
+    final recent = ref.watch(recentCapturesProvider);
+    final apps = ref.watch(installedAppsProvider).valueOrNull ?? const <InstalledApp>[];
+    final labels = {for (final a in apps) a.package: a.label};
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SectionHeader(
+          '最近捕获',
+          actionLabel: (recent.valueOrNull?.isNotEmpty ?? false) ? '清空' : null,
+          onAction: () async {
+            final store = await ref.read(captureStoreProvider.future);
+            await store.clearRecent();
+            ref.invalidate(recentCapturesProvider);
+          },
+        ),
+        AsyncValueView(
+          value: recent,
+          loading: const SkeletonList(rows: 3),
+          onRetry: () => ref.invalidate(recentCapturesProvider),
+          data: (entries) {
+            if (entries.isEmpty) {
+              return const EmptyState(
+                compact: true,
+                title: '还没有捕获记录',
+                message: '支付通知一到，记成了什么会列在这里。',
+              );
+            }
+            return Column(
+              children: [
+                for (final e in entries)
+                  CaptureRecentTile(
+                    entry: e,
+                    appLabel: appLabelFor(e.package, labels),
+                    onTap: e.transactionId == null
+                        ? null
+                        : () => context.push('/transactions/${e.transactionId}'),
+                  ),
+              ],
+            );
+          },
+        ),
+      ],
     );
   }
 
@@ -341,398 +665,53 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
       ],
     );
   }
+}
 
-  Widget _listenerTile(CapturePlatform platform) {
-    final enabled = ref.watch(listenerEnabledProvider);
-    final ok = enabled.valueOrNull ?? false;
-    return CaptureStatusTile(
-      title: '通知使用权',
-      pending: enabled.isLoading && !enabled.hasValue,
-      ok: ok,
-      subtitle: ok ? '已开启 · 家账会读取下面允许的应用发出的通知' : '未开启 · 系统还不允许家账读取支付通知',
-      actionLabel: '去开启',
-      onAction: platform.openListenerSettings,
-    );
-  }
+/// 「标题 + 一行说明 + ›」的入口行。
+class _EntryRow extends StatelessWidget {
+  const _EntryRow({super.key, required this.icon, required this.title, required this.detail, required this.onTap});
 
-  Widget _notificationTile(CapturePlatform platform) {
-    final permission = ref.watch(notificationPermissionProvider).valueOrNull;
-    if (permission == null || permission == NotificationPermission.notRequired) {
-      return const SizedBox.shrink();
-    }
-    final ok = permission == NotificationPermission.granted;
-    return CaptureStatusTile(
-      title: '通知权限',
-      ok: ok,
-      subtitle: ok ? '已允许 · 记账结果会以通知形式出现' : '未允许 · 看不到记账结果和「正确 / 修改」按钮',
-      actionLabel: '允许',
-      onAction: platform.requestNotificationPermission,
-    );
-  }
+  final IconData icon;
+  final String title;
+  final String detail;
+  final VoidCallback? onTap;
 
-  Widget _miuiTile(CapturePlatform platform) {
-    final device = ref.watch(deviceInfoProvider).valueOrNull;
-    if (device == null || !device.isMiui) return const SizedBox.shrink();
-    return ListTile(
-      leading: const Icon(Icons.battery_saver_outlined),
-      title: const Text('后台保活（MIUI）'),
-      subtitle: const Text('允许「自启动」，省电策略选「无限制」，否则系统会悄悄停掉监听'),
-      trailing: FilledButton.tonal(
-        onPressed: () async {
-          final opened = await platform.openAutoStartSettings();
-          if (opened == 'app_details') _toast('没找到 MIUI 的自启动页，已打开应用详情');
-        },
-        child: const Text('去设置'),
-      ),
-    );
-  }
+  @override
+  Widget build(BuildContext context) => ListTile(
+    leading: Icon(icon),
+    title: Text(title),
+    subtitle: Text(detail),
+    trailing: const Icon(Icons.chevron_right, size: 20),
+    onTap: onTap,
+  );
+}
 
-  Widget _allowedSection() {
-    final allowed = ref.watch(allowedPackagesProvider).valueOrNull ?? const <String>[];
-    final apps = ref.watch(installedAppsProvider).valueOrNull ?? const <InstalledApp>[];
-    final labels = {for (final a in apps) a.package: a.label};
-    // 装了的排前面，其余按名字；没装的淡一点，免得一排「招商银行 / 建设银行…」看着像都在用。
-    final sorted = [...allowed]..sort((a, b) {
-      final ia = labels.containsKey(a) ? 0 : 1;
-      final ib = labels.containsKey(b) ? 0 : 1;
-      if (ia != ib) return ia - ib;
-      return appLabelFor(a, labels).compareTo(appLabelFor(b, labels));
-    });
-    final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SectionHeader(
-          '允许的应用',
-          actionLabel: '编辑',
-          onAction: () => _editAllowed(allowed),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-          child: allowed.isEmpty
-              ? Text('还没有允许任何应用，自动记账不会读取任何通知。', style: theme.textTheme.bodyMedium)
-              : Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final pkg in sorted)
-                      Chip(
-                        label: Text(
-                          appLabelFor(pkg, labels),
-                          style: labels.containsKey(pkg)
-                              ? null
-                              : TextStyle(color: theme.colorScheme.onSurfaceVariant),
-                        ),
-                        visualDensity: VisualDensity.compact,
-                      ),
-                  ],
-                ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 8, LedgerLayout.pagePadding, 0),
-          child: Text(
-            allowed.any((p) => !labels.containsKey(p))
-                ? '只有这些应用发出的通知会被读取；灰色的是这台手机上还没装的。'
-                : '只有这些应用发出的通知会被读取；其余一律不看。',
-            style: theme.textTheme.bodySmall,
-          ),
-        ),
-      ],
-    );
-  }
+/// 「高级」里的单选：说明在左，现在的值在右边直接换。
+class _SelectRow extends StatelessWidget {
+  const _SelectRow({
+    super.key,
+    required this.title,
+    required this.detail,
+    required this.value,
+    required this.options,
+    required this.onChanged,
+  });
 
-  Widget _recognitionSection(AsyncValue<Settings> settings, LedgerData? ledger, bool isAdmin) {
-    final theme = Theme.of(context);
-    final capture = settings.valueOrNull?.capture ?? const CaptureSettings();
-    final threshold = _threshold ?? capture.autoConfirmThreshold.clamp(0.5, 0.95);
-    final canEdit = isAdmin && !_savingSettings;
-    final funds = ledger?.activeFunds ?? const <Fund>[];
-    final accounts = ledger?.activeAccounts ?? const <Account>[];
-    final fundValue = funds.any((f) => f.id == capture.defaultFundId) ? capture.defaultFundId : null;
-    final accountValue =
-        accounts.any((a) => a.id == capture.defaultAccountId) ? capture.defaultAccountId : null;
-    final error = _settingsError;
+  final String title;
+  final String detail;
+  final String? value;
+  final List<(String?, String)> options;
+  final ValueChanged<String?>? onChanged;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        ListTile(
-          title: const Text('自动确认阈值'),
-          subtitle: const Text('置信度达到这个值就直接入账，否则进「待确认」'),
-          trailing: Text('${(threshold * 100).round()}%', style: theme.textTheme.titleMedium),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-          child: Slider(
-            value: threshold,
-            min: 0.5,
-            max: 0.95,
-            divisions: 9,
-            label: '${(threshold * 100).round()}%',
-            onChanged: canEdit ? (v) => setState(() => _threshold = v) : null,
-            onChangeEnd: canEdit
-                ? (v) => _patchCapture({'autoConfirmThreshold': double.parse(v.toStringAsFixed(2))})
-                : null,
-          ),
-        ),
-        ListTile(
-          title: const Text('默认板块'),
-          subtitle: const Text('模型拿不准归哪个板块时用它'),
-          trailing: DropdownButton<String?>(
-            value: fundValue,
-            hint: const Text('自动'),
-            underline: const SizedBox.shrink(),
-            items: [
-              const DropdownMenuItem<String?>(value: null, child: Text('自动')),
-              for (final f in funds) DropdownMenuItem<String?>(value: f.id, child: Text(f.name)),
-            ],
-            onChanged: canEdit ? (v) => _patchCapture({'defaultFundId': v}) : null,
-          ),
-        ),
-        ListTile(
-          title: const Text('默认账户'),
-          subtitle: const Text('卡尾号、包名都对不上时用它'),
-          trailing: DropdownButton<String?>(
-            value: accountValue,
-            hint: const Text('不指定'),
-            underline: const SizedBox.shrink(),
-            items: [
-              const DropdownMenuItem<String?>(value: null, child: Text('不指定')),
-              for (final a in accounts) DropdownMenuItem<String?>(value: a.id, child: Text(a.name)),
-            ],
-            onChanged: canEdit ? (v) => _patchCapture({'defaultAccountId': v}) : null,
-          ),
-        ),
-        ListTile(
-          title: const Text('AI 兜底怎么触发'),
-          subtitle: Text(_aiTriggerHint(capture.aiTrigger)),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: SegmentedButton<String>(
-              segments: const [
-                ButtonSegment(value: 'off', label: Text('关闭')),
-                ButtonSegment(value: 'manual', label: Text('手动')),
-                ButtonSegment(value: 'auto', label: Text('自动')),
-              ],
-              selected: {capture.aiTrigger},
-              onSelectionChanged: canEdit
-                  ? (selected) => _patchCapture({'aiTrigger': selected.first})
-                  : null,
-            ),
-          ),
-        ),
-        if (capture.aiTrigger != 'off') ...[
-          SwitchListTile(
-            title: const Text('AI 结果可以自动入账'),
-            subtitle: const Text('关闭时，AI 给出的判断不管置信度多高，都会停在待确认等你点头'),
-            value: capture.aiAutoConfirm,
-            onChanged: canEdit ? (v) => _patchCapture({'aiAutoConfirm': v}) : null,
-          ),
-          Padding(
-            // AiProviderChip 内部是 Flexible + Row，塞进 ListTile.trailing 会让
-            // ListTile 去问它的固有宽度、算出 infinity，直接触发「trailing 撑满
-            // 整行」的断言——只能像聊天/月报页那样，让它当 Row 里的 Flexible。
-            padding: const EdgeInsets.fromLTRB(
-              LedgerLayout.pagePadding,
-              8,
-              LedgerLayout.pagePadding,
-              8,
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('记账兜底用哪个渠道'),
-                      const SizedBox(height: 2),
-                      Text(
-                        '不选就跟聊天/月报一样用默认渠道；本机跑的 Ollama 也算一个渠道',
-                        style: theme.textTheme.bodySmall,
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: IgnorePointer(
-                    ignoring: !canEdit,
-                    child: AiProviderChip(
-                      providerId: capture.aiProviderId,
-                      onChanged: (id) => _patchCapture({'aiProviderId': id}),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-        _accuracyPanel(),
-        if (!isAdmin)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 4, LedgerLayout.pagePadding, 0),
-            child: Text('只有管理员能改识别设置。', style: theme.textTheme.bodySmall),
-          ),
-        if (error != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 4, LedgerLayout.pagePadding, 0),
-            child: Text(error, style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.error)),
-          ),
-      ],
-    );
-  }
-
-  String _aiTriggerHint(String trigger) => switch (trigger) {
-        'manual' => '置信度不够时只提示；在通知「修改…」里回「AI」或「再想想」才真的调用。',
-        'auto' => '置信度不够就自动调用；本地模型最近够准时会自动跳过，省一次调用。',
-        _ => '从不调用 AI 渠道，只用本地规则和模型。',
-      };
-
-  /// 「最近这个来源准不准」的只读小面板；样本还不够的来源不显示，免得
-  /// 拿一个「3 次 3 中」的数字唬人。
-  Widget _accuracyPanel() {
-    final theme = Theme.of(context);
-    final stats = ref.watch(accuracyStatsProvider).valueOrNull;
-    if (stats == null) return const SizedBox.shrink();
-    const rows = [
-      ('本地规则', AccuracySource.rule),
-      ('本地模型', AccuracySource.nb),
-      ('AI 兜底', AccuracySource.ai),
-    ];
-    final visible = [
-      for (final row in rows)
-        if (stats.sampleCountOf(row.$2) > 0) row,
-    ];
-    if (visible.isEmpty) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        LedgerLayout.pagePadding,
-        LedgerLayout.itemGap,
-        LedgerLayout.pagePadding,
-        0,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('最近识别情况', style: theme.textTheme.labelLarge),
-          const SizedBox(height: 4),
-          for (final row in visible)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 2),
-              child: Row(
-                children: [
-                  SizedBox(width: 72, child: Text(row.$1, style: theme.textTheme.bodySmall)),
-                  Expanded(
-                    child: Text(_hitRateLabel(stats, row.$2), style: theme.textTheme.bodySmall),
-                  ),
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  String _hitRateLabel(AccuracyStats stats, AccuracySource source) {
-    final count = stats.sampleCountOf(source);
-    final rate = stats.hitRateOf(source);
-    if (rate == null) return '样本还不够（$count/${AccuracyStats.minSamples}）';
-    return '${(rate * 100).round()}% 准 · 最近 $count 次';
-  }
-
-  Widget _dryRunSection(LedgerData? ledger) {
-    final result = _dryResult;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              DropdownButtonFormField<_DrySource>(
-                value: _drySource,
-                decoration: const InputDecoration(labelText: '来源'),
-                items: [
-                  for (final s in _DrySource.all) DropdownMenuItem(value: s, child: Text(s.label)),
-                ],
-                onChanged: (v) => setState(() => _drySource = v ?? _drySource),
-              ),
-              const SizedBox(height: LedgerLayout.itemGap),
-              TextField(
-                controller: _dryText,
-                minLines: 2,
-                maxLines: 5,
-                decoration: const InputDecoration(
-                  labelText: '通知正文',
-                  hintText: '粘贴一条支付通知，比如：你有一笔35.00元的支出，来自美团',
-                ),
-              ),
-              const SizedBox(height: LedgerLayout.itemGap),
-              Align(
-                alignment: Alignment.centerRight,
-                child: FilledButton.tonal(
-                  onPressed: _dryBusy ? null : _runDryRun,
-                  child: const Text('解析'),
-                ),
-              ),
-            ],
-          ),
-        ),
-        if (result != null) ...[
-          const SizedBox(height: LedgerLayout.itemGap),
-          DryRunResultPanel(result: result, ledger: ledger),
-        ],
-      ],
-    );
-  }
-
-  Widget _recentSection() {
-    final recent = ref.watch(recentCapturesProvider);
-    final apps = ref.watch(installedAppsProvider).valueOrNull ?? const <InstalledApp>[];
-    final labels = {for (final a in apps) a.package: a.label};
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SectionHeader(
-          '最近捕获',
-          actionLabel: (recent.valueOrNull?.isNotEmpty ?? false) ? '清空' : null,
-          onAction: () async {
-            final store = await ref.read(captureStoreProvider.future);
-            await store.clearRecent();
-            ref.invalidate(recentCapturesProvider);
-          },
-        ),
-        AsyncValueView(
-          value: recent,
-          loading: const SkeletonList(rows: 3),
-          onRetry: () => ref.invalidate(recentCapturesProvider),
-          data: (entries) {
-            if (entries.isEmpty) {
-              return const EmptyState(
-                compact: true,
-                title: '还没有捕获记录',
-                message: '开启通知使用权后，支付通知一到就会出现在这里。',
-              );
-            }
-            return Column(
-              children: [
-                for (final e in entries)
-                  CaptureRecentTile(
-                    entry: e,
-                    appLabel: appLabelFor(e.package, labels),
-                    onTap: e.transactionId == null
-                        ? null
-                        : () => context.push('/transactions/${e.transactionId}'),
-                  ),
-              ],
-            );
-          },
-        ),
-      ],
-    );
-  }
+  @override
+  Widget build(BuildContext context) => ListTile(
+    title: Text(title),
+    subtitle: Text(detail),
+    trailing: DropdownButton<String?>(
+      value: value,
+      underline: const SizedBox.shrink(),
+      items: [for (final (id, label) in options) DropdownMenuItem<String?>(value: id, child: Text(label))],
+      onChanged: onChanged,
+    ),
+  );
 }

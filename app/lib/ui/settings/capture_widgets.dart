@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
 import '../../capture/parser.dart';
-import '../../capture/pipeline.dart';
 import '../../capture/source_profiles.dart';
 import '../../core/dates.dart';
 import '../../core/money.dart';
@@ -235,6 +234,16 @@ String appLabelFor(String package, Map<String, String> installedLabels) =>
         ? SourceProfile.forPackage(package).displayName
         : package.split('.').last);
 
+/// 「只看支付宝、微信的通知」：默认名单里有一长串银行，只报这台手机上装了的；一个都没装才全报。
+String allowedSummary(List<String> allowed, Map<String, String> installedLabels) {
+  if (allowed.isEmpty) return '还没选，什么通知都不会看';
+  final here = allowed.where(installedLabels.containsKey).toList();
+  final names = [for (final pkg in here.isEmpty ? allowed : here) appLabelFor(pkg, installedLabels)];
+  return names.length > 4
+      ? '只看${names.take(3).join('、')}等 ${names.length} 个应用的通知'
+      : '只看${names.join('、')}的通知';
+}
+
 /// 非 Android 平台的说明。
 class CapturePlatformNotice extends StatelessWidget {
   const CapturePlatformNotice({super.key, required this.isWeb});
@@ -252,6 +261,3 @@ class CapturePlatformNotice extends StatelessWidget {
     ),
   );
 }
-
-/// 结论 → 通知里那种一句话摘要（给 SnackBar 用）。
-String outcomeSummary(CaptureOutcome outcome) => '${decisionLabel(outcome.decision.name)} · ${outcome.title}';

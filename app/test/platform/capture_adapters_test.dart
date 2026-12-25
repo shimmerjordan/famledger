@@ -30,6 +30,7 @@ void main() {
 
   test('类别 / 基金 / 账户只带没归档的', () {
     expect(categoryCandidates(ledger.categories).map((c) => c.id), ['c1', 'c2']);
+    expect(categoryCandidates(ledger.categories).map((c) => c.kind), everyElement(isNotNull), reason: '归类要分支出、收入');
     expect(fundCandidates(ledger.funds).map((f) => f.name), ['家庭公共', '宠物']);
     final accounts = captureAccounts(ledger.accounts);
     expect(accounts.single.id, 'a1');

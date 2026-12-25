@@ -1,6 +1,9 @@
 import 'dart:convert';
 
 import 'package:famledger/core/dates.dart';
+import 'package:famledger/data/local/local_store.dart';
+import 'package:famledger/ui/add_tx/add_tx_memory.dart';
+import 'package:famledger/ui/assets/asset_widgets.dart';
 import 'package:famledger/ui/assets/sell_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -36,6 +39,14 @@ AssetsBackend itemsBackend() => AssetsBackend(
 double topOf(WidgetTester tester, String text) =>
     tester.getTopLeft(find.text(text)).dy;
 
+/// 排序在右上角的「更多」里。
+Future<void> sortBy(WidgetTester tester, String label) async {
+  await tester.tap(find.byKey(const ValueKey('assets-menu')));
+  await settle(tester);
+  await tester.tap(find.widgetWithText(CheckedPopupMenuItem<VoidCallback>, label));
+  await settle(tester);
+}
+
 void main() {
   group('物品列表', () {
     testWidgets('卡片：名称、已用天数、每天多少钱、状态；汇总只算在用和闲置', (tester) async {
@@ -59,12 +70,10 @@ void main() {
 
       expect(find.text('每天花费'), findsOneWidget);
       expect(find.text('¥272.86/天', findRichText: true), findsOneWidget);
-      expect(find.text('在用和闲置 2 件 · 原价合计 ¥9,199.00'), findsOneWidget);
-
       // 估值（这几行没有估值字段 = 老数据，按类别自动算）：数码每年打七五折，家电 8 年匀速降到 5%。
       expect(find.text('估值 ¥5,895.88 · −2%'), findsOneWidget);
       expect(find.text('估值 ¥2,924.11 · −9%'), findsOneWidget);
-      expect(find.text('估值 ¥8,819.99 · 已折旧 ¥379.01'), findsOneWidget);
+      expect(find.text('2 件 · 估值 ¥8,819.99 · 已折旧 ¥379.01'), findsOneWidget, reason: '小结就这一行，卖掉的不算');
       // 卖掉的估值归零、退出汇总：那一行不写估值。
       expect(find.textContaining('估值 ¥'), findsNWidgets(3));
     });
@@ -87,12 +96,10 @@ void main() {
       await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
       expect(find.text('估值 ¥350.00 · −95%'), findsOneWidget);
 
-      await tester.tap(find.text('按价格'));
-      await settle(tester);
+      await sortBy(tester, '按价格排序');
       expect(topOf(tester, '老冰箱'), lessThan(topOf(tester, 'iPhone 16')));
 
-      await tester.tap(find.text('按估值'));
-      await settle(tester);
+      await sortBy(tester, '按估值排序');
       expect(topOf(tester, 'iPhone 16'), lessThan(topOf(tester, '老冰箱')));
     });
 
@@ -112,7 +119,7 @@ void main() {
       );
       await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
       expect(find.text('估值 ¥12,000.00 · +20% 未实现'), findsOneWidget);
-      expect(find.text('估值 ¥12,000.00 · 比原价高 ¥2,000.00'), findsOneWidget);
+      expect(find.text('1 件 · 估值 ¥12,000.00 · 比原价高 ¥2,000.00'), findsOneWidget);
     });
 
     testWidgets('排序：默认按日均，切到按天数/按价格', (tester) async {
@@ -120,25 +127,32 @@ void main() {
 
       expect(topOf(tester, 'iPhone 16'), lessThan(topOf(tester, '洗衣机')));
 
-      await tester.tap(find.text('按天数'));
-      await settle(tester);
+      await sortBy(tester, '按天数排序');
       expect(topOf(tester, '洗衣机'), lessThan(topOf(tester, 'iPhone 16')));
 
-      await tester.tap(find.text('按价格'));
-      await settle(tester);
+      await sortBy(tester, '按价格排序');
       expect(topOf(tester, 'iPhone 16'), lessThan(topOf(tester, '洗衣机')));
+
+      await tester.tap(find.byKey(const ValueKey('assets-menu')));
+      await settle(tester);
+      expect(
+        tester.widget<CheckedPopupMenuItem<VoidCallback>>(find.widgetWithText(CheckedPopupMenuItem<VoidCallback>, '按价格排序')).checked,
+        isTrue,
+        reason: '菜单里勾着现在的排法',
+      );
     });
 
-    testWidgets('一件都没有：说一句并给「记一件」', (tester) async {
+    testWidgets('一件都没有：说一句并给「记一件」，旁边是省得一件件敲的智能导入', (tester) async {
       await pumpAssetsAt(tester, bootAssets(AssetsBackend()), '/assets?tab=items');
 
-      expect(find.text('还没记物品'), findsOneWidget);
+      expect(find.text('还没有物品'), findsOneWidget);
       expect(find.widgetWithText(FilledButton, '记一件'), findsOneWidget);
+      expect(find.byKey(const ValueKey('items-empty-import')), findsOneWidget);
     });
   });
 
   group('新建物品', () {
-    testWidgets('「同时记一笔支出」默认开：选账户/类别，基金缺省给默认基金；存完列表里就有', (
+    testWidgets('「同时记一笔支出」默认开：账户、板块、类别各一行，点开才挑；存完列表里就有', (
       tester,
     ) async {
       final backend = AssetsBackend();
@@ -152,17 +166,20 @@ void main() {
         find.byKey(const ValueKey('asset-record')),
       );
       expect(record.value, isTrue);
-      expect(find.text('从哪个账户付的'), findsOneWidget);
-      expect(find.text('板块'), findsOneWidget);
-      expect(find.text('类别'), findsOneWidget);
+      expect(recordRow(tester, 'account'), '付款账户 没填');
+      expect(recordRow(tester, 'fund'), '板块 家庭公共');
+      expect(recordRow(tester, 'category'), '类别 未分类');
+      expect(find.byKey(const ValueKey('account-bank')), findsNothing, reason: '选项收着，点开那一行才列');
 
       await tester.enterText(find.byKey(const ValueKey('asset-name')), 'MacBook');
       await tester.enterText(find.byKey(const ValueKey('asset-price')), '12999.5');
       await tester.tap(find.byKey(const ValueKey('asset-category-digital')));
-      await tester.tap(find.text('3 年'));
-      await tester.pump();
-      await tapVisible(tester, find.byKey(const ValueKey('account-bank')));
-      await tapVisible(tester, find.byKey(const ValueKey('category-c1')));
+      await tapVisible(tester, find.byKey(const ValueKey('asset-more')));
+      await tapVisible(tester, find.text('3 年'));
+      await pickRecord(tester, 'account', 'bank');
+      await pickRecord(tester, 'category', 'c1');
+      expect(recordRow(tester, 'account'), '付款账户 工行卡');
+      expect(recordRow(tester, 'category'), '类别 数码');
       await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
 
       expect(backend.lastBody('POST', '/assets'), {
@@ -186,6 +203,18 @@ void main() {
       expect(find.text('记好了，也记了一笔支出'), findsOneWidget);
     });
 
+    testWidgets('付款时那笔已经在账上：存完照实说没有再记一遍', (tester) async {
+      final backend = AssetsBackend()..alreadyRecorded = true;
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets?tab=items');
+      await tester.tap(find.byTooltip('记一件物品'));
+      await settle(tester);
+      await tester.enterText(find.byKey(const ValueKey('asset-name')), '手机');
+      await tester.enterText(find.byKey(const ValueKey('asset-price')), '5999');
+      await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
+
+      expect(find.text('记好了，这笔钱之前已经在账上，没有重复记'), findsOneWidget);
+    });
+
     testWidgets('关掉「同时记一笔支出」：选账户那些收起来，请求里也不带', (tester) async {
       final backend = AssetsBackend();
       await pumpAssetsAt(tester, bootAssets(backend), '/assets/items/new');
@@ -193,13 +222,101 @@ void main() {
       await tester.enterText(find.byKey(const ValueKey('asset-name')), '沙发');
       await tester.enterText(find.byKey(const ValueKey('asset-price')), '3000');
       await tapVisible(tester, find.byKey(const ValueKey('asset-record')));
-      expect(find.text('从哪个账户付的'), findsNothing);
+      expect(find.byKey(const ValueKey('record-account')), findsNothing);
 
       await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
       final body = backend.lastBody('POST', '/assets');
       expect(body.containsKey('recordTransaction'), isFalse);
-      expect(body['category'], 'digital');
+      expect(body['category'], 'furniture', reason: '没挑分类：从名字认出来的');
       expect(find.text('沙发'), findsOneWidget);
+    });
+
+    testWidgets('写名字就带出分类；亲手点过分类之后，改名字不再动它', (tester) async {
+      await pumpAssetsAt(tester, bootAssets(AssetsBackend()), '/assets/items/new');
+      bool picked(String category) =>
+          tester.widget<ChoiceChip>(find.byKey(ValueKey('asset-category-$category'))).selected;
+
+      await tester.enterText(find.byKey(const ValueKey('asset-name')), '小米洗衣机');
+      await tester.pump();
+      expect(picked('appliance'), isTrue);
+
+      await tester.enterText(find.byKey(const ValueKey('asset-name')), '小米什么');
+      await tester.pump();
+      expect(picked('appliance'), isTrue, reason: '认不出就保持原样，不跳回第一个');
+
+      await tapVisible(tester, find.byKey(const ValueKey('asset-category-sports')));
+      await tester.enterText(find.byKey(const ValueKey('asset-name')), '沙发');
+      await tester.pump();
+      expect(picked('sports'), isTrue);
+    });
+
+    testWidgets('账户默认上次记支出用的那个，类别按分类猜；点掉的就空着，不再填回去', (tester) async {
+      final backend = AssetsBackend()
+        ..extraCategories = [
+          {'id': 'home', 'name': '居家', 'kind': 'expense', 'sortOrder': 2},
+          {'id': 'shop', 'name': '购物', 'kind': 'expense', 'sortOrder': 3},
+        ];
+      final store = MemoryLocalStore();
+      await store.write(AddTxMemoryController.storeKey, {
+        'expense': {'accountId': 'wx', 'fundId': 'f2', 'categoryId': 'c1'},
+      });
+      await pumpAssetsAt(tester, bootAssets(backend, store: store), '/assets/items/new');
+
+      await tester.enterText(find.byKey(const ValueKey('asset-name')), '沙发');
+      await tester.enterText(find.byKey(const ValueKey('asset-price')), '3000');
+      await settle(tester);
+      expect(recordRow(tester, 'account'), '付款账户 微信');
+      expect(recordRow(tester, 'fund'), '板块 家庭公共', reason: '大件不跟着上次的零花板块走');
+      expect(recordRow(tester, 'category'), '类别 居家');
+
+      await tapVisible(tester, find.byKey(const ValueKey('asset-category-digital')));
+      expect(recordRow(tester, 'category'), '类别 购物');
+
+      await pickRecord(tester, 'account', 'wx');
+      expect(recordRow(tester, 'account'), '付款账户 没填');
+      await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
+      expect(backend.lastBody('POST', '/assets')['recordTransaction'], {'fundId': 'f1', 'categoryId': 'shop'});
+    });
+
+    testWidgets('换了币种：只剩这个币种的账户能付，原来选的不算数；一个都没有就说一声', (tester) async {
+      final backend = AssetsBackend(
+        accounts: [
+          ...defaultAccounts,
+          {'id': 'usd', 'name': '美元卡', 'kind': 'bank', 'currency': 'USD', 'sortOrder': 3},
+        ],
+      );
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets/items/new', size: const Size(400, 2400));
+      await tester.enterText(find.byKey(const ValueKey('asset-name')), '相机');
+      await tester.enterText(find.byKey(const ValueKey('asset-price')), '500');
+      await pickRecord(tester, 'account', 'bank');
+
+      Future<void> switchTo(String name) async {
+        await tapVisible(tester, find.byKey(const ValueKey('asset-currency')));
+        await tester.tap(find.text(name).last);
+        await settle(tester);
+      }
+
+      await switchTo('美元');
+      expect(recordRow(tester, 'account'), '付款账户 没填');
+      expect(find.byKey(const ValueKey('account-bank')), findsNothing);
+      await tapVisible(tester, find.byKey(const ValueKey('account-usd')));
+      expect(recordRow(tester, 'account'), '付款账户 美元卡');
+
+      await switchTo('日元');
+      expect(find.text('没有日元账户，先空着也行'), findsOneWidget);
+    });
+
+    testWidgets('买价是 0：不用记账，三行都不出', (tester) async {
+      final backend = AssetsBackend();
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets/items/new');
+      await tester.enterText(find.byKey(const ValueKey('asset-name')), '朋友送的台灯');
+      await tester.enterText(find.byKey(const ValueKey('asset-price')), '0');
+      await tester.pump();
+      expect(find.text('买价是 0，不用记账'), findsOneWidget);
+      expect(find.byKey(const ValueKey('record-account')), findsNothing);
+
+      await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
+      expect(backend.lastBody('POST', '/assets').containsKey('recordTransaction'), isFalse);
     });
 
     testWidgets('没名字、买价填错：行内说清楚，不发请求', (tester) async {
@@ -215,6 +332,7 @@ void main() {
       expect(find.text('买价填得不对，例如 5999'), findsOneWidget);
 
       await tester.enterText(find.byKey(const ValueKey('asset-price')), '99');
+      await tapVisible(tester, find.byKey(const ValueKey('asset-more')));
       await tester.enterText(find.byKey(const ValueKey('asset-expected')), '0');
       await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
       expect(find.text('打算用多少天填个整数，例如 1095'), findsOneWidget);
@@ -294,7 +412,7 @@ void main() {
 
       expect(find.text('每天花费'), findsOneWidget);
       expect(find.text('¥260.83/天', findRichText: true), findsOneWidget);
-      expect(find.text('用到预期 2% · 用满时 ¥5.48/天'), findsOneWidget);
+      expect(find.text('用到预期 1095 天的 2% · 用满时 ¥5.48/天'), findsOneWidget);
       final bar = tester.widget<LinearProgressIndicator>(
         find.byType(LinearProgressIndicator),
       );
@@ -303,6 +421,24 @@ void main() {
       expect(find.widgetWithText(FilledButton, '标记闲置'), findsOneWidget);
       expect(find.widgetWithText(OutlinedButton, '退役'), findsOneWidget);
       expect(find.widgetWithText(OutlinedButton, '卖出'), findsOneWidget);
+    });
+
+    testWidgets('「买入那笔支出」整行点开那笔流水；备注再长也整段看得到', (tester) async {
+      const note = '京东自营买的，发票在邮箱里，延保到 2028 年 9 月，屏幕碎过一次，换过原装屏';
+      final backend = AssetsBackend(
+        assets: [assetJson('a1', transactionId: 'tx-old', note: note)],
+      );
+      await pumpAssetsAt(tester, bootAssets(backend), '/assets/items/a1');
+
+      final text = find.text(note);
+      expect(tester.widget<Text>(text).maxLines, isNull);
+      expect(tester.getSize(text).height, greaterThan(tester.getSize(find.text('备注')).height), reason: '折行，不截断');
+
+      final row = find.byType(InfoLinkRow);
+      expect(tester.getSize(row).height, greaterThanOrEqualTo(48));
+      await tester.tapAt(tester.getTopRight(row) + const Offset(-20, 24));
+      await settle(tester);
+      expect(find.text('流水 tx-old'), findsOneWidget);
     });
 
     testWidgets('标记闲置 → 恢复在用', (tester) async {
@@ -344,11 +480,11 @@ void main() {
         find.byKey(const ValueKey('sell-record')),
       );
       expect(record.value, isTrue);
-      expect(find.text('收到哪个账户'), findsOneWidget);
 
       await tester.enterText(find.byKey(const ValueKey('sell-price')), '4000');
       await tester.pump();
-      await tapVisible(tester, find.byKey(const ValueKey('account-wx')));
+      expect(recordRow(tester, 'account'), '收款账户 没填');
+      await pickRecord(tester, 'account', 'wx');
       await tapVisible(
         tester,
         find.descendant(of: sheet, matching: find.widgetWithText(FilledButton, '卖出')),
@@ -387,6 +523,41 @@ void main() {
       final body = backend.lastBody('POST', '/assets/a1/sell');
       expect(body.containsKey('recordTransaction'), isFalse);
       expect(body['saleCents'], 0);
+    });
+
+    testWidgets('美元买的东西：收款账户只列美元的，默认上次收钱的那个；卖完说的也是美元', (tester) async {
+      final backend = AssetsBackend(
+        assets: [
+          {...assetJson('a1', price: 50000), 'currency': 'USD'},
+        ],
+        accounts: [
+          ...defaultAccounts,
+          {'id': 'usd', 'name': '美元卡', 'kind': 'bank', 'currency': 'USD', 'sortOrder': 3},
+        ],
+      );
+      final store = MemoryLocalStore();
+      await store.write(AddTxMemoryController.storeKey, {
+        'income': {'accountId': 'usd'},
+      });
+      await pumpAssetsAt(tester, bootAssets(backend, store: store), '/assets/items/a1');
+
+      await tapVisible(tester, find.widgetWithText(OutlinedButton, '卖出'));
+      await tester.enterText(find.byKey(const ValueKey('sell-price')), '300');
+      await settle(tester);
+      expect(recordRow(tester, 'account'), '收款账户 美元卡');
+      await tapVisible(tester, find.byKey(const ValueKey('record-account')));
+      expect(find.byKey(const ValueKey('account-bank')), findsNothing);
+
+      await tapVisible(
+        tester,
+        find.descendant(of: find.byType(SellSheet), matching: find.widgetWithText(FilledButton, '卖出')),
+      );
+      expect(backend.lastBody('POST', '/assets/a1/sell')['recordTransaction'], {
+        'accountId': 'usd',
+        'accountGuessed': true,
+        'fundId': 'f1',
+      }, reason: '账户是照上次填的，没亲手点过：对不上时听通知的');
+      expect(find.textContaining(r'$300.00'), findsWidgets);
     });
 
     testWidgets('卖得比买得贵：日均为负并说一句', (tester) async {
@@ -476,7 +647,7 @@ void main() {
 
       testWidgets('空列表 @$w', (tester) async {
         await pumpAssetsAt(tester, bootAssets(AssetsBackend()), '/assets?tab=items', size: size);
-        expect(find.text('还没记物品'), findsOneWidget);
+        expect(find.text('还没有物品'), findsOneWidget);
         expect(tester.takeException(), isNull);
       });
 

@@ -15,7 +15,7 @@ import 'debt_detail_page.dart';
 import 'debt_widgets.dart';
 
 /// 资产 › 债务：别人欠我、我欠别人、人情，各一组；还清了的收在最后。
-/// 顶上一行小结：净额（计入净资产的那部分）+ 两边各多少。
+/// 顶上一行小结：净额（计入净资产的那部分）；两边各多少看下面的分组。
 class DebtsTab extends ConsumerStatefulWidget {
   const DebtsTab({super.key});
 
@@ -93,15 +93,16 @@ class _DebtsTabState extends ConsumerState<DebtsTab> {
               padding: (twoPane ? EdgeInsets.zero : readableInsets(box.maxWidth)).copyWith(bottom: 96),
               children: [
                 banner,
-                _Summary(overview: overview, debts: debts),
+                _Summary(overview: overview, debts: open_),
                 for (final e in groups.entries)
                   if (e.value.isNotEmpty) ...[
-                    _GroupHeader(title: e.key, debts: e.value, overview: overview),
+                    SectionHeader(e.key, trailing: _groupTotal(e.value, overview)),
                     for (final d in e.value)
                       DebtTile(debt: d, overview: overview, now: now, selected: d.id == shown, onTap: () => open(d)),
+                    const SizedBox(height: LedgerLayout.itemGap),
                   ],
                 if (settled.isNotEmpty) ...[
-                  const SizedBox(height: LedgerLayout.groupGap),
+                  const SizedBox(height: LedgerLayout.itemGap),
                   const SectionHeader('已结清'),
                   for (final d in settled)
                     DebtTile(debt: d, overview: overview, now: now, selected: d.id == shown, onTap: () => open(d)),
@@ -117,27 +118,39 @@ class _DebtsTabState extends ConsumerState<DebtsTab> {
       main: list,
       sideWidth: LedgerLayout.detailPaneWidth,
       side: shown == null
-          ? const EmptyState(title: '选一笔债务看详情', compact: true)
+          ? null
           : DetailPane(key: ValueKey('debt-pane-$shown'), child: DebtDetailPage(shown)),
     );
   }
 }
 
-class _Summary extends ConsumerWidget {
+/// 这一组还剩多少，按币种分开（美元的债按美元算）。只有一笔时就是下面那一行，不写两遍；
+/// 有一笔还不知道剩多少（总览没回来）也不写。
+Widget? _groupTotal(List<Debt> debts, StatsOverview? overview) {
+  if (debts.length < 2) return null;
+  var total = const CurrencyAmounts();
+  for (final d in debts) {
+    final left = outstandingOf(d, overview);
+    if (left == null) return null;
+    total = total.add(d.currency, left);
+  }
+  return CurrencyTotal(total, size: MoneySize.small, muted: true);
+}
+
+class _Summary extends StatelessWidget {
   const _Summary({required this.overview, required this.debts});
 
   final StatsOverview? overview;
+
+  /// 还没结清的那些。
   final List<Debt> debts;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    // 说明文字里的金额也跟着「换算」走。
-    final convertTo = ref.watch(displayCurrencyOverrideProvider);
-    String f(CurrencyAmounts a) =>
-        formatAmounts(a, base: overview?.fx.base ?? 'CNY', convertTo: convertTo, fx: overview?.fx);
+  Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final s = overview?.debts;
-    final favorOnly = debts.any((d) => d.isFavor);
+    // 有没算进净额的才说一声，不然净额和下面几笔对不上。
+    final skipped = debts.where((d) => !d.counted);
     return SegmentSummary(
       key: const ValueKey('debts-summary'),
       label: '净额',
@@ -145,52 +158,12 @@ class _Summary extends ConsumerWidget {
           ? Text('—', style: theme.textTheme.titleLarge)
           : CurrencyTotal(overview!.amountsBy((b) => b.debtsNetCents), size: MoneySize.title, signed: true),
       lines: [
-        if (s != null)
+        if (skipped.isNotEmpty)
           Text(
-            '别人欠我 ${f(overview!.amountsBy((b) => b.debts.receivableCents))}'
-            ' · 我欠别人 ${f(overview!.amountsBy((b) => b.debts.payableCents))}',
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
+            skipped.every((d) => d.isFavor) ? '人情往来不算在内' : '标了「不计入净资产」的不算在内',
             style: theme.textTheme.bodySmall,
           ),
-        Text(
-          favorOnly ? '净额只算「计入净资产」的；人情默认不算' : '净额会算进资产页顶上的净资产',
-          style: theme.textTheme.bodySmall,
-        ),
       ],
-    );
-  }
-}
-
-class _GroupHeader extends StatelessWidget {
-  const _GroupHeader({required this.title, required this.debts, required this.overview});
-
-  final String title;
-  final List<Debt> debts;
-  final StatsOverview? overview;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    // 这一组还剩多少，按币种分开（美元的债按美元算）。
-    var total = const CurrencyAmounts();
-    var known = true;
-    for (final d in debts) {
-      final o = outstandingOf(d, overview);
-      if (o == null) known = false;
-      total = total.add(d.currency, o ?? 0);
-    }
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, LedgerLayout.itemGap, LedgerLayout.pagePadding, 0),
-      child: Row(
-        children: [
-          Text(title, style: theme.textTheme.titleSmall),
-          const SizedBox(width: 6),
-          Text('${debts.length} 笔', style: theme.textTheme.bodySmall),
-          const SizedBox(width: 8),
-          if (known) Expanded(child: CurrencyTotal(total, size: MoneySize.small, alignEnd: true)) else const Spacer(),
-        ],
-      ),
     );
   }
 }

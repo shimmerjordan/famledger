@@ -18,7 +18,7 @@ import 'asset_widgets.dart';
 import 'holding_detail_page.dart';
 import 'stock_account_page.dart';
 
-/// 理财：估值合计、收益，下面按品类分组（基金、股票、活期、定期……），每组一个小计；结清的收在最后。
+/// 理财：估值合计一行、收益和更新时间一行，下面先股票账户、再一笔笔持仓；结清的收在最后。
 class InvestTab extends ConsumerStatefulWidget {
   const InvestTab({super.key});
 
@@ -165,6 +165,7 @@ class _InvestTabState extends ConsumerState<InvestTab> {
               children: [
                 banner,
                 _Header(
+                  now: now,
                   summary: summary,
                   byCurrency: byCurrency,
                   stocks: stocks,
@@ -179,7 +180,10 @@ class _InvestTabState extends ConsumerState<InvestTab> {
                 if (accounts.isNotEmpty) ...[
                   SectionHeader(
                     '股票账户',
-                    trailing: CurrencyTotal(stockMarket, size: MoneySize.small, muted: true),
+                    // 只有一个账户时合计就是下面那一行，不写两遍。
+                    trailing: accounts.length > 1
+                        ? CurrencyTotal(stockMarket, size: MoneySize.small, muted: true)
+                        : null,
                   ),
                   for (final a in accounts)
                     StockAccountTile(
@@ -214,7 +218,7 @@ class _InvestTabState extends ConsumerState<InvestTab> {
       side: shownAccount != null
           ? DetailPane(key: ValueKey('stock-pane-$shownAccount'), child: StockAccountPage(shownAccount))
           : shown == null
-              ? const EmptyState(title: '选一笔理财看详情', compact: true)
+              ? null
               : DetailPane(key: ValueKey('holding-pane-$shown'), child: HoldingDetailPage(shown)),
     );
   }
@@ -232,6 +236,7 @@ class _InvestTabState extends ConsumerState<InvestTab> {
 
 class _Header extends StatelessWidget {
   const _Header({
+    required this.now,
     required this.summary,
     required this.byCurrency,
     required this.refreshing,
@@ -244,6 +249,7 @@ class _Header extends StatelessWidget {
     this.lastRefresh,
   });
 
+  final DateTime now;
   final PortfolioSummary summary;
 
   /// 每个币种一份小结（金额不折算）；估值、收益、涨跌按币种分开显示。
@@ -279,70 +285,48 @@ class _Header extends StatelessWidget {
       final gained = summary.gainCents + stocks.values.fold<int>(0, (sum, s) => sum + s.gainCents);
       rate = cost > 0 ? gained / cost : null;
     }
-    final unvaluedStocks = stocks.values.fold<int>(0, (sum, s) => sum + s.unvaluedCount);
-    final hasUnits = holdings.any((h) => !h.archived && !h.isCleared && h.isUnit);
-    final canRefresh = wantsAutoQuotes(holdings);
+    // 手动价没有昨收：今天涨没涨是不知道，不是 0。一笔都算不出来就不写这一项。
+    final knowsToday = holdings.any((h) => !h.archived && holdingMetrics(h, now).todayChangeCents != null);
+    Widget item(String label, CurrencyAmounts amounts, {double? rate}) => Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text('$label ', style: theme.textTheme.bodySmall),
+        CurrencyTotal(amounts, signed: true, size: MoneySize.small),
+        if (rate != null) ...[
+          const SizedBox(width: 4),
+          RateText(rate, small: true),
+        ],
+      ],
+    );
     return SegmentSummary(
       label: '理财估值',
       value: CurrencyTotal(market, size: MoneySize.title),
-      trailing: canRefresh
-          ? TextButton.icon(
+      action: wantsAutoQuotes(holdings)
+          ? IconButton(
+              tooltip: '刷新行情',
               onPressed: refreshing ? null : onRefresh,
               icon: refreshing
                   ? const SizedBox(
-                      width: 16,
-                      height: 16,
+                      width: 18,
+                      height: 18,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : const Icon(Icons.refresh, size: 18),
-              label: const Text('刷新行情'),
+                  : const Icon(Icons.refresh, size: 20),
             )
           : null,
       lines: [
-        // 收益、涨跌、价格时间挤在一两行小字里：这一段的主角是下面一笔笔理财。
+        // 收益、涨跌、价格时间并成一行小字（放不下才折）：这一段的主角是下面一笔笔理财。
         Wrap(
           spacing: LedgerLayout.itemGap,
           runSpacing: 2,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text('浮动收益 ', style: theme.textTheme.bodySmall),
-                CurrencyTotal(gain, signed: true, size: MoneySize.small),
-                if (rate != null) ...[
-                  const SizedBox(width: 4),
-                  RateText(rate, small: true),
-                ],
-              ],
-            ),
-            if (summary.realizedCents != 0)
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text('已实现 ', style: theme.textTheme.bodySmall),
-                  CurrencyTotal(by((p) => p.realizedCents), signed: true, size: MoneySize.small),
-                ],
-              ),
-            if (hasUnits)
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text('今日涨跌 ', style: theme.textTheme.bodySmall),
-                  CurrencyTotal(by((p) => p.todayChangeCents), signed: true, size: MoneySize.small),
-                ],
-              ),
+            item('浮动收益', gain, rate: rate),
+            if (summary.realizedCents != 0) item('已实现', by((p) => p.realizedCents)),
+            if (knowsToday) item('今日', by((p) => p.todayChangeCents)),
+            if (priceAt != null) Text('${_timeOf(priceAt!)} 更新', style: theme.textTheme.bodySmall),
           ],
         ),
-        if (hasUnits)
-          Text(
-            priceAt == null
-                ? '基金股票还没有价格'
-                : '价格更新于 ${Dates.dateTimeLabel(priceAt!)}',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall,
-          ),
       ],
       children: [
         if (refreshError != null)
@@ -354,18 +338,16 @@ class _Header extends StatelessWidget {
         if (summary.unpricedCount > 0)
           Text(
             '${summary.unpricedCount} 只还没有价格，没算进估值'
-            '${_waitingForQuotes ? '；行情刚刷过，几分钟后再点「刷新行情」' : ''}',
-            style: theme.textTheme.bodySmall,
-          ),
-        if (unvaluedStocks > 0)
-          Text(
-            '$unvaluedStocks 个股票账户还没填市值，先按投入算',
-            key: const ValueKey('invest-unvalued-stocks'),
+            '${_waitingForQuotes ? '；行情刚刷过，几分钟后再刷新' : ''}',
             style: theme.textTheme.bodySmall,
           ),
       ],
     );
   }
+
+  /// 今天的只写几点几分，别的日子带上哪天。
+  String _timeOf(DateTime at) =>
+      localDay(at) == localDay(now) ? Dates.timeLabel(at) : Dates.dateTimeLabel(at, now: now);
 
   /// 刚加的自动行情持仓碰上服务端节流：那次回的是加它之前的结果，不说一声就像行情坏了。
   bool get _waitingForQuotes =>

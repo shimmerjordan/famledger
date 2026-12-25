@@ -256,8 +256,9 @@ void main() {
         'memberships': <Object>[],
         'benefits': <Object>[],
         'benefit_events': <Object>[],
-        // 债务（10-09）也是后加的。
+        // 债务（10-09）、周期账单（12-23）也是后加的。
         'debts': <Object>[],
+        'recurring': <Object>[],
         'seq': 42,
       });
 

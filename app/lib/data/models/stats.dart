@@ -21,6 +21,7 @@ class StatsOverview {
     this.debts,
     this.fx = const FxRates(),
     this.byCurrency = const {},
+    this.stale = false,
   });
 
   /// 按家庭设置含不含实物，由服务端 stats.js 决定。
@@ -62,6 +63,9 @@ class StatsOverview {
 
   /// 每个币种一份原生金额的分项（不折算）；老服务端不给时是空的，[buckets] 拿折成基准币的老字段顶上。
   final Map<String, CurrencyBucket> byCurrency;
+
+  /// 连不上服务器，这是本机存着的上一次的数（页面上要说一声）。
+  final bool stale;
 
   /// 各币种的分项：服务端给了 byCurrency 就用它；老服务端（单币种时代）整份当基准币。
   Map<String, CurrencyBucket> get buckets => byCurrency.isNotEmpty
@@ -142,7 +146,8 @@ class StatsOverview {
     return 0;
   }
 
-  factory StatsOverview.fromJson(Map<String, dynamic> json) => StatsOverview(
+  factory StatsOverview.fromJson(Map<String, dynamic> json, {bool stale = false}) => StatsOverview(
+    stale: stale,
     netWorthCents: jsonInt(json['netWorthCents']),
     assetsCents: jsonInt(json['assetsCents']),
     liabilitiesCents: jsonInt(json['liabilitiesCents']),

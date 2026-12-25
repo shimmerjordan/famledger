@@ -174,8 +174,8 @@ void main() {
   });
 
   test('计入净资产那一行、估值不确定、百分数文字', () {
-    expect(netWorthLabel(item({'category': 'digital', 'priceCents': 1, 'purchasedOn': '2026-09-01'})), '计入（跟随类别）');
-    expect(netWorthLabel(item({'category': 'appliance', 'priceCents': 1, 'purchasedOn': '2026-09-01'})), '不计入（跟随类别）');
+    expect(netWorthLabel(item({'category': 'digital', 'priceCents': 1, 'purchasedOn': '2026-09-01'})), '计入 · 跟随类别');
+    expect(netWorthLabel(item({'category': 'appliance', 'priceCents': 1, 'purchasedOn': '2026-09-01'})), '不计入 · 跟随类别');
     expect(netWorthLabel(item({'category': 'appliance', 'priceCents': 1, 'purchasedOn': '2026-09-01', 'netWorth': 'include'})), '计入');
     expect(netWorthLabel(item({'category': 'digital', 'priceCents': 1, 'purchasedOn': '2026-09-01', 'netWorth': 'exclude'})), '不计入');
     // 总开关关着：本该计入的写「暂不计入」，本来就不计入的照旧。
@@ -189,7 +189,7 @@ void main() {
     );
     expect(
       netWorthLabel(item({'category': 'appliance', 'priceCents': 1, 'purchasedOn': '2026-09-01'}), switchOn: false),
-      '不计入（跟随类别）',
+      '不计入 · 跟随类别',
     );
     expect(valuationUncertain(item({'category': 'luxury', 'priceCents': 1, 'purchasedOn': '2026-09-01'})), isTrue);
     expect(

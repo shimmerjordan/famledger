@@ -20,7 +20,9 @@ import 'fund_calibrate_sheet.dart';
 import 'fund_progress.dart';
 import 'fund_providers.dart';
 
-/// 板块详情：余额（能校准）、目标/预算、本月类别构成、近 6 月趋势、最近流水、拨款；归档 / 恢复、删除。
+/// 板块详情：余额（旁边的笔 = 校准）、目标/预算的进度和拨款、本月类别构成、近 6 月趋势、最近流水。
+///
+/// 每件事只有一个入口：改名字、目标、预算走右上角的编辑，归档 / 删除在「更多」里。
 class FundDetailPage extends ConsumerWidget {
   const FundDetailPage(this.id, {super.key});
 
@@ -69,16 +71,14 @@ class FundDetailPage extends ConsumerWidget {
               key: const ValueKey('fund-menu'),
               tooltip: '更多',
               onSelected: (action) => switch (action) {
-                'calibrate' => _calibrate(context, ref, fund),
                 'archive' => _setArchived(context, ref, fund, !fund.archived),
                 _ => _delete(context, ref, fund),
               },
               itemBuilder: (context) => [
-                const PopupMenuItem(value: 'calibrate', child: Text('校准余额')),
                 PopupMenuItem(
                   key: const ValueKey('fund-archive'),
                   value: 'archive',
-                  child: Text(fund.archived ? '恢复（取消归档）' : '归档'),
+                  child: Text(fund.archived ? '恢复' : '归档'),
                 ),
                 const PopupMenuItem(key: ValueKey('fund-delete'), value: 'delete', child: Text('删除')),
               ],
@@ -95,58 +95,52 @@ class FundDetailPage extends ConsumerWidget {
         child: ReadableBox(
           maxWidth: 1120,
           child: AdaptiveTwoPane(
-          main: ListView(
-            padding: const EdgeInsets.only(bottom: 96),
-            children: [
-              if (fund != null && fund.archived)
-                MaterialBanner(
-                  key: const ValueKey('fund-archived-banner'),
-                  content: const Text('这个板块已归档：记账时不再出现，余额照算。'),
-                  actions: [
-                    TextButton(
-                      onPressed: () => _setArchived(context, ref, fund, false),
-                      child: const Text('恢复'),
-                    ),
-                  ],
+            main: ListView(
+              padding: const EdgeInsets.only(bottom: 96),
+              children: [
+                if (fund != null && fund.archived)
+                  MaterialBanner(
+                    key: const ValueKey('fund-archived-banner'),
+                    content: const Text('这个板块已归档：记账时不再出现，余额照算。'),
+                    actions: [
+                      TextButton(
+                        onPressed: () => _setArchived(context, ref, fund, false),
+                        child: const Text('恢复'),
+                      ),
+                    ],
+                  ),
+                _Balance(
+                  fund: fund,
+                  stats: stats.valueOrNull,
+                  color: color,
+                  onCalibrate: fund == null ? null : () => _calibrate(context, ref, fund),
                 ),
-              _Balance(
-                fund: fund,
-                stats: stats.valueOrNull,
-                color: color,
-                onCalibrate: fund == null ? null : () => _calibrate(context, ref, fund),
-              ),
-              if (stats.hasError)
-                InlineError(
-                  message: describeError(stats.error!),
-                  onRetry: () => ref.invalidate(fundStatsProvider(id)),
-                  padding: const EdgeInsets.all(LedgerLayout.pagePadding),
-                ),
-              if (!wide && fund != null)
-                ..._sideContent(context, ref, fund, ledger!, color),
-              const SectionHeader('本月构成'),
-              _CategoryDonut(stats: stats, ledger: ledger),
-              const SizedBox(height: LedgerLayout.groupGap),
-              const SectionHeader('近 6 个月'),
-              _Trend(fundId: id, color: color),
-              const SizedBox(height: LedgerLayout.groupGap),
-              SectionHeader(
-                '最近流水',
-                actionLabel: '全部',
-                // 账单是底部 tab：切过去（push 会再叠一个外壳），筛好这个板块。
-                onAction: () {
-                  ref.read(txFilterProvider.notifier).state = TxFilter(fundId: id, limit: TxListController.pageSize);
-                  context.go('/transactions');
-                },
-              ),
-              _Recent(stats: stats, ledger: ledger),
-            ],
-          ),
-          side: wide && fund != null
-              ? ListView(
-                  padding: const EdgeInsets.only(top: 8, bottom: 96),
-                  children: _sideContent(context, ref, fund, ledger!, color),
-                )
-              : null,
+                if (stats.hasError)
+                  InlineError(
+                    message: describeError(stats.error!),
+                    onRetry: () => ref.invalidate(fundStatsProvider(id)),
+                    padding: const EdgeInsets.all(LedgerLayout.pagePadding),
+                  ),
+                if (!wide && fund != null) ..._goal(context, ref, fund, ledger!, color),
+                const SectionHeader('本月构成'),
+                _CategoryDonut(stats: stats, ledger: ledger),
+                const SizedBox(height: LedgerLayout.groupGap),
+                const SectionHeader('近 6 个月'),
+                _Trend(fundId: id, color: color),
+                const SizedBox(height: LedgerLayout.groupGap),
+                if (!wide) ..._recent(context, ref, stats, ledger),
+              ],
+            ),
+            side: wide && fund != null
+                ? ListView(
+                    padding: const EdgeInsets.only(top: 8, bottom: 96),
+                    children: [
+                      const SectionHeader('目标与预算'),
+                      ..._goal(context, ref, fund, ledger!, color),
+                      ..._recent(context, ref, stats, ledger),
+                    ],
+                  )
+                : null,
           ),
         ),
       ),
@@ -205,8 +199,22 @@ class FundDetailPage extends ConsumerWidget {
     }
   }
 
-  /// 目标/预算 + 操作。宽屏在右栏，窄屏接在余额下面。
-  List<Widget> _sideContent(
+  /// 宽屏在右栏（和左边的图表并排），窄屏在最下面。
+  List<Widget> _recent(BuildContext context, WidgetRef ref, AsyncValue<FundStats> stats, LedgerData? ledger) => [
+    SectionHeader(
+      '最近流水',
+      actionLabel: '全部',
+      // 账单是底部 tab：切过去（push 会再叠一个外壳），筛好这个板块。
+      onAction: () {
+        ref.read(txFilterProvider.notifier).state = TxFilter(fundId: id, limit: TxListController.pageSize);
+        context.go('/transactions');
+      },
+    ),
+    _Recent(fundId: id, stats: stats, ledger: ledger),
+  ];
+
+  /// 目标/预算的进度 + 拨款。宽屏在右栏，窄屏接在余额下面。
+  List<Widget> _goal(
     BuildContext context,
     WidgetRef ref,
     Fund fund,
@@ -222,7 +230,6 @@ class FundDetailPage extends ConsumerWidget {
       budgetCents: stats?.budgetCents ?? fund.monthlyBudgetCents,
     );
     return [
-      const SectionHeader('目标与预算'),
       Padding(
         padding: const EdgeInsets.symmetric(
           horizontal: LedgerLayout.pagePadding,
@@ -230,42 +237,26 @@ class FundDetailPage extends ConsumerWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (progress.hasBar)
-              FundProgressBar(progress: progress, color: color)
-            else
-              Text(
-                '还没设目标或月预算。设一个，首页才能提醒你。',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            const SizedBox(height: LedgerLayout.itemGap),
-            // 三个按钮按内容宽度排，放不下就换行（宽屏右栏只有 360 宽，等分会把字挤成两三行）。
+            if (progress.hasBar) ...[
+              FundProgressBar(progress: progress, color: color),
+              const SizedBox(height: LedgerLayout.itemGap),
+            ],
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: [
                 FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final done = await showAllocateSheet(
-                      context,
-                      from: fund,
-                      funds: ledger.activeFunds,
-                    );
-                    if (done == true) ref.invalidate(fundStatsProvider(id));
-                  },
+                  onPressed: () => showAllocateSheet(context, from: fund, funds: ledger.activeFunds),
                   icon: const Icon(Icons.swap_horiz, size: 18),
                   label: const Text('拨款'),
                 ),
-                OutlinedButton.icon(
-                  key: const ValueKey('fund-calibrate'),
-                  onPressed: () => _calibrate(context, ref, fund),
-                  icon: const Icon(Icons.edit_note, size: 18),
-                  label: const Text('校准余额'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => context.push('/funds/$id/edit'),
-                  icon: const Icon(Icons.tune, size: 18),
-                  label: const Text('目标/预算'),
-                ),
+                // 设过的改起来走右上角的编辑；没设过才在这里提一句。
+                if (!progress.hasBar)
+                  TextButton(
+                    key: const ValueKey('fund-set-goal'),
+                    onPressed: () => context.push('/funds/$id/edit'),
+                    child: const Text('设目标或月预算'),
+                  ),
               ],
             ),
           ],
@@ -492,7 +483,8 @@ class _Trend extends ConsumerWidget {
     final ledgerColors = LedgerColors.of(context);
     final trend = ref.watch(fundTrendProvider(fundId));
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
+      // 最上面那条刻度的字有一半在图外面，让出来，别贴着标题。
+      padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 8, LedgerLayout.pagePadding, 0),
       child: AsyncValueView<TrendSeries>(
         value: trend,
         loading: const Skeleton(height: 160, radius: LedgerShapes.card),
@@ -619,8 +611,9 @@ class _Trend extends ConsumerWidget {
 }
 
 class _Recent extends StatelessWidget {
-  const _Recent({required this.stats, this.ledger});
+  const _Recent({required this.fundId, required this.stats, this.ledger});
 
+  final String fundId;
   final AsyncValue<FundStats> stats;
   final LedgerData? ledger;
 
@@ -641,6 +634,8 @@ class _Recent extends StatelessWidget {
           TxTile(
             tx: tx,
             ledger: ledger,
+            dated: true,
+            aboutId: fundId,
             onTap: () => context.push('/transactions/${tx.id}'),
           ),
       ],

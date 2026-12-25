@@ -7,7 +7,7 @@ import 'perk_math.dart';
 import 'perks.dart';
 
 // 会员权益的提醒规则表（spec §3「提醒」）：续费扣费、到期、试用结束、过期后待确认、本期没领完（合并成一句）、
-// 权益快到期。纯函数 perkAgenda：首页「会员权益」段、会员权益 tab 的「要处理」、以后的 Android 每日摘要（P6）
+// 权益快到期。纯函数 perkAgenda：首页和会员权益 tab 的「待处理」、以后的 Android 每日摘要（P6）
 // 共用一套 —— P6 对未来 30 天每一天调一次，挑 [PerkAlert.remindToday] 为真的拼摘要。
 // 「知道了」只记在本机（ui/perks/perk_providers.dart），这里不管；[PerkAlert.key] 是它记的键。
 

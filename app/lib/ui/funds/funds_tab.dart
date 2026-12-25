@@ -17,7 +17,7 @@ import 'fund_detail_page.dart';
 import 'fund_providers.dart';
 import 'fund_template_sheet.dart';
 
-/// 基金（钱袋子）的列表：每个模块还剩多少、这个月花了多少、离目标还有多远。
+/// 板块（钱袋子）的列表：顶上一个合计，下面每个板块还剩多少、这个月花了多少、离目标还有多远。
 ///
 /// 只是内容，顶栏归「我的 › 财富」那一页（funds_page.dart，它的「新建板块」调 [startNewFund]）。
 /// 首页的板块卡片是它的缩略。
@@ -28,7 +28,7 @@ class FundsTab extends ConsumerStatefulWidget {
   ConsumerState<FundsTab> createState() => _FundsTabState();
 }
 
-/// 新建基金：模板弹层 → 表单（模板经 [pendingFundTemplateProvider] 传给表单页）。
+/// 新建板块：模板弹层 → 表单（模板经 [pendingFundTemplateProvider] 传给表单页）。
 Future<void> startNewFund(BuildContext context, WidgetRef ref) async {
   final template = await showFundTemplateSheet(context);
   if (template == null || !context.mounted) return;
@@ -53,20 +53,9 @@ class _FundsTabState extends ConsumerState<FundsTab> {
     setState(() => _syncError = error);
   }
 
-  /// 同步失败的横幅。空态和有内容时都要出现 —— 一个基金都没有的时候，
+  /// 同步失败的横幅。空态和有内容时都要出现 —— 一个板块都没有的时候，
   /// 「是真没有，还是没同步上来」恰恰是最需要说清楚的。
-  Widget _syncBanner(String month) => _syncError == null
-      ? const SizedBox.shrink()
-      : InlineError(
-          message: '同步失败：${describeError(_syncError!)}',
-          onRetry: () => _refresh(month),
-          padding: const EdgeInsets.fromLTRB(
-            LedgerLayout.pagePadding,
-            LedgerLayout.itemGap,
-            LedgerLayout.pagePadding,
-            0,
-          ),
-        );
+  Widget _syncBanner(String month) => SyncErrorBanner(error: _syncError, onRetry: () => _refresh(month));
 
   @override
   Widget build(BuildContext context) {
@@ -75,7 +64,7 @@ class _FundsTabState extends ConsumerState<FundsTab> {
     final stats = ref.watch(statsProvider(month));
     final width = widthClassOf(context);
     final grid = width != WidthClass.compact;
-    // ≥ 840：左边卡片、右边嵌着选中那个基金的详情页（fund_detail_page），右半屏不再空着。
+    // ≥ 840：左边卡片、右边嵌着选中那个板块的详情页（fund_detail_page），右半屏不再空着。
     final twoPane = width == WidthClass.expanded;
     final funds = ledger.valueOrNull?.activeFunds ?? const <Fund>[];
     final all = ledger.valueOrNull?.funds ?? const <Fund>[];
@@ -100,7 +89,7 @@ class _FundsTabState extends ConsumerState<FundsTab> {
       main: list,
       sideWidth: LedgerLayout.detailPaneWidth,
       side: shown == null
-          ? const EmptyState(title: '选一个板块看详情', compact: true)
+          ? null
           : DetailPane(key: ValueKey('fund-pane-$shown'), child: FundDetailPage(shown)),
     );
   }
@@ -195,7 +184,7 @@ class _FundsTabState extends ConsumerState<FundsTab> {
   }
 }
 
-class _Total extends ConsumerWidget {
+class _Total extends StatelessWidget {
   const _Total({required this.funds, required this.loading, this.stats});
 
   final List<Fund> funds;
@@ -203,28 +192,18 @@ class _Total extends ConsumerWidget {
   final bool loading;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
+  Widget build(BuildContext context) {
     final overview = stats;
-    final base = ref.watch(baseCurrencyProvider);
+    // 各板块余额按币种分开相加（不折算）。
     var balance = const CurrencyAmounts();
-    var expense = 0;
     for (final fund in funds) {
-      // 各板块余额按币种分开相加（不折算）；月度支出服务端已折成基准币。
       if (overview != null) balance += overview.fundBalances(fund.id);
-      expense += fundProgressOf(fund, overview).monthExpenseCents;
     }
     return SegmentSummary(
-      label: '财富合计',
+      label: '合计',
       value: overview == null && loading
           ? const Skeleton(width: 140, height: 22)
           : CurrencyTotal(balance, size: MoneySize.title),
-      lines: [
-        Text(
-          '本月支出 ${formatAmounts(CurrencyAmounts.single(base, expense), base: base, convertTo: ref.watch(displayCurrencyOverrideProvider), fx: ref.watch(fxRatesProvider))} · ${funds.length} 个板块',
-          style: theme.textTheme.bodySmall,
-        ),
-      ],
     );
   }
 }
@@ -258,7 +237,7 @@ class _ArchivedFunds extends ConsumerWidget {
         key: const ValueKey('funds-archived'),
         tilePadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
         title: Text('已归档（${funds.length}）', style: theme.textTheme.titleSmall),
-        subtitle: Text('记账时不再出现，余额照算；点开能恢复', style: theme.textTheme.bodySmall),
+        subtitle: Text('记账时不再出现，余额照算', style: theme.textTheme.bodySmall),
         children: [
           for (final fund in funds)
             ListTile(

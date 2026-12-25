@@ -10,6 +10,8 @@ import 'package:famledger/data/repos/ledger_repo.dart';
 import 'package:famledger/data/repos/session_repo.dart';
 import 'package:famledger/data/repos/transactions_repo.dart';
 import 'package:famledger/ui/transactions/transactions_page.dart';
+import 'package:famledger/ui/transactions/tx_filter_sheet.dart';
+import 'package:famledger/ui/transactions/tx_providers.dart';
 import 'package:famledger/ui/transactions/tx_table.dart';
 import 'package:famledger/ui/transactions/tx_tile.dart';
 import 'package:flutter/material.dart';
@@ -113,6 +115,21 @@ class TableRepo extends TransactionsRepo {
   final List<Map<String, dynamic>> bulkCalls = [];
   int listCalls = 0;
   ApiException? failWith;
+
+  /// 拿去教识别模型的样本。
+  final List<Map<String, dynamic>> learned = [];
+  int confirmAllCalls = 0;
+
+  @override
+  Future<void> learn(List<Map<String, dynamic>> samples) async => learned.addAll(samples);
+
+  @override
+  Future<({int confirmed, int left})> confirmAll() async {
+    confirmAllCalls++;
+    final error = failWith;
+    if (error != null) throw error;
+    return (confirmed: 5, left: 2);
+  }
 
   @override
   Future<TxPage> list(TxFilter filter, {String? cursor}) async {
@@ -441,6 +458,11 @@ void main() {
       expect(find.text('改好了 2 笔'), findsOneWidget);
       expect(find.textContaining('已选'), findsNothing);
       expect(repo.listCalls, greaterThan(before), reason: '改完重拉列表');
+      expect(
+        [for (final s in repo.learned) (s['text'], s['categoryId'], s['fundId'])],
+        [('巷口面馆', 'c2', null), ('滴滴出行', 'c2', null)],
+        reason: '改过的类别拿去教自动识别；没动的板块不教',
+      );
     });
 
     testWidgets('改类别时转账不发给服务端，提示里说清楚', (tester) async {
@@ -493,6 +515,10 @@ void main() {
         },
       ]);
       expect(find.text('改好了 2 笔'), findsOneWidget);
+      expect([for (final s in repo.learned) (s['text'], s['categoryId'], s['fundId'])], [
+        ('巷口面馆', null, 'f2'),
+        ('公司', null, 'f2'),
+      ]);
     });
 
     testWidgets('删除要二次确认：取消什么都不发，确定发 {ids, delete:true}', (tester) async {
@@ -784,6 +810,168 @@ void main() {
     });
   });
 
+  group('只看待确认时，一次全确认', () {
+    Future<void> onlyPending(WidgetTester tester) async {
+      ProviderScope.containerOf(tester.element(find.byType(TransactionsPage)))
+          .read(txFilterProvider.notifier)
+          .state = const TxFilter(status: 'pending', limit: TxListController.pageSize);
+      await tester.pumpAndSettle();
+    }
+
+    for (final width in [390.0, 1400.0]) {
+      testWidgets('${width.round()} 宽：平时没有这一行；点了就确认，拿不准的说一声', (tester) async {
+        final repo = TableRepo();
+        await pumpPage(tester, repo: repo, width: width);
+        expect(find.byKey(const ValueKey('tx-confirm-all')), findsNothing);
+        await onlyPending(tester);
+        final before = repo.listCalls;
+        await tester.tap(find.byKey(const ValueKey('tx-confirm-all')));
+        await tester.pumpAndSettle();
+        expect(repo.confirmAllCalls, 1);
+        expect(repo.listCalls, greaterThan(before), reason: '确认完重拉列表');
+        expect(find.text('确认了 5 笔，剩下 2 笔拿不准，点进去看一眼'), findsOneWidget);
+      });
+    }
+
+    testWidgets('没确认成就在列表上面说清楚，能重试', (tester) async {
+      final repo = TableRepo()..failWith = const ApiException(0, 'network', '连不上服务器');
+      await pumpPage(tester, repo: repo, width: 390);
+      await onlyPending(tester);
+      await tester.tap(find.byKey(const ValueKey('tx-confirm-all')));
+      await tester.pumpAndSettle();
+      expect(find.text('没确认成：连不上服务器'), findsOneWidget);
+      repo.failWith = null;
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(repo.confirmAllCalls, 2);
+      expect(find.text('没确认成：连不上服务器'), findsNothing);
+    });
+  });
+
+  group('筛过之后，列表顶上写明在看哪些账', () {
+    TxFilter current(WidgetTester tester) =>
+        ProviderScope.containerOf(tester.element(find.byType(TransactionsPage))).read(txFilterProvider);
+
+    Future<void> filter(WidgetTester tester, TxFilter next) async {
+      ProviderScope.containerOf(tester.element(find.byType(TransactionsPage)))
+          .read(txFilterProvider.notifier)
+          .state = next;
+      await tester.pumpAndSettle();
+    }
+
+    final bar = find.byKey(const ValueKey('tx-filter-bar'));
+    final clear = find.byKey(const ValueKey('tx-filter-clear'));
+
+    for (final width in [390.0, 1400.0]) {
+      testWidgets('${width.round()} 宽：平时没有；从分析页点进来就写清楚，「清除」不动搜索词', (tester) async {
+        await pumpPage(tester, repo: TableRepo(), width: width);
+        expect(bar, findsNothing);
+
+        await filter(
+          tester,
+          TxFilter(
+            from: DateTime(2026, 12),
+            to: DateTime(2026, 12, 31),
+            type: Transaction.typeExpense,
+            categoryId: 'c1',
+            q: '面馆',
+            limit: TxListController.pageSize,
+          ),
+        );
+        expect(find.descendant(of: bar, matching: find.text('2026年12月・支出・餐饮')), findsOneWidget);
+        // 一行字已经说清楚了，漏斗上不再挂一个数。
+        expect(find.byType(Badge), findsNothing);
+
+        await tester.tap(clear);
+        await tester.pumpAndSettle();
+        expect(bar, findsNothing);
+        expect(current(tester).q, '面馆');
+        expect(current(tester).from, isNull);
+        expect(current(tester).categoryId, isNull);
+      });
+    }
+
+    testWidgets('只有搜索词：搜索框里已经写着，不多一行', (tester) async {
+      await pumpPage(tester, repo: TableRepo(), width: 390);
+      await filter(tester, const TxFilter(q: '面馆', limit: TxListController.pageSize));
+      expect(bar, findsNothing);
+    });
+
+    testWidgets('一条都没有时只留空状态里那个「清除筛选」', (tester) async {
+      await pumpPage(tester, repo: TableRepo()..items = [], width: 390);
+      await filter(tester, const TxFilter(fundId: 'f2', limit: TxListController.pageSize));
+      expect(find.descendant(of: bar, matching: find.text('旅行基金')), findsOneWidget);
+      expect(clear, findsNothing);
+      expect(find.text('清除筛选'), findsOneWidget);
+    });
+
+    test('时间怎么写', () {
+      expect(txRangeLabel(null, null), '不限');
+      expect(txRangeLabel(DateTime(2026, 2), DateTime(2026, 2, 28)), '2026年2月');
+      expect(txRangeLabel(DateTime(2026, 2), DateTime(2026, 2, 20)), '2026-02-01 至 2026-02-20');
+      expect(txRangeLabel(DateTime(2025, 12), DateTime(2026, 12, 31)), '2025-12-01 至 2026-12-31');
+      expect(txRangeLabel(DateTime(2026, 2, 3), null), '2026-02-03 起');
+      expect(txRangeLabel(null, DateTime(2026, 2, 3)), '截至 2026-02-03');
+    });
+
+    test('条件逐个写出来；名字找不到（已经删了）也不写 id', () {
+      expect(describeTxFilter(const TxFilter(), ledger), '');
+      expect(describeTxFilter(const TxFilter(q: '面馆'), ledger), '');
+      expect(
+        describeTxFilter(
+          const TxFilter(
+            status: 'pending',
+            source: 'notification',
+            offBalance: true,
+            fundId: 'f1',
+            accountId: 'a1',
+            memberId: 'm1',
+          ),
+          ledger,
+        ),
+        '待确认・通知・不计入余额・家庭公共・微信・爸爸',
+      );
+      expect(describeTxFilter(const TxFilter(categoryId: 'gone'), ledger), '某个类别');
+      expect(describeTxFilter(const TxFilter(categoryId: 'c1'), null), '某个类别');
+    });
+  });
+
+  group('别的页面换了条件', () {
+    TextEditingController searchOf(WidgetTester tester) =>
+        tester.widget<TextField>(find.byType(TextField)).controller!;
+
+    void filter(WidgetTester tester, TxFilter next) =>
+        ProviderScope.containerOf(tester.element(find.byType(TransactionsPage)))
+            .read(txFilterProvider.notifier)
+            .state = next;
+
+    testWidgets('搜索框跟着变：不再写着上一次搜的词', (tester) async {
+      await pumpPage(tester, repo: TableRepo(), width: 390);
+      await tester.enterText(find.byType(TextField), '面馆');
+      await tester.pumpAndSettle(const Duration(seconds: 1));
+
+      // 首页点「还有 N 笔待确认」过来：条件里没有搜索词。
+      filter(tester, const TxFilter(status: 'pending', limit: TxListController.pageSize));
+      await tester.pumpAndSettle();
+      expect(searchOf(tester).text, isEmpty);
+
+      filter(tester, const TxFilter(q: '滴滴', limit: TxListController.pageSize));
+      await tester.pumpAndSettle();
+      expect(searchOf(tester).text, '滴滴');
+    });
+
+    testWidgets('正打着字不去动它', (tester) async {
+      await pumpPage(tester, repo: TableRepo(), width: 390);
+      await tester.enterText(find.byType(TextField), '面');
+      await tester.pump(const Duration(milliseconds: 50));
+      filter(tester, const TxFilter(type: 'expense', limit: TxListController.pageSize));
+      await tester.pump();
+      expect(searchOf(tester).text, '面');
+      await tester.pumpAndSettle(const Duration(seconds: 1));
+      expect(searchOf(tester).text, '面');
+    });
+  });
+
   group('窄屏与中屏', () {
     testWidgets('400 宽仍是原来的按日分组列表，没有表格与复选框', (tester) async {
       await pumpPage(tester, repo: TableRepo(), width: 400);
@@ -805,11 +993,13 @@ void main() {
 
   group('导入入口', () {
     for (final width in [400.0, 1400.0]) {
-      testWidgets('${width.toInt()} 宽顶栏有「导入」，点了往 /import 走', (tester) async {
+      testWidgets('${width.toInt()} 宽顶栏有「导入账单」，点了往 /import 走', (tester) async {
         await pumpPage(tester, repo: TableRepo(), width: width);
 
-        expect(find.byTooltip('导入'), findsOneWidget);
-        await tester.tap(find.byTooltip('导入'));
+        // 手机上只有图标（悬停说明里是这几个字），有导航轨的宽度把字写出来。
+        expect(find.byTooltip('导入账单'), width < 600 ? findsOneWidget : findsNothing);
+        expect(find.text('导入账单'), width < 600 ? findsNothing : findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('tx-import')));
         await tester.pumpAndSettle();
 
         expect(find.text('导入页'), findsOneWidget);

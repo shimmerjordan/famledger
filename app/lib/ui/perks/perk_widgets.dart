@@ -158,8 +158,8 @@ class OptionalDayButton extends StatelessWidget {
 
 /// 一项权益：名字、「去优酷领」、类型 · 额度；N 选 1 下面一排选项。点开编辑。
 ///
-/// [detailed] 为真（会员详情）时再写领取路径、有效期、面值、限制条件、它带出的派生会员和备注，
-/// 填了领取链接的右边有「打开领取链接」。给了 [status] 再单独一行写本期进度（「本月 1/4 · 可用 3 次」）。
+/// [detailed] 为真（会员详情）时再写面值、领取路径、有效期、限制条件、它带出的派生会员和备注，
+/// 填了领取链接的右边有「打开领取链接」。给了 [status] 就在名字下面先写本期进度（「本月 1/4 · 可用 3 次」）。
 class BenefitTile extends StatelessWidget {
   const BenefitTile({
     super.key,
@@ -184,9 +184,15 @@ class BenefitTile extends StatelessWidget {
     final b = node.benefit;
     final elsewhere = b.isChoice ? null : claimElsewhere(data, b, membership);
     final lines = <String>[
-      b.isChoice ? 'N 选 1 · ${quotaLabel(b.quota)}' : '${b.kindLabel} · ${quotaLabel(b.quota)}',
+      [
+        b.isChoice ? 'N 选 1' : b.kindLabel,
+        quotaLabel(b.quota),
+        if (detailed && b.faceValueCents != null) '面值 ${Money.format(b.faceValueCents!)}',
+        if (detailed && b.myValueCents != null) '我估 ${Money.format(b.myValueCents!)}',
+      ].join(' · '),
       if (detailed) ..._details(b),
     ];
+    final facts = Text(lines.join('\n'), style: theme.textTheme.bodySmall);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -214,18 +220,21 @@ class BenefitTile extends StatelessWidget {
                 ),
             ],
           ),
-          subtitle: Text(lines.join('\n'), style: theme.textTheme.bodySmall),
+          subtitle: status == null
+              ? facts
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      perkStatusLine(status!),
+                      key: ValueKey('benefit-status-${b.id}'),
+                      style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.primary),
+                    ),
+                    facts,
+                  ],
+                ),
           trailing: detailed && b.claimUrl != null ? ClaimLinkButton(b.claimUrl!, key: ValueKey('claim-link-${b.id}')) : null,
         ),
-        if (status != null)
-          Padding(
-            padding: EdgeInsets.fromLTRB(indent, 0, LedgerLayout.pagePadding, 8),
-            child: Text(
-              perkStatusLine(status!),
-              key: ValueKey('benefit-status-${b.id}'),
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.primary),
-            ),
-          ),
         if (detailed && b.limits.isNotEmpty)
           Padding(
             padding: EdgeInsets.fromLTRB(indent, 0, LedgerLayout.pagePadding, 8),
@@ -262,10 +271,6 @@ class BenefitTile extends StatelessWidget {
   }
 
   List<String> _details(Benefit b) {
-    final value = [
-      if (b.faceValueCents != null) '面值 ${Money.format(b.faceValueCents!)}',
-      if (b.myValueCents != null) '我估 ${Money.format(b.myValueCents!)}',
-    ];
     final window = switch ((b.validFrom, b.validUntil)) {
       (null, null) => null,
       (final from?, null) => '有效期 $from 起',
@@ -279,7 +284,6 @@ class BenefitTile extends StatelessWidget {
     return [
       if (b.claimHow != null) '领取：${b.claimHow}',
       ?window,
-      if (value.isNotEmpty) value.join(' · '),
       if (derived.isNotEmpty) '已带出：${derived.join('、')}',
       if (b.note != null) b.note!,
     ];

@@ -120,20 +120,33 @@ void main() {
       final tx = await build(server).repo.create(draft());
       expect(tx.id, 't1');
       expect(tx.amountCents, 3250);
-      expect(tx.serverDuplicate, isFalse);
+      expect(tx.sameAs, isNull);
     });
 
-    test('顶层 duplicate:true 变成 serverDuplicate（不写进 JSON）', () async {
+    test('早就记过的：顶层 sameAs 说是哪一笔（不写进 JSON）', () async {
       final server = FakeServer({
         'POST /api/v1/transactions': (req) => {
           'transaction': txRow('t1', status: 'duplicate'),
           'duplicate': true,
+          'sameAs': {'id': 't0', 'name': '洗衣机'},
         },
       });
       final tx = await build(server).repo.create(draft());
-      expect(tx.serverDuplicate, isTrue);
+      expect((tx.sameAs?.id, tx.sameAs?.name), ('t0', '洗衣机'));
       expect(tx.status, 'duplicate');
-      expect(tx.toJson().containsKey('serverDuplicate'), isFalse);
+      expect(tx.toJson().containsKey('sameAs'), isFalse);
+    });
+
+    test('余额是后来填准的：记、改、删都把 balanceHeld 带回来', () async {
+      final server = FakeServer({
+        'POST /api/v1/transactions': (req) => {'transaction': txRow('t1'), 'balanceHeld': true},
+        'PATCH /api/v1/transactions/t1': (req) => {'transaction': txRow('t1'), 'balanceHeld': true},
+        'DELETE /api/v1/transactions/t1': (req) => {'ok': true, 'balanceHeld': true},
+      });
+      final repo = build(server).repo;
+      expect((await repo.create(draft())).balanceHeld, isTrue);
+      expect((await repo.update('t1', {'note': '补记'})).balanceHeld, isTrue);
+      expect(await repo.delete('t1'), isTrue);
     });
 
     test('create 发出去的是本地墙上时间带偏移，不是 Z', () async {
@@ -904,6 +917,152 @@ void _listCacheTests() {
         throwsA(isA<ApiException>()),
         reason: '翻页从不缓存',
       );
+    });
+  });
+  group('周期账单', () {
+    test('create 带回「顶掉了自动记的哪一笔」；平时没有', () async {
+      var replaced = true;
+      final server = FakeServer({
+        'POST /api/v1/transactions': (req) => {
+          'transaction': txRow('t1'),
+          if (replaced) 'replaced': {'id': 't0', 'recurringId': 'r1', 'name': '房贷'},
+        },
+      });
+      final repo = build(server).repo;
+      final tx = await repo.create(draft());
+      expect(tx.replaced?.id, 't0');
+      expect(tx.replaced?.name, '房贷');
+      expect(tx.toJson().containsKey('replaced'), isFalse, reason: '只在这一次响应里有意义');
+      replaced = false;
+      expect((await repo.create(draft())).replaced, isNull);
+    });
+
+    test('get 带上它属于哪条周期账单', () async {
+      final server = FakeServer({
+        'GET /api/v1/transactions/t1': (req) => {'transaction': txRow('t1'), 'recurringId': 'r1'},
+        'GET /api/v1/transactions/t2': (req) => {'transaction': txRow('t2'), 'recurringId': null},
+      });
+      final repo = build(server).repo;
+      expect((await repo.get('t1')).recurringId, 'r1');
+      expect((await repo.get('t2')).recurringId, isNull);
+    });
+  });
+
+  group('全部确认', () {
+    test('翻完所有页再一次提交；没类别的、疑似转账的、周期估的金额留下来给人看', () async {
+      Map<String, dynamic> pending(String id, [Map<String, dynamic> extra = const {}]) => {
+        ...txRow(id, clientId: 'cid-$id', status: 'pending'),
+        'categoryId': 'c1',
+        ...extra,
+      };
+      final server = FakeServer({
+        'GET /api/v1/transactions': (req) => req.url.queryParameters['cursor'] == null
+            ? {
+                'items': [
+                  pending('a'),
+                  pending('b', {'categoryId': null}),
+                  pending('c', {'note': '疑似转账，请确认类型'}),
+                ],
+                'nextCursor': 'next',
+              }
+            : {
+                'items': [
+                  pending('d', {'source': 'recurring'}),
+                  pending('e', {'type': 'transfer', 'categoryId': null, 'toAccountId': 'acc2'}),
+                ],
+                'nextCursor': null,
+              },
+        'POST /api/v1/transactions/bulk': (req) => {
+          'updated': ((jsonDecode(req.body) as Map)['ids'] as List).length,
+        },
+      });
+      final result = await build(server).repo.confirmAll();
+      expect(result, (confirmed: 2, left: 3));
+      expect(server.seen.first.url.queryParameters, {'status': 'pending', 'limit': '200'});
+      final body = jsonDecode(server.seen.last.body) as Map<String, dynamic>;
+      expect(body['ids'], ['a', 'e'], reason: '成对的转账本来就没有类别，不算拿不准');
+      expect(body['patch'], {'status': 'confirmed'});
+      expect(server.countOf('POST /api/v1/transactions/bulk'), 1);
+    });
+
+    test('一条能确认的都没有就不发请求；断网直接抛', () async {
+      final server = FakeServer({
+        'GET /api/v1/transactions': (req) => {
+          'items': [txRow('a', status: 'pending')],
+          'nextCursor': null,
+        },
+      });
+      final repo = build(server).repo;
+      expect(await repo.confirmAll(), (confirmed: 0, left: 1));
+      expect(server.countOf('POST /api/v1/transactions/bulk'), 0);
+      server.offline = true;
+      await expectLater(repo.confirmAll(), throwsA(isA<ApiException>()));
+    });
+  });
+
+  group('删除后撤销', () {
+    test('在线：删掉、再叫服务端恢复', () async {
+      final server = FakeServer({
+        'DELETE /api/v1/transactions/t1': (req) => {'transaction': txRow('t1')},
+        'POST /api/v1/transactions/t1/restore': (req) => {'transaction': txRow('t1')},
+      });
+      final b = build(server);
+      final undo = (await b.repo.deleteWithUndo('t1')).undo;
+      expect(server.calls, ['DELETE /api/v1/transactions/t1']);
+      await undo();
+      expect(server.calls.last, 'POST /api/v1/transactions/t1/restore');
+      expect(await b.outbox.pending(), isEmpty);
+    });
+
+    test('断网：删除排着队，撤销就从队列里拿掉，不用联网', () async {
+      final server = FakeServer()..offline = true;
+      final b = build(server);
+      final undo = (await b.repo.deleteWithUndo('t1')).undo;
+      expect((await b.outbox.pending()).single.op, 'delete');
+      await undo();
+      expect(await b.outbox.pending(), isEmpty);
+    });
+
+    test('断网时改过再删：撤销后那次改动还排着', () async {
+      final server = FakeServer()..offline = true;
+      final b = build(server);
+      await b.repo.update('t1', {'amountCents': 900});
+      final undo = (await b.repo.deleteWithUndo('t1')).undo;
+      await undo();
+      final left = (await b.outbox.pending()).single;
+      expect(left.op, 'patch');
+      expect(left.payload['amountCents'], 900);
+    });
+
+    test('还没发出去的新账：删了就地丢掉，撤销放回队列', () async {
+      final server = FakeServer()..offline = true;
+      final b = build(server);
+      await b.outbox.enqueue(
+        OutboxItem(
+          clientId: 'cid-1',
+          op: OutboxItem.opCreate,
+          payload: draft().toJson(),
+          queuedAt: DateTime.utc(2026, 9, 12),
+        ),
+      );
+      final undo = (await b.repo.deleteWithUndo('cid-1')).undo;
+      expect(await b.outbox.pending(), isEmpty, reason: '从来没发过，不用留删除记录');
+      await undo();
+      expect((await b.repo.pendingLocal()).single.clientId, 'cid-1');
+    });
+
+    test('断网删的，撤销之前网通了、已经删到服务端：改叫服务端恢复', () async {
+      final server = FakeServer({
+        'DELETE /api/v1/transactions/t1': (req) => {'transaction': txRow('t1')},
+        'POST /api/v1/transactions/t1/restore': (req) => {'transaction': txRow('t1')},
+      })..offline = true;
+      final b = build(server);
+      final undo = (await b.repo.deleteWithUndo('t1')).undo;
+      server.offline = false;
+      await b.repo.flushOutbox();
+      expect(await b.outbox.pending(), isEmpty);
+      await undo();
+      expect(server.calls.last, 'POST /api/v1/transactions/t1/restore');
     });
   });
 }

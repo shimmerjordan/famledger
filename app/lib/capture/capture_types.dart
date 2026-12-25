@@ -154,6 +154,7 @@ class CaptureDraft {
     required this.amountCents,
     required this.occurredAt,
     this.accountId,
+    this.accountGuessed = false,
     this.fundId,
     this.categoryId,
     required this.memberId,
@@ -175,6 +176,9 @@ class CaptureDraft {
   final int amountCents;
   final DateTime occurredAt;
   final String? accountId;
+
+  /// 账户是猜的，通知里没写（见 [ClassifyResult.accountGuessed]）。
+  final bool accountGuessed;
   final String? fundId;
   final String? categoryId;
   final String memberId;
@@ -197,6 +201,7 @@ class CaptureDraft {
         'amountCents': amountCents,
         'occurredAt': isoLocal(occurredAt),
         if (accountId != null) 'accountId': accountId,
+        if (accountGuessed) 'accountGuessed': true,
         if (fundId != null) 'fundId': fundId,
         if (categoryId != null) 'categoryId': categoryId,
         'memberId': memberId,
@@ -216,6 +221,7 @@ class CaptureDraft {
         amountCents: (json['amountCents'] as num).toInt(),
         occurredAt: DateTime.parse(json['occurredAt'] as String).toLocal(),
         accountId: json['accountId'] as String?,
+        accountGuessed: json['accountGuessed'] == true,
         fundId: json['fundId'] as String?,
         categoryId: json['categoryId'] as String?,
         memberId: (json['memberId'] as String?) ?? '',
@@ -236,6 +242,7 @@ class CaptureDraft {
     String? accountId,
     String? fundId,
     String? categoryId,
+    bool clearCategory = false,
     String? memberId,
     String? merchant,
     String? note,
@@ -248,8 +255,9 @@ class CaptureDraft {
         amountCents: amountCents ?? this.amountCents,
         occurredAt: occurredAt ?? this.occurredAt,
         accountId: accountId ?? this.accountId,
+        accountGuessed: accountId == null && accountGuessed,
         fundId: fundId ?? this.fundId,
-        categoryId: categoryId ?? this.categoryId,
+        categoryId: categoryId ?? (clearCategory ? null : this.categoryId),
         memberId: memberId ?? this.memberId,
         merchant: merchant ?? this.merchant,
         note: note ?? this.note,

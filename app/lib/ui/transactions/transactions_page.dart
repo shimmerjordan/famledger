@@ -13,8 +13,10 @@ import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
 import '../../data/repos/transactions_repo.dart';
 import '../widgets/widgets.dart';
+import 'tx_actions.dart';
 import 'tx_bulk_dialogs.dart';
 import 'tx_filter_sheet.dart';
+import 'tx_learning.dart';
 import 'tx_providers.dart';
 import 'tx_table.dart';
 import 'tx_tile.dart';
@@ -116,6 +118,11 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
         .setFilter(const TxFilter(limit: TxListController.pageSize));
   }
 
+  /// 筛选条上的「清除」：搜索词还在搜索框里写着，留着不动。
+  Future<void> _clearFacets() => ref
+      .read(txListProvider.notifier)
+      .setFilter(TxFilter(q: ref.read(txFilterProvider).q, limit: TxListController.pageSize));
+
   /// 当前列表里被勾上的那些（换了筛选、删掉了的不算）。
   List<Transaction> _chosen() {
     final items = ref.read(txListProvider).valueOrNull?.items ?? const [];
@@ -172,6 +179,7 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
       [for (final tx in plain) tx.id],
       patch: {'categoryId': id},
       done: _doneText(plain.length, chosen.length - plain.length, '类别'),
+      teach: (repo) => teachModel(repo, plain, categoryId: id),
     );
   }
 
@@ -193,6 +201,7 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
       [for (final tx in plain) tx.id],
       patch: {'fundId': id},
       done: _doneText(plain.length, chosen.length - plain.length, '板块'),
+      teach: (repo) => teachModel(repo, plain, fundId: id),
     );
   }
 
@@ -227,28 +236,43 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
     );
   }
 
-  /// 走 `POST /transactions/bulk`：成功就刷新、清空选择；失败把服务端的那句
-  /// 中文贴在表头下面，选择原样留着好重试。
-  Future<void> _runBulk(
-    List<String> ids, {
-    Map<String, dynamic>? patch,
-    bool delete = false,
-    required String done,
-  }) async {
+  /// 「待确认」里的一次全确认掉；拿不准的留着。
+  Future<void> _confirmAll() async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _bulkError = null;
     });
     try {
-      await ref
-          .read(transactionsRepoProvider)
-          .bulk(ids, patch: patch, delete: delete);
-      ref.invalidate(txListProvider);
-      ref.invalidate(txDetailProvider);
-      ref.invalidate(recentTxProvider);
-      ref.invalidate(pendingTxProvider);
-      ref.invalidate(statsProvider);
+      await confirmAllPending(context, ref);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _bulkError = (message: '没确认成：${describeError(error)}', retry: _confirmAll));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// 走 `POST /transactions/bulk`：成功就刷新、清空选择；失败把服务端的那句
+  /// 中文贴在表头下面，选择原样留着好重试。[teach] 是改成之后拿去教识别模型的那一步。
+  Future<void> _runBulk(
+    List<String> ids, {
+    Map<String, dynamic>? patch,
+    bool delete = false,
+    required String done,
+    void Function(TransactionsRepo repo)? teach,
+  }) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _bulkError = null;
+    });
+    final container = ProviderScope.containerOf(context, listen: false);
+    final repo = ref.read(transactionsRepoProvider);
+    try {
+      await repo.bulk(ids, patch: patch, delete: delete);
+      teach?.call(repo);
+      refreshTxViews(container);
       if (!mounted) return;
       setState(_selected.clear);
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(done)));
@@ -257,7 +281,7 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
       setState(
         () => _bulkError = (
           message: '${delete ? '没删成' : '没改成'}：${describeError(error)}',
-          retry: () => _runBulk(ids, patch: patch, delete: delete, done: done),
+          retry: () => _runBulk(ids, patch: patch, delete: delete, done: done, teach: teach),
         ),
       );
     } finally {
@@ -344,13 +368,16 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
     final list = ref.watch(txListProvider);
     final ledger = ref.watch(ledgerProvider).valueOrNull;
     final filter = ref.watch(txFilterProvider);
-    final activeCount = filter.activeCount - (filter.q?.isEmpty ?? true ? 0 : 1);
-    final hasRange = filter.from != null || filter.to != null;
+    final filterSummary = describeTxFilter(filter, ledger);
+    final loaded = list.valueOrNull;
     final wide = widthClassOf(context) == WidthClass.expanded;
 
     // 换了条件，勾着的那些多半已经不在眼前了；留着只会误删看不见的行。
-    ref.listen<TxFilter>(txFilterProvider, (_, _) {
+    ref.listen<TxFilter>(txFilterProvider, (_, next) {
       if (_selected.isNotEmpty || _bulkError != null) _clearSelection();
+      // 别的页面换了条件（首页「还有 N 笔待确认」、板块的「全部」）：搜索框跟着变，别还写着上一次搜的词。
+      final q = next.q ?? '';
+      if (!(_debounce?.isActive ?? false) && _search.text.trim() != q.trim()) _search.text = q;
     });
 
     return FocusScope(
@@ -361,19 +388,25 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
         appBar: AppBar(
           title: const Text('账单'),
           actions: [
-            IconButton(
-              tooltip: '导入',
-              onPressed: () => context.push('/import'),
-              icon: const Icon(Icons.upload_file_outlined),
-            ),
+            // 有导航轨的宽度放得下字，就把字写出来；手机上只留图标。
+            if (addButtonInAppBar(context))
+              AppBarAddButton(
+                key: const ValueKey('tx-import'),
+                label: '导入账单',
+                icon: Icons.upload_file_outlined,
+                onPressed: () => context.push('/import'),
+              )
+            else
+              IconButton(
+                key: const ValueKey('tx-import'),
+                tooltip: '导入账单',
+                onPressed: () => context.push('/import'),
+                icon: const Icon(Icons.upload_file_outlined),
+              ),
             IconButton(
               tooltip: '筛选',
               onPressed: ledger == null ? null : () => _openFilter(ledger),
-              icon: Badge(
-                isLabelVisible: activeCount > 0 || hasRange,
-                label: Text('${activeCount + (hasRange ? 1 : 0)}'),
-                child: const Icon(Icons.filter_list),
-              ),
+              icon: const Icon(Icons.filter_list),
             ),
             const ThemeModeButton(),
           ],
@@ -426,14 +459,30 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
                   ? const LinearProgressIndicator(minHeight: 2)
                   : null,
             ),
-            if (wide && _bulkError != null)
+            if (_bulkError != null)
               TxBulkError(
                 message: _bulkError!.message,
                 onRetry: _bulkError!.retry,
                 onClose: () => setState(() => _bulkError = null),
               ),
             // 断网时首屏是本机缓存顶上的：说一声，别让人以为这就是最新的。
-            if (list.valueOrNull?.stale ?? false) const _OfflineNotice(),
+            if (loaded?.stale ?? false)
+              OfflineNotice(
+                key: const ValueKey('tx-offline-notice'),
+                what: '账单',
+                onRetry: () => ref.read(txListProvider.notifier).refresh(),
+              ),
+            if (filterSummary.isNotEmpty)
+              _FilterBar(
+                summary: filterSummary,
+                // 一条都没有时，下面的空状态已经给了「清除筛选」。
+                onClear: loaded != null && loaded.items.isEmpty ? null : _clearFacets,
+                canConfirmAll: filter.status == 'pending' && (loaded?.items.isNotEmpty ?? false),
+                onConfirmAll: _busy ? null : _confirmAll,
+                padding: wide
+                    ? const EdgeInsets.fromLTRB(LedgerLayout.widePagePadding, 4, 12, 0)
+                    : const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 4, 4, 0),
+              ),
             Expanded(
               child: RefreshIndicator(
                 onRefresh: () => ref.read(txListProvider.notifier).refresh(),
@@ -477,29 +526,60 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
   }
 }
 
-/// 「离线中，显示的是上次同步的账单」。
-class _OfflineNotice extends StatelessWidget {
-  const _OfflineNotice();
+/// 筛过之后列表顶上的一行：现在在看哪些账，一下清掉。
+///
+/// 从分析页、首页点进来的人没开过筛选弹层，得在这里看见「这不是全部」。
+/// 只看「待确认」时多一个「全部确认」：对得上的一次确认完。
+class _FilterBar extends StatelessWidget {
+  const _FilterBar({
+    required this.summary,
+    required this.onClear,
+    required this.canConfirmAll,
+    required this.onConfirmAll,
+    required this.padding,
+  });
+
+  final String summary;
+  final VoidCallback? onClear;
+  final bool canConfirmAll;
+  final VoidCallback? onConfirmAll;
+  final EdgeInsets padding;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Container(
-      key: const ValueKey('tx-offline-notice'),
-      width: double.infinity,
-      color: LedgerColors.of(context).warningContainer,
-      padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding, vertical: 8),
-      child: Row(
-        children: [
-          Icon(Icons.cloud_off_outlined, size: 18, color: theme.colorScheme.onSurface),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '连不上服务器，显示的是上次同步的账单',
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurface),
+    return Padding(
+      key: const ValueKey('tx-filter-bar'),
+      padding: padding,
+      child: ConstrainedBox(
+        // 「清除」画不画，这一行都一样高，列表不跟着跳。
+        constraints: const BoxConstraints(minHeight: 48),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(summary, style: theme.textTheme.bodyMedium),
+                  if (canConfirmAll) Text('拿不准的会留下来给你看', style: theme.textTheme.bodySmall),
+                ],
+              ),
             ),
-          ),
-        ],
+            if (canConfirmAll)
+              TextButton(
+                key: const ValueKey('tx-confirm-all'),
+                onPressed: onConfirmAll,
+                child: const Text('全部确认'),
+              ),
+            if (onClear != null)
+              TextButton(
+                key: const ValueKey('tx-filter-clear'),
+                onPressed: onClear,
+                child: const Text('清除'),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -540,10 +620,12 @@ class _List extends StatelessWidget {
                 )
               : EmptyState(
                   title: '还没有流水',
-                  message: '记一笔，或者打开自动记账让它自己进来。',
+                  message: '记一笔，或者把支付宝、微信的账单文件一次导进来。',
                   icon: Icons.receipt_long_outlined,
                   actionLabel: '记一笔',
                   onAction: () => context.push('/transactions/new'),
+                  secondaryLabel: '导入账单',
+                  onSecondary: () => context.push('/import'),
                 ),
         ],
       );

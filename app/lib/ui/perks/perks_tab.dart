@@ -95,7 +95,7 @@ class _PerksTabState extends ConsumerState<PerksTab> {
                 banner,
                 const SizedBox(height: 40),
                 EmptyState(
-                  title: '还没记会员卡',
+                  title: '还没有会员卡',
                   message: '88VIP、京东 PLUS、信用卡……把权益说明粘进来，AI 帮你拆成卡和权益、记下要去哪个平台领。',
                   icon: Icons.card_membership_outlined,
                   actionLabel: '智能导入',
@@ -158,7 +158,7 @@ class _PerksTabState extends ConsumerState<PerksTab> {
             main: list,
             sideWidth: LedgerLayout.detailPaneWidth,
             side: shown == null
-                ? const EmptyState(title: '选一张卡看详情', compact: true)
+                ? null
                 : MembershipDetailView(
                     key: ValueKey('perks-side-$shown'),
                     id: shown,
@@ -332,7 +332,7 @@ class _PerksList extends ConsumerWidget {
     final theme = Theme.of(context);
     final groups = groupByClaimPlatform(memberships: cards, benefits: data.benefits, platforms: data.platforms);
     if (groups.isEmpty) {
-      return const [EmptyState(title: '还没记权益', message: '到会员详情里给卡加上权益，这里就按领取平台排好。', compact: true)];
+      return const [EmptyState(title: '还没有权益', message: '到会员详情里给卡加上权益，这里就按领取平台排好。', compact: true)];
     }
     return [
       for (final g in groups) ...[

@@ -24,6 +24,9 @@ FROM ghcr.io/cirruslabs/flutter:3.32.1 AS web
 # 只拷 app/：server/ 的改动不该让这一层缓存失效。仓库根的 .dockerignore 已经把
 # app/.dart_tool、app/android/.gradle、app/ios/Pods 这些挡在外面了。
 COPY app/ /src/app/
+# 版本号从 CHANGELOG 里取（scripts/version.sh），「关于」页显示的就是它。
+COPY CHANGELOG.md /src/
+COPY scripts/version.sh /src/scripts/
 WORKDIR /src/app
 
 # pub get 与 build 放在同一个 RUN：分开写只会多一层，而 pub 的缓存本来就不跨层复用。
@@ -37,7 +40,7 @@ WORKDIR /src/app
 # 报一句和 Flutter 毫无关系的 git 错。cirruslabs 的镜像目前不会踩到，但这行成本为零。
 RUN git config --global --add safe.directory '*' \
  && flutter pub get \
- && flutter build web --release
+ && flutter build web --release --build-name="$(bash /src/scripts/version.sh)"
 
 # ── 第二阶段：运行镜像（与 deploy/Dockerfile 完全一致，只有 web 产物来源不同）──
 FROM node:24-bookworm-slim

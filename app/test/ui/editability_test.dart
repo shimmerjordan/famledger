@@ -122,7 +122,7 @@ void main() {
       await settle(tester);
       expect(find.text('从哪个板块拨过来'), findsOneWidget);
       await tester.enterText(find.byKey(const ValueKey('allocate-amount')), '300');
-      await tapVisible(tester, find.text('旅行'));
+      await tapVisible(tester, find.byKey(const ValueKey('to-fund-f2')));
       await tapVisible(tester, find.widgetWithText(FilledButton, '拨进来'));
 
       final draft = repo.lastDraft!;
@@ -277,7 +277,8 @@ void main() {
       final field = find.byKey(const ValueKey('tx-to-amount'));
       expect(tester.widget<TextField>(field).controller!.text, '669.40');
       await tester.enterText(field, '670.12');
-      await tapVisible(tester, find.text('保存修改'));
+      await tester.pumpAndSettle();
+      await tapVisible(tester, find.byKey(const ValueKey('tx-submit')));
 
       expect(repo.lastPatch!['toAmountCents'], 67012);
     });

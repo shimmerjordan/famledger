@@ -3,7 +3,7 @@ import 'perk_math.dart';
 import 'perks.dart';
 
 // 会员权益 tab「本期」视图的分组（spec §5）：本期待领按领取平台分组、随时可用（不限次）、已完成（用完或跳过）。
-// 「要处理」来自 perk_agenda.dart。纯函数，吃 LedgerData 里的几张表。
+// 「待处理」来自 perk_agenda.dart。纯函数，吃 LedgerData 里的几张表。
 
 /// 「我 / 全家」（spec §3）：在用的卡里，[memberId] 为 null 看全家；否则只看这个人的和全家共用的。
 List<Membership> perkMemberships(List<Membership> memberships, {String? memberId}) => [

@@ -105,6 +105,10 @@ class SourceProfile {
   /// 必须命中其中之一才像该来源的真实通知（银行短信：必须有银行/卡号标记）。
   final List<String> requiredMarkers;
 
+  /// 银行说的话：站在银行卡那一头，和钱包正相反（「充值」是从卡里出去，「提现」是进来）。
+  bool get isBank => id == 'bank_sms' || id == 'bank_app';
+  bool get isWallet => id == 'alipay' || id == 'wechat' || id == 'unionpay';
+
   static const SourceProfile alipay = SourceProfile(
     id: 'alipay',
     channel: 'alipay',

@@ -80,6 +80,13 @@ class ImportDraft extends ChangeNotifier {
 
   int count(bool Function(ImportRow row) test) => rows.where(test).length;
 
+  /// 早就记过、这次不导的那几笔里，付款账户没写准、账单上写明了的：流水 id → 该改成哪个账户。
+  Map<String, String> get accountFixes => {
+    for (var i = 0; i < rows.length; i++)
+      if (!_included[i] && rows[i].isDuplicate && rows[i].fixAccountId != null)
+        rows[i].duplicateOf!: rows[i].fixAccountId!,
+  };
+
   /// 要提交的那些；[offBalance] 为真 = 这批不计入账户余额（核对页底栏的开关）。
   List<ImportItem> items({bool offBalance = false}) => [
     for (final i in includedIndices)

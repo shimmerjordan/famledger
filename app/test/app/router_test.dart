@@ -1,23 +1,31 @@
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:famledger/app/providers.dart';
+import 'package:famledger/ui/add_tx/add_tx_page.dart';
 import 'package:famledger/ui/assets/assets_page.dart';
 import 'package:famledger/ui/funds/funds_page.dart';
+import 'package:famledger/ui/settings/accounts_page.dart';
 import 'package:famledger/ui/settings/members_page.dart';
 import 'package:famledger/ui/settings/categories_page.dart';
 import 'package:famledger/app/theme_mode.dart';
 import 'package:famledger/app/router.dart';
 import 'package:famledger/app/shell.dart';
 import 'package:famledger/app/theme.dart';
+import 'package:famledger/capture/pipeline.dart' show kTransferNote;
 import 'package:famledger/data/local/local_store.dart';
 import 'package:famledger/data/local/secure_store.dart';
+import 'package:famledger/data/models/models.dart';
+import 'package:famledger/data/repos/ledger_repo.dart';
 import 'package:famledger/data/repos/session_repo.dart';
 import 'package:famledger/ui/settings/perk_reminder_page.dart';
+import 'package:famledger/ui/transactions/tx_providers.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-Future<ProviderContainer> boot({String? baseUrl, bool loggedIn = false}) async {
+Future<ProviderContainer> boot({String? baseUrl, bool loggedIn = false, List<Override> overrides = const []}) async {
   final secure = MemorySecureStore();
   if (baseUrl != null) secure.data[SessionRepo.baseUrlKey] = baseUrl;
   if (loggedIn) {
@@ -30,11 +38,19 @@ Future<ProviderContainer> boot({String? baseUrl, bool loggedIn = false}) async {
   }
   final repo = SessionRepo(secure: secure);
   await repo.restore();
+  // 这台设备同步过（至少有自己）；一次都没同步下来的样子在 ledger_gate_test。
+  final store = MemoryLocalStore();
+  await store.write(LedgerRepo.cacheKey, {
+    'members': [
+      {'id': 'm1', 'username': 'mama', 'displayName': '妈妈', 'role': 'admin'},
+    ],
+  });
   return ProviderContainer(
     overrides: [
-      localStoreProvider.overrideWithValue(MemoryLocalStore()),
+      localStoreProvider.overrideWithValue(store),
       secureStoreProvider.overrideWithValue(secure),
       sessionRepoProvider.overrideWithValue(repo),
+      ...overrides,
     ],
   );
 }
@@ -68,11 +84,14 @@ void main() {
     expect(find.text('连接你的家账服务器'), findsOneWidget);
   });
 
-  testWidgets('连接向导底部的检查地址跟着输入更新', (tester) async {
-    await pumpApp(tester, await boot());
-    await tester.enterText(find.byType(TextField), '192.168.1.5');
-    await tester.pump();
-    expect(find.text('会检查 http://192.168.1.5:48090/healthz 是否可达。'), findsOneWidget);
+  testWidgets('没连过服务器，直接打开登录页或首启页 → 还是从连接开始', (tester) async {
+    final container = await boot();
+    await pumpApp(tester, container);
+    for (final path in ['/login', '/setup']) {
+      container.read(routerProvider).go(path);
+      await tester.pumpAndSettle();
+      expect(find.text('连接你的家账服务器'), findsOneWidget, reason: path);
+    }
   });
 
   testWidgets('连过服务器但没登录 → 登录页', (tester) async {
@@ -94,6 +113,31 @@ void main() {
     expect(find.byTooltip('记一笔'), findsOneWidget);
   });
 
+  testWidgets('不是点底栏切过去的（系统返回、首页的「全部」），选中的底色也跟着走', (tester) async {
+    final container = await boot(baseUrl: 'https://ledger.example.com', loggedIn: true);
+    await pumpApp(tester, container);
+    /// 哪几个标签底下画着选中的底色：看图标左边那一块。
+    Future<List<String>> lit() async {
+      final page = tester.renderObject<RenderRepaintBoundary>(find.byType(RepaintBoundary).first);
+      final image = (await tester.runAsync(page.toImage))!;
+      final bytes = (await tester.runAsync(() => image.toByteData(format: ui.ImageByteFormat.rawRgba)))!;
+      final want = buildTheme(Brightness.light).colorScheme.primaryContainer;
+      return [
+        for (final d in kShellDestinations)
+          if (tester.getCenter(find.descendant(of: find.byType(NavigationBar), matching: find.text(d.label))) case final label
+              when Color(0xff000000 | bytes.getUint32(((label.dy.round() - 30) * image.width + label.dx.round() - 24) * 4) >> 8) == want)
+            d.label,
+      ];
+    }
+
+    expect(await lit(), ['首页']);
+    for (final (path, label) in [('/assets', '资产'), ('/home', '首页'), ('/transactions', '账单')]) {
+      container.read(routerProvider).go(path);
+      await tester.pumpAndSettle();
+      expect(await lit(), [label]);
+    }
+  });
+
   testWidgets('点「记一笔」推出记账页', (tester) async {
     await pumpApp(
       tester,
@@ -102,6 +146,36 @@ void main() {
     await tester.tap(find.byTooltip('记一笔'));
     await tester.pumpAndSettle();
     expect(find.text('记一笔'), findsWidgets);
+  });
+
+  testWidgets('地址栏里从一笔流水直接换到另一笔：上一笔没存的改动不带过来', (tester) async {
+    final container = await boot(
+      baseUrl: 'https://ledger.example.com',
+      loggedIn: true,
+      overrides: [
+        txDetailProvider.overrideWith(
+          (ref, id) async => Transaction(
+            id: id,
+            clientId: id,
+            type: Transaction.typeExpense,
+            amountCents: 5000,
+            occurredAt: DateTime(2026, 9, 12, 12, 30),
+            status: 'pending',
+            note: kTransferNote,
+          ),
+        ),
+      ],
+    );
+    await pumpApp(tester, container);
+    container.read(routerProvider).go('/transactions/a');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('转账・拨款'));
+    await tester.pumpAndSettle();
+    expect(find.text('记成支出'), findsNothing);
+
+    container.read(routerProvider).go('/transactions/b');
+    await tester.pumpAndSettle();
+    expect(find.text('记成支出'), findsOneWidget, reason: '带过来的话，这一笔会照上一笔选的账户存');
   });
 
   testWidgets('宽屏用导航轨而不是底部导航', (tester) async {
@@ -122,7 +196,7 @@ void main() {
     );
     await tester.tap(find.widgetWithText(FloatingActionButton, '记一笔'));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('save-tx-appbar')), findsOneWidget);
+    expect(find.byType(AddTxPage), findsOneWidget);
     // 外壳的轨在底下、离屏（不算）；整屏页自己带一条，高亮「账单」。
     expect(find.byType(NavigationRail), findsOneWidget);
     expect(tester.widget<NavigationRail>(find.byType(NavigationRail)).selectedIndex, 1);
@@ -133,11 +207,11 @@ void main() {
 
     await tester.tap(find.descendant(of: find.byType(NavigationRail), matching: find.text('我的')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('save-tx-appbar')), findsNothing);
+    expect(find.byType(AddTxPage), findsNothing);
     expect(find.byKey(const ValueKey('settings-pane')), findsOneWidget);
   });
 
-  testWidgets('切到「我的」：资产、账户、会员提醒都挪走了；导入账单在「智能与数据」里有入口', (tester) async {
+  testWidgets('切到「我的」：家庭、自动化、数据与设备三组；别处有正经入口的不再摆一份', (tester) async {
     await pumpApp(
       tester,
       await boot(baseUrl: 'https://ledger.example.com', loggedIn: true),
@@ -146,16 +220,17 @@ void main() {
     await tester.pumpAndSettle();
     Finder entry(String label) => find.descendant(of: find.byType(ListView).last, matching: find.text(label));
     expect(find.text('妈妈'), findsOneWidget);
-    expect(entry('成员'), findsOneWidget);
-    expect(entry('类别'), findsOneWidget);
+    for (final label in ['家庭', '成员', '账户', '财富', '类别', '预算', '币种与汇率', '自动化', '自动记账', '周期账单', 'AI 渠道']) {
+      expect(entry(label), findsOneWidget, reason: '「$label」该在「我的」里');
+    }
     // 设置页是懒加载列表，靠后的分组要滚到了才会建出来。
     await tester.dragUntilVisible(find.text('关于'), find.byType(ListView).last, const Offset(0, -200));
     expect(entry('服务器与账号'), findsOneWidget);
     expect(entry('关于'), findsOneWidget);
-    for (final gone in ['资产', '账户', '会员提醒']) {
+    // 资产是底栏的一项；导入账单在账单页顶栏；识别规则在自动记账里；会员提醒在会员权益的菜单里。
+    for (final gone in ['资产', '导入账单', '识别规则', '会员提醒']) {
       expect(entry(gone), findsNothing, reason: '「$gone」不该再在「我的」里');
     }
-    expect(entry('导入账单'), findsOneWidget, reason: '账单页那个入口藏在图标里，「我的」再给一个');
   });
 
   testWidgets('宽屏「我的」：左边入口、右边嵌着子页（默认成员），点「类别」右边换成类别页；右上角能切外观', (tester) async {
@@ -171,13 +246,23 @@ void main() {
     expect(find.byType(CategoriesPage), findsOneWidget);
     expect(find.byType(MembersPage), findsNothing);
     expect(find.byType(ListTile).evaluate().where((e) => (e.widget as ListTile).selected).length, 1, reason: '选中的入口高亮');
+    await tester.tap(find.byKey(const ValueKey('settings-entry-/settings/accounts')));
+    await tester.pumpAndSettle();
+    expect(find.byType(AccountsPage), findsOneWidget);
 
-    // 外观：顶栏右上角的按钮轮换，「外观」那一行也能直接选；都记进本机。
+    // 外观：顶栏右上角的按钮轮换，「外观」那一行点开直接选；都记进本机。
     expect(container.read(themeModeProvider), ThemeMode.system);
     await tester.tap(find.byKey(const ValueKey('theme-mode')).first);
     await tester.pumpAndSettle();
     expect(container.read(themeModeProvider), ThemeMode.light);
-    await tester.tap(find.descendant(of: find.byKey(const ValueKey('theme-mode-row')), matching: find.text('深色')));
+    expect(
+      find.descendant(of: find.byKey(const ValueKey('theme-mode-row')), matching: find.text('浅色')),
+      findsOneWidget,
+      reason: '这一行右边写着现在是哪种',
+    );
+    await tester.tap(find.byKey(const ValueKey('theme-mode-row')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('深色').last);
     await tester.pumpAndSettle();
     expect(container.read(themeModeProvider), ThemeMode.dark);
     expect(await readThemeMode(container.read(localStoreProvider)), ThemeMode.dark);
@@ -230,7 +315,7 @@ void main() {
     await pumpApp(tester, container);
     container.read(routerProvider).go('/assets?tab=perks');
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('perks-menu')));
+    await tester.tap(find.byKey(const ValueKey('assets-menu')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('menu-perk-reminders')));
     await tester.pumpAndSettle();
@@ -290,7 +375,46 @@ void main() {
     expect(router.state.uri.toString(), '/assets?tab=items');
   });
 
-  testWidgets('资产 tab 里的底部弹层盖在外壳上面（不被「记一笔」挡住、底栏点不到）', (tester) async {
+  testWidgets('手机右下角的按钮跟着页面走：资产页是当前段的新建（切段、再点底栏都对得上），「我的」没有', (tester) async {
+    final container = await boot(baseUrl: 'https://ledger.example.com', loggedIn: true);
+    await pumpApp(tester, container);
+    Finder bottom(String label) => find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
+    String? fab() {
+      final found = find.byType(FloatingActionButton);
+      return found.evaluate().isEmpty ? null : tester.widget<FloatingActionButton>(found).tooltip;
+    }
+
+    expect(fab(), '记一笔');
+    await tester.tap(bottom('资产'));
+    await tester.pumpAndSettle();
+    expect(fab(), '添加理财');
+    expect(find.widgetWithText(AppBar, '添加理财'), findsNothing, reason: '一屏一个加号，顶栏不再放');
+
+    for (final (tab, tooltip) in [('债务', '记一笔债务'), ('物品', '记一件物品'), ('会员权益', '记一张会员卡')]) {
+      await tester.tap(find.widgetWithText(Tab, tab));
+      await tester.pumpAndSettle();
+      expect(fab(), tooltip, reason: tab);
+    }
+    await tester.tap(bottom('资产'));
+    await tester.pumpAndSettle();
+    expect(fab(), '记一张会员卡', reason: '再点一次底栏留在当前段');
+
+    // 分析页的骨架一直在闪（这里没有可取的数），等不到静止，按帧推过按钮的缩放过渡就够。
+    Future<void> frames() async {
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    await tester.tap(bottom('分析'));
+    await frames();
+    expect(fab(), '记一笔');
+    await tester.tap(bottom('我的'));
+    await frames();
+    expect(fab(), isNull);
+  });
+
+  testWidgets('资产 tab 里的底部弹层盖在外壳上面（不被右下角的按钮挡住、底栏点不到）', (tester) async {
     final container = await boot(baseUrl: 'https://ledger.example.com', loggedIn: true);
     await pumpApp(tester, container);
     container.read(routerProvider).go('/assets?tab=perks');

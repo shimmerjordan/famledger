@@ -5,7 +5,6 @@ import 'package:go_router/go_router.dart';
 import '../../app/providers.dart';
 import '../../app/theme.dart';
 import '../../core/dates.dart';
-import '../../data/api/api_client.dart';
 import '../../data/models/models.dart';
 import '../widgets/widgets.dart';
 
@@ -36,31 +35,8 @@ bool _hasDebts(StatsOverview o) => (o.debts?.count ?? 0) > 0;
 /// 有没有理财这一段：理财对净资产有贡献，或者有估值。
 bool _hasInvest(StatsOverview o) => o.investTotalCents != 0 || (o.investMarketCents ?? 0) > 0;
 
-/// 折叠时那行小字：「现金流 ¥… · 可支配 ¥… · 理财 ¥… · 债务 ¥… · 实物计入 ¥…」，
-/// 总开关关着时末段写「不含实物」。每段按币种分开写（「¥1,000.00 + $200.00」）。
-///
-/// 现金流、理财、债务、实物计入加起来就是净资产（可支配是现金流的一部分，不另外加）。
-/// 「理财」= 投资账户里的钱 + 持仓相对成本的补差（口径在 stats.js），也就是各品类估值加上投资账户里的闲钱。
-/// 「债务」只算计入净资产的（人情默认不算）。「实物计入」是计入额，不是物品页的估值合计。
-///
-/// 没有专款攒着钱时可支配就等于现金流，不重复写；没有理财、没有债务、没有在用的物品时那一段不写。
-String netWorthBreakdown(StatsOverview o, {CurrencyAmounts reserved = const CurrencyAmounts(), String? convertTo}) {
-  final p = o.physical;
-  final cash = cashFlowAmounts(o);
-  final base = o.fx.base;
-  String f(CurrencyAmounts a, {bool signed = false}) =>
-      formatAmounts(a, base: base, signed: signed, convertTo: convertTo, fx: o.fx);
-  return [
-    '现金流 ${f(cash)}',
-    if (!reserved.isZero) '可支配 ${f(cash - reserved)}',
-    if (_hasInvest(o)) '理财 ${f(o.amountsBy((b) => b.investTotalCents))}',
-    if (_hasDebts(o)) '债务 ${f(o.amountsBy((b) => b.debtsNetCents), signed: true)}',
-    if (p != null && p.count > 0)
-      p.counted ? '实物计入 ${f(o.amountsBy((b) => b.physicalIncludedCents))}' : '不含实物',
-  ].join(' · ');
-}
-
-/// 总览里的一项：名目、数（按币种分开）、一句说明口径的副标题。宽屏排成一行格子，窄屏展开后一行一项。
+/// 总览里的一项：名目、数（按币种分开）、一句口径。宽屏排成一行格子，窄屏展开后一行一项。
+/// 口径只写一行：宽屏一格不到 180 宽，写长了就折成两三行、几格参差不齐；别处已经列着的数不再抄一遍。
 class _Figure {
   const _Figure({
     required this.key,
@@ -78,57 +54,67 @@ class _Figure {
 }
 
 /// 净资产的几段，按「现金流 → 可支配 → 理财 → 债务 → 实物」排：先说手头有多少钱、多少能动，再说别的。
+///
+/// 现金流、理财、债务、实物计入加起来就是净资产（可支配是现金流的一部分，不另外加）。
+/// 「理财」= 投资账户里的钱 + 持仓相对成本的补差（口径在 stats.js），也就是各品类估值加上投资账户里的闲钱。
+/// 「债务」只算计入净资产的（人情默认不算）。「实物计入」是计入额，不是物品页的估值合计。
+/// 没有理财、没有债务、没有在用的物品时那一段不写。
 List<_Figure> _figures(StatsOverview o, CurrencyAmounts reserved, {String? convertTo}) {
   final base = o.fx.base;
   String f(CurrencyAmounts a) => formatAmounts(a, base: base, convertTo: convertTo, fx: o.fx);
   final cash = cashFlowAmounts(o);
-  final market = o.amountsBy((b) => b.investMarketCents);
   final invest = o.amountsBy((b) => b.investTotalCents);
   final p = o.physical;
   final d = o.debts;
   String investNote() {
     if (o.investAccountsCents == null) return '账户余额以外的那部分';
     if (o.investMarketCents == null) return '各品类估值合计';
-    final idle = invest - market;
-    return idle.isZero ? '各品类估值合计 ${f(market)}' : '估值 ${f(market)}，投资账户里另有 ${f(idle)}';
+    final idle = invest - o.amountsBy((b) => b.investMarketCents);
+    return idle.isZero ? '各品类估值合计' : '含投资账户里的 ${f(idle)}';
   }
 
-  String debtNote() {
-    if (d == null) return '';
-    final skipped = d.receivableCents != d.countedReceivableCents || d.payableCents != d.countedPayableCents;
-    return '别人欠 ${f(o.amountsBy((b) => b.debts.countedReceivableCents))} · 欠别人 ${f(o.amountsBy((b) => b.debts.countedPayableCents))}'
-        '${skipped ? '（人情不计）' : ''}';
-  }
+  // 有没算进来的（人情默认不计）就说这个，不然净额和债务页的几笔对不上。
+  final skipped =
+      d != null &&
+      (d.receivableCents != d.countedReceivableCents || d.payableCents != d.countedPayableCents);
 
   return [
     _Figure(
       key: 'cash',
       label: '现金流',
       amounts: cash,
-      note: o.cashCents == null ? '账户余额合计，已减信用卡欠款' : '现金、银行卡、支付宝……已减信用卡欠款',
+      note: o.cashCents == null ? '全部账户，已减信用卡欠款' : '已减信用卡欠款',
     ),
-    _Figure(
-      key: 'disposable',
-      label: '可支配现金流',
-      amounts: cash - reserved,
-      note: !reserved.isZero ? '已扣目标、储备板块攒着的 ${f(reserved)}' : '目标、储备板块没攒着钱，和现金流一样',
-    ),
+    // 目标、储备板块没攒着钱时可支配就等于现金流，不重复列。
+    if (!reserved.isZero)
+      _Figure(
+        key: 'disposable',
+        label: '可支配现金流',
+        amounts: cash - reserved,
+        note: '已扣目标、储备里攒的',
+      ),
     if (_hasInvest(o)) _Figure(key: 'invest', label: '理财', amounts: invest, note: investNote()),
     if (_hasDebts(o))
-      _Figure(key: 'debts', label: '债务', amounts: o.amountsBy((b) => b.debtsNetCents), note: debtNote(), signed: true),
+      _Figure(
+        key: 'debts',
+        label: '债务',
+        amounts: o.amountsBy((b) => b.debtsNetCents),
+        note: skipped ? '不含人情往来' : '别人欠的减去欠别人的',
+        signed: true,
+      ),
     if (p != null && p.count > 0)
       p.counted
           ? _Figure(
               key: 'physical',
               label: '实物计入',
               amounts: o.amountsBy((b) => b.physicalIncludedCents),
-              note: '估值 ${f(o.amountsBy((b) => b.physicalValueCents))}，按类别计入',
+              note: '总估值 ${f(o.amountsBy((b) => b.physicalValueCents))}',
             )
           : _Figure(
               key: 'physical',
               label: '实物估值',
               amounts: o.amountsBy((b) => b.physicalValueCents),
-              note: '不计入净资产，打开开关后计入 ${f(o.amountsBy((b) => b.physicalIncludedCents))}',
+              note: '没计入净资产',
             ),
   ];
 }
@@ -145,17 +131,13 @@ String _netWorthNote(List<_Figure> figures) {
   return parts.length == 1 ? '只有账户里的钱' : parts.join(' + ');
 }
 
-/// 总览取不到的原因，说短一点：断网就说「连不上服务器」，不把异常原文糊上来。
-String _reason(Object error) =>
-    error is ApiException && error.isNetwork ? '连不上服务器' : describeError(error);
-
-/// 资产页 Tab 上方的净资产总览（spec §5）：一行总数 + 分项，点一下展开明细，里面有
-/// 「实物计入净资产」的全局开关。这是 App 第一次展示净资产；首页不放这个大数字。
+/// 资产页 Tab 上方的净资产总览（spec §5）：窄屏只有一行总数，宽屏是总数和分项一排格子；
+/// 点一下展开明细，里面有「实物计入净资产」的全局开关。
 ///
 /// 数字全用服务端 `GET /stats/overview`（口径在 stats.js，这里不再算一遍）。本地数据一同步
 /// （[LedgerData.seq] 变了：物品、持仓、账户有改动）就重取，改完估值这一行不会停在旧数上；
-/// 下拉刷新时也重取（[refreshNetWorth]）。统计不做本地缓存，所以离线时这里只有一行
-/// 「暂时算不出来」和重试，下面的物品、投资照常看；取到过又刷新失败，就留着旧数字、旁边说一声。
+/// 下拉刷新时也重取（[refreshNetWorth]）。连不上服务器时先用本机留的上次那份、旁边说一声；
+/// 一份都没留过才是一行「暂时算不出来」和重试，下面的物品、理财照常看。
 class NetWorthStrip extends ConsumerStatefulWidget {
   const NetWorthStrip({super.key});
 
@@ -237,11 +219,14 @@ class _NetWorthStripState extends ConsumerState<NetWorthStrip> {
             reserved: reservedAmounts(overview, funds),
             canEdit: canEdit,
             month: month,
-            stale: stats.hasError ? _reason(stats.error!) : null,
+            stale: switch (stats.error) {
+              final error? => describeError(error),
+              null => overview.stale ? '连不上服务器' : null,
+            },
             onRetry: retry,
           );
         }
-        if (stats.hasError) return _StripError(reason: _reason(stats.error!), onRetry: retry);
+        if (stats.hasError) return _StripError(reason: describeError(stats.error!), onRetry: retry);
         return const _StripSkeleton();
       },
     );
@@ -279,7 +264,7 @@ class _NetWorthStripState extends ConsumerState<NetWorthStrip> {
             child: Row(
               children: [
                 Expanded(
-                  child: wide ? _cells(context, o, figures) : _compactHead(context, o, reserved),
+                  child: wide ? _cells(context, o, figures) : _compactHead(context, o),
                 ),
                 Icon(
                   _expanded ? Icons.expand_less : Icons.expand_more,
@@ -320,35 +305,21 @@ class _NetWorthStripState extends ConsumerState<NetWorthStrip> {
     );
   }
 
-  /// 窄屏折叠时两行就够：「净资产 ¥…」一行，分项一行（放不下就省略，展开有明细）。
+  /// 窄屏折叠时只有一行总数：分项点开才列，下面各段的小结里也各有一份。
   /// 这一条压在四段上面，它每多一行，下面的列表就少露一行。
-  Widget _compactHead(BuildContext context, StatsOverview o, CurrencyAmounts reserved) {
-    final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _compactHead(BuildContext context, StatsOverview o) => ConstrainedBox(
+    constraints: const BoxConstraints(minHeight: 32),
+    child: Row(
       children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Text('净资产', style: theme.textTheme.bodySmall),
-            const SizedBox(width: 8),
-            Flexible(child: CurrencyTotal(o.amountsBy((b) => b.netWorthCents), size: MoneySize.title)),
-          ],
-        ),
-        const SizedBox(height: 2),
-        Text(
-          netWorthBreakdown(o, reserved: reserved, convertTo: ref.watch(displayCurrencyOverrideProvider)),
-          key: const ValueKey('net-worth-breakdown'),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: theme.textTheme.bodySmall,
-        ),
+        Text('净资产', style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(width: 8),
+        Flexible(child: CurrencyTotal(o.amountsBy((b) => b.netWorthCents), size: MoneySize.title)),
       ],
-    );
-  }
+    ),
+  );
 
   /// 宽屏：净资产和它的几段排成一行格子，每格「名目 / 数 / 一句口径」，不用展开就知道每个数是什么。
-  /// 顶对齐：名目一行、数一行，像一张表；口径一两行不等，放在下面各自收尾。
+  /// 顶对齐：名目一行、数一行，像一张表；有外币的那格数会多一行，口径跟着它往下走。
   Widget _cells(BuildContext context, StatsOverview o, List<_Figure> figures) => Row(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
@@ -442,7 +413,7 @@ class _NetWorthStripState extends ConsumerState<NetWorthStrip> {
   }
 }
 
-/// 宽屏那一行里的一格：名目 / 数 / 一句口径（最多两行）。
+/// 宽屏那一行里的一格：名目 / 数 / 一句口径。
 class _Cell extends StatelessWidget {
   const _Cell({super.key, required this.label, required this.value, required this.note});
 
@@ -462,7 +433,7 @@ class _Cell extends StatelessWidget {
           const SizedBox(height: 2),
           value,
           const SizedBox(height: 2),
-          Text(note, maxLines: 2, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
+          Text(note, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
         ],
       ),
     );
@@ -548,8 +519,8 @@ class _FigureRow extends StatelessWidget {
   }
 }
 
-/// 总览一次都没取到（离线、服务器出错）：和折叠态差不多高的一行，留着「净资产」标签、
-/// 说清是什么没取到，行内一个重试；不用通用的大块报错，免得像整页都坏了。
+/// 总览一次都没取到（离线、服务器出错）：留着「净资产」标签、说清是什么没取到，行内一个重试；
+/// 不用通用的大块报错，免得像整页都坏了。
 class _StripError extends StatelessWidget {
   const _StripError({required this.reason, required this.onRetry});
 
@@ -576,8 +547,6 @@ class _StripError extends StatelessWidget {
                 Text('净资产', style: theme.textTheme.bodySmall),
                 const SizedBox(height: 2),
                 Text('暂时算不出来：$reason', style: theme.textTheme.bodyMedium),
-                // 总览取不到时明细展不开，账户入口也得在这里（「我的」里已经没有了）。
-                const _ManageAccounts(),
               ],
             ),
           ),
@@ -588,27 +557,24 @@ class _StripError extends StatelessWidget {
   }
 }
 
+/// 和窄屏折叠态一样高的一行，总览回来时下面的列表不往下跳。
 class _StripSkeleton extends StatelessWidget {
   const _StripSkeleton();
 
   @override
   Widget build(BuildContext context) => const Padding(
-    padding: EdgeInsets.all(LedgerLayout.pagePadding),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    padding: EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding, vertical: 12),
+    child: Row(
       children: [
-        Skeleton(width: 48, height: 12),
-        SizedBox(height: 8),
+        Skeleton(width: 40, height: 12),
+        SizedBox(width: 8),
         Skeleton(width: 160, height: 24),
-        SizedBox(height: 8),
-        Skeleton(width: 220, height: 12),
       ],
     ),
   );
 }
 
-/// 账户（银行卡、现金、支付宝……）的入口从「我的」挪到了净资产这里：余额本来就是净资产的第一项。
-/// 展开的明细里有一个；总览取不到、明细展不开时，出错那一行里也有一个。
+/// 展开的明细里跟在「现金流」后面：余额本来就是净资产的第一项，看到不对的数就近去改。
 class _ManageAccounts extends StatelessWidget {
   const _ManageAccounts();
 

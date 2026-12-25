@@ -8,10 +8,13 @@ import '../../core/ids.dart';
 import '../../core/money.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/assets_repo.dart';
+import '../../data/repos/ledger_repo.dart';
+import '../add_tx/add_tx_memory.dart';
 import '../add_tx/picker_field.dart';
 import '../widgets/widgets.dart';
 import 'asset_providers.dart';
 import 'asset_widgets.dart';
+import 'record_target.dart';
 
 /// 卖出一件物品：卖出价、日期，默认同时记一笔收入。成功返回 true。
 Future<bool?> showSellSheet(BuildContext context, Asset asset) =>
@@ -34,11 +37,9 @@ class SellSheet extends ConsumerStatefulWidget {
 class _SellSheetState extends ConsumerState<SellSheet> {
   final TextEditingController _price = TextEditingController();
   late DateTime _day = _today();
-  bool _record = true;
-  String? _accountId;
-  String? _fundId;
-  bool _fundTouched = false;
-  String? _categoryId;
+  final RecordSwitch _recordSwitch = RecordSwitch();
+  bool get _record => _recordSwitch.on(_day, _today());
+  final RecordTarget _target = RecordTarget();
   bool _busy = false;
   String? _error;
 
@@ -66,6 +67,13 @@ class _SellSheetState extends ConsumerState<SellSheet> {
     if (picked != null) setState(() => _day = picked);
   }
 
+  AssetRecord _recordTo(LedgerData ledger, AddTxMemory memory) => _target.resolve(
+    ledger,
+    income: true,
+    currency: widget.asset.currency,
+    guess: AddTxChoice(accountId: memory.forType(Transaction.typeIncome).accountId),
+  );
+
   Future<void> _submit() async {
     final price = parseMoneyField(_price.text);
     if (price == null || price < 0) {
@@ -79,19 +87,11 @@ class _SellSheetState extends ConsumerState<SellSheet> {
       _error = null;
     });
     try {
-      await ref.read(assetsRepoProvider).sell(
+      final sold = await ref.read(assetsRepoProvider).sell(
         widget.asset.id,
         saleCents: price,
         endedOn: Dates.isoDate(_day),
-        record: withIncome
-            ? AssetRecord(
-                accountId: _accountId,
-                fundId: _fundTouched || ledger == null
-                    ? _fundId
-                    : defaultFundId(ledger),
-                categoryId: _categoryId,
-              )
-            : null,
+        record: withIncome ? _recordTo(ledger ?? const LedgerData(), ref.read(addTxMemoryProvider)) : null,
         clientId: _clientId,
       );
       if (withIncome) refreshMoneyViews(ref);
@@ -99,9 +99,11 @@ class _SellSheetState extends ConsumerState<SellSheet> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            withIncome
-                ? '已卖出，记了一笔 ${Money.format(price)} 的收入'
-                : '已卖出',
+            !withIncome
+                ? '已卖出'
+                : sold.alreadyRecorded
+                ? '已卖出，$alreadyOnBooks'
+                : '已卖出，记了一笔 ${Money.format(price, currency: widget.asset.currency)} 的收入',
           ),
         ),
       );
@@ -148,26 +150,22 @@ class _SellSheetState extends ConsumerState<SellSheet> {
               SwitchListTile(
                 key: const ValueKey('sell-record'),
                 value: _record,
-                onChanged: (v) => setState(() => _record = v),
-                title: const Text('记一笔收入'),
-                subtitle: Text(
-                  price == 0 ? '卖出价是 0，不用记账' : '卖出价记成当天的一笔收入',
-                ),
+                onChanged: (v) => setState(() => _recordSwitch.pick(v)),
+                title: const Text('同时记一笔收入'),
+                subtitle: price == 0
+                    ? const Text('卖出价是 0，不用记账')
+                    : _recordSwitch.offByAge(_day, _today())
+                    ? const Text(longPastHint)
+                    : null,
               ),
-              if (_record && ledger != null)
+              if (_record && price != 0 && ledger != null)
                 RecordTargetFields(
                   ledger: ledger,
                   income: true,
                   currency: widget.asset.currency,
-                  accountId: _accountId,
-                  fundId: _fundTouched ? _fundId : defaultFundId(ledger),
-                  categoryId: _categoryId,
-                  onAccount: (id) => setState(() => _accountId = id),
-                  onFund: (id) => setState(() {
-                    _fundTouched = true;
-                    _fundId = id;
-                  }),
-                  onCategory: (id) => setState(() => _categoryId = id),
+                  target: _target,
+                  value: _recordTo(ledger, ref.watch(addTxMemoryProvider)),
+                  onChanged: () => setState(_recordSwitch.want),
                 ),
               FormSubmit(
                 label: '卖出',

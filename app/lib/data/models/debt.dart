@@ -20,8 +20,12 @@ class Debt {
     this.memoLog = const [],
     this.sortOrder = 0,
     this.archived = false,
+    this.alreadyRecorded = false,
     this.currency = 'CNY',
   });
+
+  /// 仅本次响应：「同时记一笔」认的是付款时就在账上的那笔，没有再记一遍。
+  final bool alreadyRecorded;
 
   static const String lend = 'lend';
   static const String borrow = 'borrow';
@@ -106,6 +110,7 @@ class Debt {
         : const [],
     sortOrder: jsonInt(json['sortOrder']),
     archived: jsonBool(json['archived']),
+    alreadyRecorded: jsonBool(json['alreadyRecorded']),
     currency: jsonString(json['currency'], 'CNY'),
   );
 

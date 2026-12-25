@@ -564,11 +564,10 @@ class _PerkImportPageState extends ConsumerState<PerkImportPage> {
             PickerField(
               label: '粘贴会员权益说明或订单详情',
               topGap: LedgerLayout.itemGap,
-              trailing: TextButton.icon(
+              trailing: TextButton(
                 key: const ValueKey('import-paste'),
                 onPressed: _pasteClipboard,
-                icon: const Icon(Icons.content_paste, size: 18),
-                label: const Text('从剪贴板粘贴'),
+                child: const Text('从剪贴板粘贴'),
               ),
               child: TextField(
                 key: const ValueKey('import-text'),

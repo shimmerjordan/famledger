@@ -69,7 +69,7 @@ Future<void> pumpTxDetail(WidgetTester tester, AssetsBackend backend, String id)
 
 void main() {
   group('债务表单', () {
-    testWidgets('记一笔借出：勾「已经记过流水了」从最近支出里选一笔，金额锁定；提交带 transactionId，那笔变成转账', (tester) async {
+    testWidgets('记一笔借出：流水选「已经记过」，从最近支出里选一笔，金额锁定；提交带 transactionId，那笔变成转账', (tester) async {
       final backend = AssetsBackend();
       backend.transactions.addAll([
         txJson('tx-1'),
@@ -79,10 +79,11 @@ void main() {
       await pumpAssetsAt(tester, bootAssets(backend, session: await sessionAs('admin')), '/assets/debts/new');
 
       await tester.enterText(find.byKey(const ValueKey('debt-counterparty')), '张三');
-      await tapVisible(tester, find.byKey(const ValueKey('debt-link-existing')));
-      expect(find.byKey(const ValueKey('debt-account-bank')), findsNothing, reason: '选了已记过流水就不用选账户');
+      await tapVisible(tester, find.text('已经记过'));
+      expect(find.byKey(const ValueKey('debt-account')), findsNothing, reason: '选了已记过流水就不用选账户');
+      expect(find.text('自动记账、导入的那笔支出，选它就改成转账，账户不会扣两次'), findsOneWidget);
       await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
-      expect(find.text('选那笔流水，或关掉「这笔钱已经记过流水了」'), findsOneWidget);
+      expect(find.text('选一下是哪笔流水；没记过就改成「记一笔」'), findsOneWidget);
 
       await tapVisible(tester, find.byKey(const ValueKey('debt-pick-tx')));
       expect(find.byKey(const ValueKey('pick-tx-tx-1')), findsOneWidget);
@@ -161,6 +162,7 @@ void main() {
       backend.transactions.add(txJson('tx-1', amountCents: 150000));
       await pumpTxDetail(tester, backend, 'tx-1');
 
+      await tapVisible(tester, find.byKey(const ValueKey('tx-section-debt')));
       await tapVisible(tester, find.byKey(const ValueKey('tx-link-debt')));
       expect(find.text('再借给 张三'), findsOneWidget);
       expect(find.text('还 李四'), findsOneWidget, reason: '欠李四 2000，够还 1500');
@@ -184,6 +186,7 @@ void main() {
       backend.transactions.add(txJson('tx-1', amountCents: 250000));
       await pumpTxDetail(tester, backend, 'tx-1');
 
+      await tapVisible(tester, find.byKey(const ValueKey('tx-section-debt')));
       await tapVisible(tester, find.byKey(const ValueKey('tx-link-debt')));
       expect(find.text('再借给 张三'), findsOneWidget);
       expect(find.text('还 李四'), findsNothing, reason: '只欠 2000，还不了 2500');

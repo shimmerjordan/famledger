@@ -49,6 +49,8 @@ Map<String, dynamic> rowJson(
   Map<String, String>? skip,
   bool exists = false,
   String? duplicateOf,
+  bool accountGuessed = false,
+  String? fixAccountId,
 }) => {
   'row': n,
   'clientId': 'imp-$n',
@@ -61,10 +63,12 @@ Map<String, dynamic> rowJson(
   'categoryId': categoryId,
   'fundId': null,
   'accountId': 'a1',
+  'accountGuessed': accountGuessed,
   'confidence': confidence,
   'skip': skip,
   'exists': exists,
   'duplicateOf': duplicateOf,
+  'fixAccountId': fixAccountId,
   'hint': null,
 };
 
@@ -100,6 +104,9 @@ class Harness {
   /// 依次给每次 `/transactions/batch` 用：'down' = 连不上服务器；Set = 这些 clientId 逐行被拒；
   /// null = 全收下。用完之后一直全收下。
   final List<Object?> batchPlan = [];
+
+  /// 补准账户的 `/transactions/bulk` 连不上。
+  bool bulkDown = false;
 
   List<Map<String, dynamic>> bodiesOf(String path) => [
     for (final r in seen)
@@ -139,6 +146,10 @@ class Harness {
         headers: {'content-type': 'application/json; charset=utf-8'},
       );
     }
+    if (path.endsWith('/transactions/bulk')) {
+      if (bulkDown) throw http.ClientException('Connection refused', request.url);
+      return http.Response(jsonEncode({'updated': (jsonDecode(request.body)['ids'] as List).length}), 200);
+    }
     if (path.endsWith('/model/learn')) {
       return http.Response(
         '{"version":2,"learned":{"category":1,"fund":0}}',
@@ -152,6 +163,7 @@ class Harness {
 Future<Harness> pumpPreview(
   WidgetTester tester, {
   Size size = const Size(400, 1000),
+  ImportPreview? data,
 }) async {
   final harness = Harness();
   final secure = MemorySecureStore();
@@ -192,7 +204,7 @@ Future<Harness> pumpPreview(
       ],
       child: MaterialApp(
         theme: buildTheme(Brightness.light),
-        home: ImportPreviewPage(preview: preview),
+        home: ImportPreviewPage(preview: data ?? preview),
       ),
     ),
   );
@@ -239,7 +251,7 @@ void main() {
     expect(inRow(1, '交通 · 猜的 82%'), findsOneWidget);
     expect(inRow(0, '没类别'), findsOneWidget);
     expect(find.text('导入 3 笔'), findsOneWidget);
-    expect(find.text('已勾 3 笔'), findsOneWidget);
+    expect(find.textContaining('已勾'), findsNothing, reason: '按钮上已经写了几笔');
 
     await tester.tap(find.byKey(const ValueKey('import-check-4')));
     await tester.pump();
@@ -291,7 +303,6 @@ void main() {
     expect(inRow(1, '餐饮'), findsOneWidget, reason: '改过就不再标「猜的」');
     expect(inRow(2, '没类别'), findsOneWidget, reason: '收入那笔不挂支出类别');
     expect(inRow(2, '个人零花'), findsOneWidget);
-    expect(find.text('你改过类别或板块的 3 笔会拿去学'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('import-submit')));
     await tester.pumpAndSettle();
@@ -384,7 +395,62 @@ void main() {
     expect(find.byKey(const ValueKey('import-retry-failed')), findsNothing);
   });
 
-  testWidgets('点一行单独改类别和基金；关掉训练开关就不调 learn', (tester) async {
+  group('早就记过的那几笔，付款账户照账单补准', () {
+    ImportPreview bill({required bool fresh}) => ImportPreview.fromJson({
+      'source': 'alipay',
+      'sourceLabel': '支付宝账单',
+      'rows': [
+        if (fresh) rowJson(1, merchant: '美团', accountGuessed: true),
+        rowJson(2, merchant: '滴滴', duplicateOf: 'tx-2', fixAccountId: 'a2'),
+        rowJson(3, merchant: '盒马', duplicateOf: 'tx-3', fixAccountId: 'a2'),
+        rowJson(4, merchant: '全家', duplicateOf: 'tx-4'),
+      ],
+    });
+    final fixed = find.byKey(const ValueKey('import-result-fixed'));
+    Future<void> submit(WidgetTester tester, {required bool counted}) async {
+      if (counted) await tester.tap(find.byKey(const ValueKey('import-count-balance')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('import-submit')));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('导完顺手补，结果里说一句；猜的账户带着「猜的」送回去', (tester) async {
+      final harness = await pumpPreview(tester, data: bill(fresh: true));
+      await submit(tester, counted: true);
+      final sent = (harness.bodiesOf('/transactions/batch').single['items'] as List).single as Map;
+      expect((sent['accountId'], sent['accountGuessed'], sent['sourceApp']), ('a1', true, '支付宝账单'));
+      expect(harness.bodiesOf('/transactions/bulk'), [
+        {'ids': ['tx-2', 'tx-3'], 'patch': {'accountId': 'a2'}},
+      ]);
+      expect(find.text('另有 2 笔早就记过，按账单补准了付款账户。'), findsOneWidget);
+    });
+
+    testWidgets('「计入账户余额」关着：这份账单别动余额，账户也不碰', (tester) async {
+      final harness = await pumpPreview(tester, data: bill(fresh: true));
+      await submit(tester, counted: false);
+      expect(harness.bodiesOf('/transactions/bulk'), isEmpty);
+      expect(fixed, findsNothing);
+    });
+
+    testWidgets('一笔新的都没有，也能只补账户；连不上就留在这页说原因', (tester) async {
+      final harness = await pumpPreview(tester, data: bill(fresh: false));
+      expect(find.text('一笔都没勾'), findsOneWidget, reason: '开关关着，没什么可做的');
+      harness.bulkDown = true;
+      await tester.tap(find.byKey(const ValueKey('import-count-balance')));
+      await tester.pumpAndSettle();
+      expect(find.text('补准 2 笔的付款账户'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('import-submit')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('import-submit-error')), findsOneWidget);
+      harness.bulkDown = false;
+      await tester.tap(find.byKey(const ValueKey('import-submit')));
+      await tester.pumpAndSettle();
+      expect(fixed, findsOneWidget);
+      expect(harness.bodiesOf('/transactions/batch'), isEmpty);
+    });
+  });
+
+  testWidgets('点一行单独改类别和板块：照改的提交，也拿去教自动识别', (tester) async {
     final harness = await pumpPreview(tester, size: const Size(800, 1400));
 
     await tester.tap(find.byKey(const ValueKey('import-row-2')));
@@ -400,8 +466,6 @@ void main() {
     expect(inRow(2, '工资'), findsOneWidget);
     expect(inRow(2, '个人零花'), findsOneWidget);
 
-    await tester.tap(find.byKey(const ValueKey('import-learn')));
-    await tester.pump();
     await tester.tap(find.byKey(const ValueKey('import-submit')));
     await tester.pumpAndSettle();
 
@@ -412,7 +476,8 @@ void main() {
     expect(income['categoryId'], 'c9');
     expect(income['fundId'], 'f2');
     expect(income['type'], 'income');
-    expect(harness.bodiesOf('/model/learn'), isEmpty);
+    final samples = harness.bodiesOf('/model/learn').single['samples'] as List;
+    expect(samples, hasLength(1), reason: '只学改过的那一笔');
   });
 
   testWidgets('筛出没类别的行，全选后一次改掉', (tester) async {

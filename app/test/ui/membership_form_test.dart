@@ -1,7 +1,12 @@
+import 'package:famledger/app/providers.dart';
+import 'package:famledger/capture/merchant_memory.dart';
+import 'package:famledger/data/local/local_store.dart';
+import 'package:famledger/ui/add_tx/add_tx_memory.dart';
 import 'package:famledger/ui/perks/membership_detail_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'add_tx_test.dart' show FakeMemory;
 import 'assets_harness.dart';
 import 'perks_fake.dart';
 
@@ -317,12 +322,52 @@ void main() {
       expect(tester.widget<SwitchListTile>(record).value, isFalse);
       expect(find.text('记 ¥88.00，记在今天（没填本期开始）'), findsOneWidget);
       await tapVisible(tester, record);
-      await tapVisible(tester, find.byKey(const ValueKey('account-bank')));
+      await pickRecord(tester, 'account', 'bank');
       await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
 
       final body = backend.lastBody('POST', '/memberships');
       expect(body['recordTransaction'], {'accountId': 'bank', 'fundId': 'f1'});
       expect(find.text('记好了，也记了一笔支出'), findsOneWidget);
+    });
+
+    testWidgets('以前给这家付过：账户、板块、类别都照旧，不用再挑；没付过就用上次记支出的账户', (tester) async {
+      final backend = withPlatforms();
+      final store = MemoryLocalStore();
+      await store.write(AddTxMemoryController.storeKey, {
+        'expense': {'accountId': 'wx'},
+      });
+      final container = bootAssets(
+        backend,
+        store: store,
+        overrides: [
+          merchantMemoryProvider.overrideWith(
+            () => FakeMemory(const [
+              MerchantHabit(key: '腾讯视频', label: '腾讯视频', categoryId: 'c1', fundId: 'f2', accountId: 'bank'),
+            ]),
+          ),
+        ],
+      );
+      await pumpAssetsAt(tester, container, '/assets/memberships/new?platformId=tb', size: tall);
+      await tester.enterText(find.byKey(const ValueKey('membership-name')), '88VIP');
+      await tapVisible(tester, find.text('更多'));
+      await tester.enterText(find.byKey(const ValueKey('membership-fee')), '88');
+      await tester.pump();
+      await tapVisible(tester, find.byKey(const ValueKey('membership-record')));
+      expect(recordRow(tester, 'account'), '付款账户 微信');
+      expect(recordRow(tester, 'fund'), '板块 家庭公共');
+
+      await tester.enterText(find.byKey(const ValueKey('membership-name')), '腾讯视频');
+      await tester.pump();
+      expect(recordRow(tester, 'account'), '付款账户 工行卡');
+      expect(recordRow(tester, 'fund'), '板块 个人零花');
+      expect(recordRow(tester, 'category'), '类别 数码');
+      await tapVisible(tester, find.widgetWithText(FilledButton, '记好了'));
+      expect(backend.lastBody('POST', '/memberships')['recordTransaction'], {
+        'accountId': 'bank',
+        'accountGuessed': true,
+        'fundId': 'f2',
+        'categoryId': 'c1',
+      });
     });
 
     testWidgets('同时记一笔支出记在哪天：本期开始在过去 → 那天；在将来（预约开通）→ 今天，和服务端一样', (tester) async {

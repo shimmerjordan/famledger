@@ -1,11 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
-import '../widgets/async_value_view.dart';
+import '../widgets/widgets.dart';
 import 'auth_scaffold.dart';
 
 class LoginPage extends ConsumerStatefulWidget {
@@ -68,6 +69,8 @@ class _LoginPageState extends ConsumerState<LoginPage> {
         _username.text.trim(),
         _password.text,
       );
+      // 登成了才让密码管理器存。
+      TextInput.finishAutofillContext();
       if (!mounted) return;
       // 登回来了，「登录已过期」那句话就不用再说了。
       ref.read(sessionNoticeProvider.notifier).state = null;
@@ -88,6 +91,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     final notice = ref.watch(sessionNoticeProvider);
     return AuthScaffold(
       title: household == null ? '登录' : '登录「$household」',
+      credentials: true,
       subtitle: server.isEmpty ? null : server,
       footer: Column(
         children: [
@@ -126,21 +130,21 @@ class _LoginPageState extends ConsumerState<LoginPage> {
           controller: _username,
           autofocus: true,
           autocorrect: false,
+          autofillHints: const [AutofillHints.username],
+          textInputAction: TextInputAction.next,
           decoration: const InputDecoration(
             labelText: '用户名',
             prefixIcon: Icon(Icons.person_outline),
           ),
         ),
         const SizedBox(height: 12),
-        TextField(
+        PasswordField(
           controller: _password,
-          obscureText: true,
+          labelText: '密码',
+          prefixIcon: const Icon(Icons.lock_outline),
+          autofillHints: const [AutofillHints.password],
           textInputAction: TextInputAction.go,
           onSubmitted: (_) => _submit(),
-          decoration: const InputDecoration(
-            labelText: '密码',
-            prefixIcon: Icon(Icons.lock_outline),
-          ),
         ),
         const SizedBox(height: 20),
         FormError(_error),

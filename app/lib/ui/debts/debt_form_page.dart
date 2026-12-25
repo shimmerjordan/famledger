@@ -10,22 +10,23 @@ import '../../core/dates.dart';
 import '../../core/ids.dart';
 import '../../core/money.dart';
 import '../../data/models/models.dart';
-import '../add_tx/account_picker.dart';
+import '../../data/repos/ledger_repo.dart';
+import '../add_tx/add_tx_memory.dart';
 import '../add_tx/picker_field.dart';
 import '../assets/asset_providers.dart';
 import '../assets/asset_widgets.dart';
+import '../assets/record_target.dart';
 import '../transactions/pick_tx_sheet.dart';
 import '../widgets/widgets.dart';
 import 'debt_widgets.dart';
 
 /// 记一笔 / 编辑债务：别人欠我还是我欠别人、借款还是人情、对方、多少、哪天、约定哪天还。
 ///
-/// 新建时默认「同时记一笔」：借款记成真账户和这笔债务之间的转账（不算支出），人情记成一笔
-/// 支出 / 收入（类别「人情」）。平时金额经详情页的「收回 / 再借」改；记错了在编辑页直接改总额、还剩多少
-/// （校准，留一行备忘），还没有往来流水时方向、币种也能改。
+/// 新建时流水怎么办三选一（[_Booking]），默认「记一笔」（一个多月以前的旧账默认「不记」）：借款记成真账户和这笔债务之间的转账（不算支出），
+/// 人情记成一笔支出 / 收入（类别「人情」）。平时金额经详情页的「收回 / 再借」改；记错了在编辑页直接改总额、
+/// 还剩多少（校准，留一行备忘），还没有往来流水时方向、币种也能改。
 /// 新建时能顺带填「已经收回 / 已经还了」多少（以前的账收回过一部分），存的时候一起记，不用建完再去点「收回」。
-/// 钱已经被自动记账 / 导入记成一笔支出 / 收入的，勾「这笔钱已经记过流水了」选那笔：服务端把它改成转账，账户不会扣两次；
-/// 从流水详情「记成一笔新债务」进来时（[txId]）直接按那笔预填并关联。
+/// 从流水详情「记成一笔新债务」进来时（[txId]）直接按那笔预填并关联。不常填的几项收在「更多」里。
 class DebtFormPage extends ConsumerStatefulWidget {
   const DebtFormPage({super.key, this.id, this.txId});
 
@@ -37,6 +38,10 @@ class DebtFormPage extends ConsumerStatefulWidget {
   @override
   ConsumerState<DebtFormPage> createState() => _DebtFormPageState();
 }
+
+/// 新建债务时那笔钱的流水：现在记一笔；已经被自动记账 / 导入记过了，选那笔（服务端把它改成转账，账户不会
+/// 扣两次）；不记，只记个数（以前的旧账）。
+enum _Booking { record, linked, none }
 
 class _DebtFormPageState extends ConsumerState<DebtFormPage> {
   final TextEditingController _counterparty = TextEditingController();
@@ -53,7 +58,7 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
   String _origCurrency = 'CNY';
 
   /// 家里谁的（null = 家庭共用）。新建默认是自己；编辑时原样带回去（不带会被清掉）。
-  late String? _memberId = ref.read(sessionProvider)?.me.id;
+  late String? _memberId = _me;
 
   String _direction = Debt.lend;
 
@@ -66,11 +71,13 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
 
   /// 用户亲手点过「计入净资产」：换类型时不再按类型改它。
   bool _countedTouched = false;
-  bool _record = true;
-  String? _accountId;
 
-  /// 「这笔钱已经记过流水了」：选一笔已有的支出 / 收入当起始那笔，不再新记。
-  bool _linkExisting = false;
+  /// 流水怎么办：亲手选过的听人的；没选过的，一个多月以前的旧账默认「不记」（见 [RecordSwitch]）。
+  _Booking? _picked;
+  _Booking get _booking => _picked ?? (RecordSwitch.longPast(_startedOn, _today()) ? _Booking.none : _Booking.record);
+  final GuessedChoice _account = GuessedChoice();
+
+  /// [_Booking.linked] 选中的那笔支出 / 收入。
   Transaction? _linkedTx;
   bool _txLoading = false;
   String? _txError;
@@ -81,9 +88,21 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
 
   bool get _editing => widget.id != null;
   bool get _favor => _kind == Debt.kindFavor;
+  bool get _lend => _direction == Debt.lend;
+  String? get _me => ref.read(sessionProvider)?.me.id;
 
-  /// 要关联的那笔是支出还是收入：借出（随礼）是花出去的钱，借入（收礼）是收进来的钱。
-  String get _linkType => _direction == Debt.lend ? Transaction.typeExpense : Transaction.typeIncome;
+  /// 那笔钱是支出还是收入：借出（随礼）是花出去的钱，借入（收礼）是收进来的钱。
+  String get _txType => _lend ? Transaction.typeExpense : Transaction.typeIncome;
+  String get _txTypeLabel => Transaction.typeLabels[_txType]!;
+
+  /// 人情是情分不是钱：默认不进净资产。
+  bool get _countedByDefault => !_favor;
+
+  /// 钱从哪个账户走：没挑过就是上次记支出 / 收入用的那个（同币种的才算）。
+  String? _accountIn(LedgerData ledger, AddTxMemory memory) => _account.resolve(
+    accountsIn(ledger, _currency).map((a) => a.id),
+    guess: memory.forType(_txType).accountId,
+  );
 
   DateTime _today() {
     final now = ref.read(assetClockProvider)();
@@ -97,16 +116,17 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
     if (txId != null && !_editing) unawaited(_prefillFrom(txId));
   }
 
-  /// 从流水详情「记成一笔新债务」进来：按那笔预填金额、日期、方向、币种，并直接进入「已记过流水」模式。
+  /// 从流水详情「记成一笔新债务」进来：按那笔预填金额、日期、方向、币种，流水直接是「已经记过」。
   Future<void> _prefillFrom(String txId) async {
-    setState(() => _txLoading = true);
+    setState(() {
+      _txLoading = true;
+      _picked = _Booking.linked;
+    });
     try {
       final tx = await ref.read(transactionsRepoProvider).get(txId);
       if (!mounted) return;
       setState(() {
         _txLoading = false;
-        _record = true;
-        _linkExisting = true;
         _linkedTx = tx;
         _direction = tx.isIncome ? Debt.borrow : Debt.lend;
         _currency = tx.currency;
@@ -125,7 +145,7 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
   Future<void> _pickTx() async {
     final tx = await showPickTransactionSheet(
       context,
-      type: _linkType,
+      type: _txType,
       currency: _currency,
       amountCents: parseMoneyField(_amount.text),
     );
@@ -178,24 +198,27 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
 
   void _setKind(String kind) => setState(() {
     _kind = kind;
-    // 人情是情分不是钱：默认不进净资产（用户自己改过就听用户的）。
-    if (!_countedTouched) _counted = kind != Debt.kindFavor;
-    _accountId = null;
-    _linkedTx = null;
+    // 用户自己改过就听用户的。
+    if (!_countedTouched) _counted = _countedByDefault;
   });
 
   /// 「已经收回」那一栏怎么叫：借出是收回，借入是还；人情是收回 / 还的人情。
-  String get _settledLabel => switch ((_direction == Debt.lend, _favor)) {
-    (true, false) => '已经收回（选填）',
-    (false, false) => '已经还了（选填）',
-    (true, true) => '已经收回的人情（选填）',
-    (false, true) => '已经还的人情（选填）',
+  String get _settledLabel => switch ((_lend, _favor)) {
+    (true, false) => '已经收回',
+    (false, false) => '已经还了',
+    (true, true) => '已经收回的人情',
+    (false, true) => '已经还的人情',
   };
 
-  String get _accountLabel {
-    if (_favor) return _direction == Debt.lend ? '礼金从哪个账户出（记一笔人情支出）' : '收的礼进了哪个账户（记一笔人情收入）';
-    return _direction == Debt.lend ? '钱从哪个账户借出去' : '借来的钱进了哪个账户';
-  }
+  String get _accountLabel => _lend ? '付款账户' : '收款账户';
+
+  String get _bookingHint => switch (_booking) {
+    _Booking.record when _favor => '礼金记成一笔人情$_txTypeLabel',
+    _Booking.record => '记成转账：钱从账户${_lend ? '出去' : '进来'}，不算$_txTypeLabel',
+    _Booking.linked when _favor => '自动记账、导入的那笔$_txTypeLabel，选它就不再记一遍',
+    _Booking.linked => '自动记账、导入的那笔$_txTypeLabel，选它就改成转账，账户不会扣两次',
+    _Booking.none => '账户不动，只记个数。以前的旧账选这个',
+  };
 
   Future<void> _save() async {
     final counterparty = _counterparty.text.trim();
@@ -240,9 +263,9 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
       });
     }
     // 关联已有流水时金额跟着那笔走：先问选了没有，再看金额。
-    final linking = _record && _linkExisting;
+    final linking = _booking == _Booking.linked;
     if (linking && _linkedTx == null) {
-      setState(() => _error = '选那笔流水，或关掉「这笔钱已经记过流水了」');
+      setState(() => _error = '选一下是哪笔流水；没记过就改成「记一笔」');
       return;
     }
     final amount = parseMoneyField(_amount.text);
@@ -252,11 +275,11 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
     }
     final settled = parseMoneyField(_settled.text);
     if (settled == -1) {
-      setState(() => _error = '「${_settledLabel.replaceAll('（选填）', '')}」填得不对，例如 2000');
+      setState(() => _error = '「$_settledLabel」填得不对，例如 2000');
       return;
     }
     if (settled != null && settled > amount) {
-      setState(() => _error = switch ((_direction == Debt.lend, _favor)) {
+      setState(() => _error = switch ((_lend, _favor)) {
         (true, false) => '收回的不能比借出去的还多',
         (false, false) => '还掉的不能比借来的还多',
         (true, true) => '收回的人情不能比随出去的还多',
@@ -264,12 +287,16 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
       });
       return;
     }
-    if (_record && !linking && _accountId == null) {
-      setState(() => _error = '选一个账户，或关掉「同时记一笔」');
+    final ledger = ref.read(ledgerProvider).valueOrNull;
+    final accountId = _booking == _Booking.record && ledger != null
+        ? _accountIn(ledger, ref.read(addTxMemoryProvider))
+        : null;
+    if (_booking == _Booking.record && accountId == null) {
+      setState(() => _error = '选一个$_accountLabel；账户不用动就改成「不记」');
       return;
     }
     return _submit(() async {
-      await repo.create(
+      final made = await repo.create(
         direction: _direction,
         kind: _kind,
         counterparty: counterparty,
@@ -279,7 +306,8 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
         counted: _counted,
         memberId: _memberId,
         note: _note.text.trim(),
-        accountId: _record && !linking ? _accountId : null,
+        accountId: accountId,
+        accountGuessed: _account.guessed(accountId),
         transactionId: linking ? _linkedTx!.id : null,
         settledCents: settled,
         currency: _currency == ref.read(baseCurrencyProvider) ? null : _currency,
@@ -287,13 +315,18 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
       );
       refreshMoneyViews(ref);
       final back = settled ?? 0;
+      String money(int cents) => Money.format(cents, currency: _currency);
       return [
         '记好了',
         if (linking)
-          _favor ? '那笔${_direction == Debt.lend ? '支出' : '收入'}算作这份人情的钱，没再记一笔' : '那笔流水变成了转账，账户不会扣两次'
-        else if (_record)
-          back > 0 ? '记了 ${Money.format(amount)} 和 ${Money.format(back)} 两笔流水' : '也记了一笔 ${Money.format(amount)}',
-        if (back > 0) back == amount ? '已结清' : '还剩 ${Money.format(amount - back)}',
+          _favor ? '那笔$_txTypeLabel算作这份人情的钱，没再记一笔' : '那笔流水变成了转账，账户不会扣两次'
+        else if (accountId != null)
+          made.alreadyRecorded
+              ? alreadyOnBooks
+              : back > 0
+              ? '记了 ${money(amount)} 和 ${money(back)} 两笔流水'
+              : '也记了一笔 ${money(amount)}',
+        if (back > 0) back == amount ? '已结清' : '还剩 ${money(amount - back)}',
       ].join('，');
     });
   }
@@ -342,7 +375,7 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
 
     return Scaffold(
       appBar: AppBar(title: Text(title)),
-      // 宽屏两列：左边「谁欠谁、多少、哪天」，右边约定还款、计不计入净资产、记账和备注。
+      // 宽屏两列：左边「谁欠谁、多少、哪天」，右边约定还款、流水怎么记和不常填的几项。
       body: FormColumns(
         main: [
           PickerField(
@@ -359,7 +392,6 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
                 showSelectedIcon: false,
                 onSelectionChanged: (s) => setState(() {
                   _direction = s.first;
-                  _accountId = null;
                   // 方向换了，要关联的就从支出换成收入（或反过来），原来选的那笔不算数。
                   _linkedTx = null;
                 }),
@@ -388,7 +420,7 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
                   switch (_kind) {
                     Debt.kindLoan => '借钱给人、找人借钱',
                     Debt.kindCredit => '赊账、垫付、代付，回头要结的钱',
-                    Debt.kindFavor => '份子钱、礼金往来：随出去的、收下的，记着以后还',
+                    Debt.kindFavor => '份子钱、礼金往来，记着以后还；默认不算进净资产',
                     _ => '别的往来',
                   },
                   style: theme.textTheme.bodySmall,
@@ -426,14 +458,13 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
                     ),
                   ),
                   const SizedBox(width: 12),
-                  // 换了币种，原来选的账户不一定还是同币种的；编辑时有往来流水服务端不让改（409，原话照显示）。
+                  // 编辑时有往来流水服务端不让改（409，原话照显示）。
                   CurrencyDropdown(
                     key: const ValueKey('debt-currency'),
                     value: _currency,
                     keyPrefix: 'debt-currency',
                     onChanged: (c) => setState(() {
                       _currency = c;
-                      _accountId = null;
                       _linkedTx = null;
                     }),
                   ),
@@ -452,43 +483,6 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
                 decoration: InputDecoration(prefixText: '${Money.symbolFor(_currency).trim()} '),
               ),
             ),
-          if (!_editing)
-            PickerField(
-              label: _settledLabel,
-              // 钱怎么走跟着「同时记一笔」：记了借出那笔，收回的也经同一个账户记，账户才对得上。
-              trailing: Text(_record ? '也经选的账户记一笔' : '只调还剩多少，不记账', style: theme.textTheme.bodySmall),
-              child: TextField(
-                key: const ValueKey('debt-settled'),
-                controller: _settled,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: InputDecoration(
-                  prefixText: '${Money.symbolFor(_currency).trim()} ',
-                  hintText: _direction == Debt.lend ? '以前收回过一部分就填' : '以前还过一部分就填',
-                ),
-              ),
-            ),
-          PickerField(
-            label: '家里谁的',
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                ChoiceChip(
-                  key: const ValueKey('debt-member-none'),
-                  selected: _memberId == null,
-                  onSelected: (_) => setState(() => _memberId = null),
-                  label: const Text('家庭共用'),
-                ),
-                for (final m in ledger.activeMembers)
-                  ChoiceChip(
-                    key: ValueKey('debt-member-${m.id}'),
-                    selected: _memberId == m.id,
-                    onSelected: (_) => setState(() => _memberId = m.id),
-                    label: Text(m.label),
-                  ),
-              ],
-            ),
-          ),
           PickerField(
             label: '哪天',
             child: DayButton(
@@ -502,7 +496,7 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
         ],
         side: [
           PickerField(
-            label: '约定哪天还（选填）',
+            label: '约定哪天还',
             topGap: LedgerLayout.pagePadding,
             child: Row(
               children: [
@@ -531,99 +525,161 @@ class _DebtFormPageState extends ConsumerState<DebtFormPage> {
               ],
             ),
           ),
+          if (!_editing) ..._bookingFields(theme, ledger),
           const SizedBox(height: LedgerLayout.itemGap),
-          SwitchListTile(
-            key: const ValueKey('debt-counted'),
-            value: _counted,
-            onChanged: (v) => setState(() {
-              _counted = v;
-              _countedTouched = true;
-            }),
-            title: const Text('计入净资产'),
-            subtitle: Text(_favor ? '人情默认不算：是情分，不一定按钱还' : '别人欠我的算资产、我欠别人的算负债'),
-          ),
-          if (!_editing) ...[
-            SwitchListTile(
-              key: const ValueKey('debt-record'),
-              value: _record,
-              onChanged: (v) => setState(() => _record = v),
-              title: Text(_favor ? '同时记一笔支出 / 收入' : '同时记一笔转账'),
-              subtitle: Text(
-                _record
-                    ? (_favor ? '礼金是真花出去 / 收进来的钱，记进人情类别' : '钱经过下面的账户，不算支出也不算收入')
-                    : '不记流水：以前的旧账，只记个数',
-              ),
-            ),
-            if (_record) ...[
-              // 钱已经被自动记账 / 导入记过了：选那笔，服务端把它改成转账，不再新记、账户不扣两次。
-              SwitchListTile(
-                key: const ValueKey('debt-link-existing'),
-                value: _linkExisting,
-                onChanged: (v) => setState(() {
-                  _linkExisting = v;
-                  if (!v) _linkedTx = null;
-                }),
-                title: const Text('这笔钱已经记过流水了'),
-                subtitle: const Text('自动记账 / 导入的那笔，选它就不会再扣一次'),
-              ),
-              if (_linkExisting)
-                PickerField(
-                  label: _linkedTx == null ? '选那笔${_linkType == Transaction.typeExpense ? '支出' : '收入'}' : '关联的流水',
-                  topGap: LedgerLayout.itemGap,
-                  child: _linkedTx == null
-                      ? Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            OutlinedButton.icon(
-                              key: const ValueKey('debt-pick-tx'),
-                              onPressed: _txLoading ? null : _pickTx,
-                              icon: const Icon(Icons.receipt_long_outlined, size: 18),
-                              label: Text(_txLoading ? '正在读那笔流水…' : '选流水'),
-                            ),
-                            if (_txError != null)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 6),
-                                child: Text(
-                                  '那笔流水读不出来：$_txError',
-                                  style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
-                                ),
-                              ),
-                          ],
-                        )
-                      : LinkedTxRow(key: const ValueKey('debt-linked-tx'), tx: _linkedTx!, ledger: ledger, onTap: _pickTx),
-                )
-              else
-                PickerField(
-                  label: _accountLabel,
-                  topGap: LedgerLayout.itemGap,
-                  child: AccountPicker(
-                    keyPrefix: 'debt-account',
-                    accounts: [
-                      for (final a in ledger.activeAccounts)
-                        if (a.currency.toUpperCase() == _currency.toUpperCase()) a,
-                    ],
-                    selectedId: _accountId,
-                    emptyHint: '还没有账户',
-                    onSelected: (id) => setState(() => _accountId = id),
-                  ),
-                ),
-            ],
-          ],
-          PickerField(
-            label: '备注（选填）',
-            child: TextField(
-              key: const ValueKey('debt-note'),
-              controller: _note,
-              maxLines: 2,
-              decoration: const InputDecoration(hintText: '借条、利息、谁经手的'),
-            ),
-          ),
+          _more(theme, ledger),
         ],
         bottom: [
           const SizedBox(height: LedgerLayout.itemGap),
           FormSubmit(label: _editing ? '保存' : '记好了', busy: _busy, error: _error, onPressed: _save),
         ],
       ),
+    );
+  }
+
+  /// 流水：现在记一笔（选账户）、已经记过（选那笔）、不记。
+  List<Widget> _bookingFields(ThemeData theme, LedgerData ledger) => [
+    PickerField(
+      label: '流水',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SegmentedButton<_Booking>(
+            key: const ValueKey('debt-booking'),
+            segments: const [
+              ButtonSegment(value: _Booking.record, label: Text('记一笔')),
+              ButtonSegment(value: _Booking.linked, label: Text('已经记过')),
+              ButtonSegment(value: _Booking.none, label: Text('不记')),
+            ],
+            selected: {_booking},
+            showSelectedIcon: false,
+            onSelectionChanged: (s) => setState(() {
+              _picked = s.first;
+              _linkedTx = null;
+              _error = null;
+            }),
+          ),
+          const SizedBox(height: 6),
+          Text(_bookingHint, style: theme.textTheme.bodySmall),
+        ],
+      ),
+    ),
+    const SizedBox(height: LedgerLayout.itemGap),
+    if (_booking == _Booking.record)
+      AccountSection(
+        keyPrefix: 'debt-account',
+        label: _accountLabel,
+        accounts: accountsIn(ledger, _currency),
+        selectedId: _accountIn(ledger, ref.watch(addTxMemoryProvider)),
+        emptyHint: '没有${currencyName(_currency)}账户；账户不用动就改成「不记」',
+        onSelected: (id) => setState(() {
+          _account.pick(id);
+          _picked ??= _Booking.record;
+        }),
+      ),
+    if (_booking == _Booking.linked)
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
+        child: _linkedTx != null
+            ? LinkedTxRow(key: const ValueKey('debt-linked-tx'), tx: _linkedTx!, ledger: ledger, onTap: _pickTx)
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  OutlinedButton.icon(
+                    key: const ValueKey('debt-pick-tx'),
+                    onPressed: _txLoading ? null : _pickTx,
+                    icon: const Icon(Icons.receipt_long_outlined, size: 18),
+                    label: Text(_txLoading ? '正在读那笔流水…' : '选那笔$_txTypeLabel'),
+                  ),
+                  if (_txError != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        '那笔流水读不出来：$_txError',
+                        style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
+                      ),
+                    ),
+                ],
+              ),
+      ),
+  ];
+
+  /// 不常填的：已经收回的、家里谁的、计不计入净资产、备注。和默认不一样时一打开就摊开。
+  Widget _more(ThemeData theme, LedgerData ledger) {
+    final members = ledger.activeMembers;
+    return MoreSection(
+      key: const ValueKey('debt-more'),
+      summary: [
+        if (!_editing) _settledLabel,
+        if (members.length > 1) '家里谁的',
+        '计入净资产',
+        '备注',
+      ].join('、'),
+      initiallyExpanded:
+          formIsTwoColumn(context) || _note.text.isNotEmpty || _counted != _countedByDefault || _memberId != _me,
+      children: [
+        if (!_editing)
+          PickerField(
+            label: _settledLabel,
+            topGap: LedgerLayout.itemGap,
+            // 钱怎么走跟着上面的「流水」：记了借出那笔，收回的也经同一个账户记，账户才对得上。
+            trailing: Text(_booking == _Booking.none ? '只调还剩多少，不记账' : '也经选的账户记一笔', style: theme.textTheme.bodySmall),
+            child: TextField(
+              key: const ValueKey('debt-settled'),
+              controller: _settled,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: InputDecoration(
+                prefixText: '${Money.symbolFor(_currency).trim()} ',
+                hintText: _lend ? '以前收回过一部分就填' : '以前还过一部分就填',
+              ),
+            ),
+          ),
+        if (members.length > 1)
+          PickerField(
+            label: '家里谁的',
+            topGap: _editing ? LedgerLayout.itemGap : LedgerLayout.groupGap,
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                ChoiceChip(
+                  key: const ValueKey('debt-member-none'),
+                  selected: _memberId == null,
+                  onSelected: (_) => setState(() => _memberId = null),
+                  label: const Text('家庭共用'),
+                ),
+                for (final m in members)
+                  ChoiceChip(
+                    key: ValueKey('debt-member-${m.id}'),
+                    selected: _memberId == m.id,
+                    onSelected: (_) => setState(() => _memberId = m.id),
+                    label: Text(m.label),
+                  ),
+              ],
+            ),
+          ),
+        const SizedBox(height: LedgerLayout.itemGap),
+        SwitchListTile(
+          key: const ValueKey('debt-counted'),
+          value: _counted,
+          onChanged: (v) => setState(() {
+            _counted = v;
+            _countedTouched = true;
+          }),
+          title: const Text('计入净资产'),
+          subtitle: Text(_favor ? '人情默认不算：是情分，不一定按钱还' : '别人欠我的算资产、我欠别人的算负债'),
+        ),
+        PickerField(
+          label: '备注',
+          topGap: LedgerLayout.itemGap,
+          child: TextField(
+            key: const ValueKey('debt-note'),
+            controller: _note,
+            maxLines: 2,
+            decoration: const InputDecoration(hintText: '借条、利息、谁经手的'),
+          ),
+        ),
+      ],
     );
   }
 }

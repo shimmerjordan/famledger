@@ -67,7 +67,6 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
   _Filter _filter = _Filter.all;
   bool _selecting = false;
   final Set<int> _selected = {};
-  bool _learn = true;
   bool _touched = false;
   int _done = 0;
   int _total = 0;
@@ -190,6 +189,9 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
 
   Future<void> _submit() => _send(_draft.items(offBalance: !_countInBalance));
 
+  /// 早就记过、账户没写准的，照账单补准。「计入账户余额」关着就不碰：那是说这份账单别动余额。
+  Map<String, String> get _accountFixes => _countInBalance ? _draft.accountFixes : const {};
+
   /// 结果页上的「重试没导进去的 N 笔」：草稿还在，照当初核对好的样子原样重发。
   Future<void> _retryFailed() {
     final previous = _result!;
@@ -204,7 +206,8 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
   }
 
   Future<void> _send(List<ImportItem> items, {ImportResult? previous}) async {
-    if (items.isEmpty) return;
+    final fixes = _accountFixes;
+    if (items.isEmpty && fixes.isEmpty) return;
     setState(() {
       _stage = _Stage.submitting;
       _done = 0;
@@ -218,14 +221,22 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
           .read(importRepoProvider)
           .submit(
             items,
+            accountFixes: fixes,
             channel: widget.preview.channel,
+            bill: widget.preview.bill,
             memberId: memberId,
-            learn: _learn,
             onProgress: (done, total) {
               if (mounted) setState(() => _done = done);
             },
           );
     } catch (e) {
+      if (items.isEmpty && mounted) {
+        setState(() {
+          _stage = _Stage.review;
+          _submitError = describeError(e);
+        });
+        return;
+      }
       result = ImportResult(
         failures: [
           for (final item in items)
@@ -240,7 +251,7 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
       );
     }
     if (!mounted) return;
-    if (result.created > 0) refreshAfterImport(ref);
+    if (result.created > 0 || result.fixed > 0) refreshAfterImport(ref);
 
     // 第一次提交就一笔没落地、而且全是整批没送到：别把人甩到结果页让他重选文件、重改一遍，
     // 留在核对页说清原因、给重试。
@@ -268,6 +279,7 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
               created: previous.created + result.created,
               exists: previous.exists + result.exists,
               failures: result.failures,
+              fixed: previous.fixed + result.fixed,
               learned: previous.learned + result.learned,
               learnError: result.learnError ?? previous.learnError,
             );
@@ -309,7 +321,6 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
             _Stage.submitting => _Progress(done: _done, total: _total),
             _Stage.done => _ResultView(
               result: _result!,
-              learn: _learn,
               offBalance: !_countInBalance,
               onRetry: _result!.failed > 0 ? _retryFailed : null,
             ),
@@ -431,31 +442,7 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
   Widget _submitBar() {
     final theme = Theme.of(context);
     final n = _draft.includedCount;
-    final taught = _draft.includedIndices
-        .where((i) => _draft.categoryChanged(i) || _draft.fundChanged(i))
-        .length;
-    final learnRow = Row(
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text('用这批账单训练自动识别', style: theme.textTheme.bodyMedium),
-              Text(
-                taught > 0 ? '你改过类别或板块的 $taught 笔会拿去学' : '只学你改过类别或板块的那些',
-                style: theme.textTheme.bodySmall,
-              ),
-            ],
-          ),
-        ),
-        Switch(
-          key: const ValueKey('import-learn'),
-          value: _learn,
-          onChanged: (v) => setState(() => _learn = v),
-        ),
-      ],
-    );
+    final fixes = _accountFixes.length;
     // 「计入账户余额」：账单导入进来的流水默认不动余额 —— 余额在账户里直接校准，比一条条对省事。
     final balanceRow = Row(
       children: [
@@ -466,7 +453,7 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
             children: [
               Text('计入账户余额', style: theme.textTheme.bodyMedium),
               Text(
-                _countInBalance ? '会加减对应账户的余额' : '这批只进收支统计，不改账户余额；余额在账户里直接校准',
+                _countInBalance ? '会加减对应账户的余额' : '只进收支统计，余额在账户里直接校准',
                 key: const ValueKey('import-count-balance-note'),
                 style: theme.textTheme.bodySmall,
               ),
@@ -482,8 +469,14 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
     );
     final button = FilledButton(
       key: const ValueKey('import-submit'),
-      onPressed: n > 0 ? _submit : null,
-      child: Text(n > 0 ? '导入 $n 笔' : '一笔都没勾'),
+      onPressed: n > 0 || fixes > 0 ? _submit : null,
+      child: Text(
+        n > 0
+            ? '导入 $n 笔'
+            : fixes > 0
+            ? '补准 $fixes 笔的付款账户'
+            : '一笔都没勾',
+      ),
     );
     final error = _submitError;
     return ConstrainedBottomBar(
@@ -497,24 +490,17 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
               InlineError(
                 key: const ValueKey('import-submit-error'),
                 message: error,
-                onRetry: n > 0 ? _submit : null,
+                onRetry: n > 0 || fixes > 0 ? _submit : null,
                 padding: const EdgeInsets.only(bottom: 8),
               ),
             if (c.maxWidth < 560) ...[
               balanceRow,
-              const SizedBox(height: 4),
-              learnRow,
               const SizedBox(height: 8),
               button,
             ] else
               Row(
                 children: [
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [balanceRow, const SizedBox(height: 4), learnRow],
-                    ),
-                  ),
+                  Expanded(child: balanceRow),
                   const SizedBox(width: LedgerLayout.groupGap),
                   button,
                 ],
@@ -675,10 +661,6 @@ class _Summary extends StatelessWidget {
             runSpacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Text(
-                '已勾 ${draft.includedCount} 笔',
-                style: theme.textTheme.titleSmall,
-              ),
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -957,10 +939,9 @@ class _Progress extends StatelessWidget {
 }
 
 class _ResultView extends StatelessWidget {
-  const _ResultView({required this.result, required this.learn, this.offBalance = false, this.onRetry});
+  const _ResultView({required this.result, this.offBalance = false, this.onRetry});
 
   final ImportResult result;
-  final bool learn;
 
   /// 这批是按「不计入账户余额」导的：结果页说一声，免得回头纳闷余额怎么没动。
   final bool offBalance;
@@ -982,10 +963,9 @@ class _ResultView extends StatelessWidget {
       return rows.length > shown ? '第 $head 等 ${rows.length} 笔' : '第 $head 笔';
     }
 
-    final width = MediaQuery.sizeOf(context).width;
-    final side = importPagePad(width) + importGutter(width, _maxWidth);
-    return ListView(
-      padding: EdgeInsets.fromLTRB(side, 16, side, 16),
+    return ReadableListView(
+      maxWidth: 720,
+      padding: const EdgeInsets.all(LedgerLayout.pagePadding),
       children: [
         Text(
           result.failed == 0 ? '导入好了' : '有 ${result.failed} 笔没导进去',
@@ -994,7 +974,7 @@ class _ResultView extends StatelessWidget {
         ),
         const SizedBox(height: LedgerLayout.itemGap),
         _CountLine(label: '新增', count: result.created),
-        _CountLine(label: '以前导过', count: result.exists),
+        if (result.exists > 0) _CountLine(label: '以前导过', count: result.exists),
         if (result.failed > 0)
           _CountLine(
             label: '没导进去',
@@ -1008,6 +988,12 @@ class _ResultView extends StatelessWidget {
           Text(
             '这批不计入账户余额：只进收支统计，余额在账户里直接校准；每笔的详情页里能单独改。',
             key: const ValueKey('import-result-off-balance'),
+            style: theme.textTheme.bodySmall,
+          ),
+        if (result.fixed > 0)
+          Text(
+            '另有 ${result.fixed} 笔早就记过，按账单补准了付款账户。',
+            key: const ValueKey('import-result-fixed'),
             style: theme.textTheme.bodySmall,
           ),
         if (byMessage.isNotEmpty) ...[
@@ -1025,7 +1011,7 @@ class _ResultView extends StatelessWidget {
             style: theme.textTheme.bodySmall,
           ),
         ],
-        if (learn && (result.learned > 0 || result.learnError != null)) ...[
+        if (result.learned > 0 || result.learnError != null) ...[
           const SizedBox(height: LedgerLayout.itemGap),
           Text(
             result.learnError == null

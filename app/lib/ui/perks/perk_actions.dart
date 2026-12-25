@@ -18,7 +18,7 @@ import 'perk_providers.dart';
 // 会员权益的几个动作（spec §5）：一键打卡（snackbar 撤销；年卡类权益打完卡顺手「在优酷建会员卡」）、
 // 长按打卡（记多份、改日期、改价值、本期跳过）、「续了」「停了」、删一条打卡记录 —— 都能在 snackbar 里撤销；
 // 打卡记录点开能改（哪天、领了 / 用了 / 跳过、几份、这次值多少、备注）。
-// 本期视图、首页「会员权益」段、会员详情共用。
+// 本期视图、首页「待处理」、会员详情共用。
 
 /// 「今天」：本地日历上的这一天（UTC 零点，perk_math 的口径）。
 DateTime perkToday(WidgetRef ref) => localDay(ref.read(assetClockProvider)());

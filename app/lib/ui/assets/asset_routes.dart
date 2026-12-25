@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../app/ledger_gate.dart';
 import '../../app/page_frame.dart';
 import '../../data/models/models.dart';
 import '../debts/debt_detail_page.dart';
@@ -67,7 +68,12 @@ GoRoute assetsTabRoute({GlobalKey<NavigatorState>? pagesOn}) {
     parentNavigatorKey: pagesOn,
     builder: pagesOn == null
         ? builder
-        : (context, state) => PageFrame(location: state.uri.toString(), child: builder(context, state)),
+        : (context, state) =>
+              PageFrame(
+                key: ValueKey(state.matchedLocation),
+                location: state.uri.toString(),
+                child: LedgerGate(child: builder(context, state)),
+              ),
     routes: routes,
   );
 

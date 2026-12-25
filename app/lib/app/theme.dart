@@ -137,6 +137,31 @@ class LedgerShapes {
   );
 }
 
+/// 实底输入框的边：平时没有线，点进去或出错时四边都描，标签待在框里面。
+/// 框架的 [OutlineInputBorder] 假定标签骑在上沿那道线上，没有线时标签就一半在灰底里、一半在外面。
+class _FieldBorder extends OutlineInputBorder {
+  const _FieldBorder(BorderSide side)
+    : super(borderSide: side, borderRadius: const BorderRadius.all(Radius.circular(LedgerShapes.control)));
+
+  @override
+  bool get isOutline => false;
+
+  @override
+  ShapeBorder? lerpFrom(ShapeBorder? a, double t) =>
+      a is _FieldBorder ? _FieldBorder(BorderSide.lerp(a.borderSide, borderSide, t)) : super.lerpFrom(a, t);
+
+  /// 不给标签留缺口。
+  @override
+  void paint(
+    Canvas canvas,
+    Rect rect, {
+    double? gapStart,
+    double gapExtent = 0,
+    double gapPercentage = 0,
+    TextDirection? textDirection,
+  }) => super.paint(canvas, rect, textDirection: textDirection);
+}
+
 /// 页边距与断点（DESIGN.md「Layout」）。
 class LedgerLayout {
   const LedgerLayout._();
@@ -152,14 +177,41 @@ class LedgerLayout {
   static const double groupGap = 24;
   static const double itemGap = 12;
 
+  /// 文字按钮左右自带的内边距：要让按钮上的字对齐页边距，外边距就少留这么多。
+  static const double textButtonPadding = 12;
+
   /// 宽屏内容不要拉得太开。
   static const double maxContentWidth = 1200;
 
   /// 资产四段、「我的」在 ≥ 840 时右边嵌的详情栏宽度：左边是列表，右边直接看详情，不再把右半屏空着。
   static const double detailPaneWidth = 420;
 
+  /// 宽屏上提示条（SnackBar）的宽度，见 [SnackBarBounds]。
+  static const double snackBarWidth = 480;
+
   static bool isCompact(double width) => width < compact;
   static bool isExpanded(double width) => width >= medium;
+}
+
+/// 宽屏上提示条定宽、居中。框架默认横贯整个窗口：一句「已保存」拉成一整条，还盖住底下一整行。
+/// 主题不知道窗口多宽，所以包在 MaterialApp 的 builder 里；两种宽度都套着 [Theme]，拖过 840 时
+/// 底下的树不会重建。
+class SnackBarBounds extends StatelessWidget {
+  const SnackBarBounds({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final wide = LedgerLayout.isExpanded(MediaQuery.sizeOf(context).width);
+    return Theme(
+      data: wide
+          ? theme.copyWith(snackBarTheme: theme.snackBarTheme.copyWith(width: LedgerLayout.snackBarWidth))
+          : theme,
+      child: child,
+    );
+  }
 }
 
 const List<String> _cjkFallback = [
@@ -347,6 +399,8 @@ ThemeData buildTheme(Brightness brightness) {
       space: 1,
     ),
     listTileTheme: ListTileThemeData(
+      // M3 默认右边留 24：行尾的数字、开关就和同页的输入框、按钮对不齐了。左右都按页边距走。
+      contentPadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
       iconColor: scheme.onSurfaceVariant,
       titleTextStyle: text.bodyLarge,
       subtitleTextStyle: text.bodySmall,
@@ -378,26 +432,14 @@ ThemeData buildTheme(Brightness brightness) {
       filled: true,
       fillColor: ledger.surface3,
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(LedgerShapes.control),
-        borderSide: BorderSide.none,
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(LedgerShapes.control),
-        borderSide: BorderSide.none,
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(LedgerShapes.control),
-        borderSide: BorderSide(color: scheme.primary, width: 2),
-      ),
-      errorBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(LedgerShapes.control),
-        borderSide: BorderSide(color: scheme.error),
-      ),
-      focusedErrorBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(LedgerShapes.control),
-        borderSide: BorderSide(color: scheme.error, width: 2),
-      ),
+      // 框架默认要等点进去才显示「¥」「份」「%」，没点时提示字还空着一截位置缩在里面。
+      // 单位和标签都一直在：填之前就看得见要填的是什么。
+      floatingLabelBehavior: FloatingLabelBehavior.always,
+      border: const _FieldBorder(BorderSide.none),
+      enabledBorder: const _FieldBorder(BorderSide.none),
+      focusedBorder: _FieldBorder(BorderSide(color: scheme.primary, width: 2)),
+      errorBorder: _FieldBorder(BorderSide(color: scheme.error)),
+      focusedErrorBorder: _FieldBorder(BorderSide(color: scheme.error, width: 2)),
       hintStyle: text.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
     ),
     chipTheme: ChipThemeData(

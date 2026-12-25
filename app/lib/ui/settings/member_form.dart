@@ -132,15 +132,12 @@ class _MemberFormSheetState extends ConsumerState<MemberFormSheet> {
                   children: [
                     const Text('对方下次登录要用新密码，旧密码立刻失效。'),
                     const SizedBox(height: 12),
-                    TextField(
+                    PasswordField(
                       controller: controller,
                       autofocus: true,
-                      obscureText: true,
+                      labelText: '新密码（至少 6 位）',
+                      errorText: error,
                       onSubmitted: (_) => submit(),
-                      decoration: InputDecoration(
-                        labelText: '新密码（至少 6 位）',
-                        errorText: error,
-                      ),
                     ),
                   ],
                 ),
@@ -234,10 +231,9 @@ class _MemberFormSheetState extends ConsumerState<MemberFormSheet> {
           ),
           ManageField(
             label: '初始密码',
-            child: TextField(
+            child: PasswordField(
               controller: _password,
-              obscureText: true,
-              decoration: const InputDecoration(hintText: '至少 6 位，之后 TA 可以自己改'),
+              hintText: '至少 6 位，之后 TA 可以自己改',
             ),
           ),
         ] else

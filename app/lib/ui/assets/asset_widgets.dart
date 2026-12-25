@@ -1,16 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../app/providers.dart';
 import '../../app/theme.dart';
 import '../../core/dates.dart';
 import '../../core/money.dart';
 import '../../data/api/api_client.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
-import '../add_tx/account_picker.dart';
-import '../add_tx/category_grid.dart';
-import '../add_tx/fund_picker.dart';
-import '../add_tx/picker_field.dart';
 import '../widgets/widgets.dart';
 
 export '../widgets/readable.dart' show readableInsets;
@@ -90,7 +87,7 @@ class TagLabel extends StatelessWidget {
   }
 }
 
-/// 资产 tab 每一段顶上的小结：「基金合计 ¥42,285.10」一行 + 下面一两行小字。
+/// 资产 tab 每一段顶上的小结：「估值合计 ¥42,285.10」一行 + 下面一两行小字。
 ///
 /// 故意不用大字：净资产条已经是这一页唯一的大数字，四段再各顶一个 36sp 的合计，
 /// 手机上首屏四分之一都是数字、列表反而看不见（DESIGN.md「一屏一个英雄指标」）。
@@ -100,7 +97,7 @@ class SegmentSummary extends StatelessWidget {
     required this.label,
     required this.value,
     this.lines = const [],
-    this.trailing,
+    this.action,
     this.children = const [],
   });
 
@@ -112,8 +109,9 @@ class SegmentSummary extends StatelessWidget {
   /// 下面的小字，一行一条。
   final List<Widget> lines;
 
-  /// 第一行右边（例如「刷新行情」）。
-  final Widget? trailing;
+  /// 第一行右边的一个图标按钮（例如「刷新行情」）。它有 48 高，叠在这一行上面、不占行高，
+  /// 不然有按钮的那一段比别的段松一截；图标的右缘和下面列表的金额对齐。
+  final Widget? action;
 
   /// 小字之后再接的东西（提示、错误）。
   final List<Widget> children;
@@ -121,7 +119,7 @@ class SegmentSummary extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Padding(
+    final content = Padding(
       padding: const EdgeInsets.fromLTRB(
         LedgerLayout.pagePadding,
         LedgerLayout.itemGap,
@@ -132,26 +130,25 @@ class SegmentSummary extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              // 标签 + 数字包在一个 Expanded 里：不然数字和右边按钮之间的 Spacer 会把数字
-              // 挤成「¥58,982.…」。
-              Expanded(
-                child: Row(
-                  children: [
-                    Text(label, style: theme.textTheme.bodySmall),
-                    const SizedBox(width: 8),
-                    Flexible(child: value),
-                  ],
-                ),
-              ),
-              if (trailing != null) trailing!,
+              Text(label, style: theme.textTheme.bodySmall),
+              const SizedBox(width: 8),
+              Flexible(child: value),
+              if (action != null) const SizedBox(width: 40),
             ],
           ),
           for (final line in lines) ...[const SizedBox(height: 2), line],
           ...children,
         ],
       ),
+    );
+    if (action == null) return content;
+    return Stack(
+      children: [
+        // 撑满整行，按钮才贴得到右边。
+        SizedBox(width: double.infinity, child: content),
+        Positioned(top: 2, right: LedgerLayout.pagePadding - 12, child: action!),
+      ],
     );
   }
 }
@@ -236,7 +233,7 @@ String assetValueLine(Asset asset, DateTime now) {
   return change == null ? head : '$head · $change';
 }
 
-/// 详情页里的一行「名目 …… 数」。
+/// 详情页里的一行「名目 …… 数」。值折成几行时，名目跟着第一行。
 class InfoRow extends StatelessWidget {
   const InfoRow(this.label, this.value, {super.key});
 
@@ -250,10 +247,10 @@ class InfoRow extends StatelessWidget {
       vertical: 8,
     ),
     child: Row(
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
       children: [
-        Text(label, style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
-        )),
+        _InfoLabel(label),
         const SizedBox(width: LedgerLayout.pagePadding),
         Expanded(
           child: Align(alignment: Alignment.centerRight, child: value),
@@ -263,7 +260,57 @@ class InfoRow extends StatelessWidget {
   );
 }
 
-/// 纯文字的值（右对齐、一行）。
+/// 能点开的一行：「买入那笔支出 ›」。整行都是热区。
+class InfoLinkRow extends StatelessWidget {
+  const InfoLinkRow(this.label, {super.key, this.text, required this.onTap});
+
+  final String label;
+
+  /// 点开的是谁；名目已经说清楚就不用写。
+  final String? text;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    onTap: onTap,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 48),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding, vertical: 8),
+        child: Row(
+          children: [
+            _InfoLabel(label),
+            const SizedBox(width: LedgerLayout.pagePadding),
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: text == null ? null : InfoText(text!),
+              ),
+            ),
+            Icon(Icons.chevron_right, size: 20, color: Theme.of(context).colorScheme.onSurfaceVariant),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _InfoLabel extends StatelessWidget {
+  const _InfoLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Text(
+      text,
+      style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+    );
+  }
+}
+
+/// 文字写成的值（「¥88.00/年 · 自动续费」）。一行放得下就贴右边；放不下（长备注、大字号）整段折行，行首对齐。
 class InfoText extends StatelessWidget {
   const InfoText(this.text, {super.key});
 
@@ -272,10 +319,8 @@ class InfoText extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Text(
     text,
-    maxLines: 1,
-    overflow: TextOverflow.ellipsis,
-    textAlign: TextAlign.right,
-    style: Theme.of(context).textTheme.bodyMedium,
+    textWidthBasis: TextWidthBasis.longestLine,
+    style: Theme.of(context).textTheme.bodyMedium?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
   );
 }
 
@@ -400,100 +445,50 @@ class FormSubmit extends StatelessWidget {
   }
 }
 
-/// 「同时记一笔」的去向：账户、板块、类别。都能不选 —— 板块缺省走默认板块，类别留空也记得进去。
-/// 给了 [currency] 就只列这个币种的账户（钱要从同币种的账户走，服务端也是这么拦的）。
-class RecordTargetFields extends StatelessWidget {
-  const RecordTargetFields({
-    super.key,
-    required this.ledger,
-    required this.income,
-    required this.accountId,
-    required this.fundId,
-    required this.categoryId,
-    required this.onAccount,
-    required this.onFund,
-    required this.onCategory,
-    this.currency,
-  });
-
-  /// 只列这个币种的账户；null = 不限。
-  final String? currency;
-
-  final LedgerData ledger;
-  final bool income;
-  final String? accountId;
-  final String? fundId;
-  final String? categoryId;
-  final ValueChanged<String?> onAccount;
-  final ValueChanged<String?> onFund;
-  final ValueChanged<String?> onCategory;
-
-  @override
-  Widget build(BuildContext context) {
-    final categories = income
-        ? ledger.incomeCategories()
-        : ledger.expenseCategories();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        PickerField(
-          label: income ? '收到哪个账户' : '从哪个账户付的',
-          topGap: LedgerLayout.itemGap,
-          child: AccountPicker(
-            accounts: [
-              for (final a in ledger.activeAccounts)
-                if (currency == null || a.currency.toUpperCase() == currency!.toUpperCase()) a,
-            ],
-            selectedId: accountId,
-            onSelected: onAccount,
-          ),
-        ),
-        PickerField(
-          label: '板块',
-          contentPadding: EdgeInsets.zero,
-          trailing: Text(
-            '不选就记到默认板块',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-          child: FundPicker(
-            funds: ledger.activeFunds,
-            selectedId: fundId,
-            onSelected: onFund,
-          ),
-        ),
-        PickerField(
-          label: '类别',
-          child: CategoryGrid(
-            categories: categories,
-            selectedId: categoryId,
-            onSelected: (id) => onCategory(id == categoryId ? null : id),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 /// 同步失败的横幅（同基金页：下拉失败要看得见，不能只让圈圈转完）。
-class SyncErrorBanner extends StatelessWidget {
-  const SyncErrorBanner({super.key, required this.error, required this.onRetry});
+class SyncErrorBanner extends ConsumerStatefulWidget {
+  /// key 是定死的：上面多一行少一行（断网提示）时，列表还认得是这一条，[_outdated] 不会丢。
+  const SyncErrorBanner({required this.error, required this.onRetry, this.silent = false})
+    : super(key: const ValueKey('sync-error'));
 
   final Object? error;
   final VoidCallback onRetry;
 
+  /// 这一屏上别处已经说了连不上，就不再说一遍。
+  final bool silent;
+
   @override
-  Widget build(BuildContext context) => error == null
-      ? const SizedBox.shrink()
-      : InlineError(
-          message: '同步失败：${describeError(error!)}',
-          onRetry: onRetry,
-          padding: const EdgeInsets.fromLTRB(
-            LedgerLayout.pagePadding,
-            LedgerLayout.itemGap,
-            LedgerLayout.pagePadding,
-            0,
-          ),
-        );
+  ConsumerState<SyncErrorBanner> createState() => _SyncErrorBannerState();
+}
+
+class _SyncErrorBannerState extends ConsumerState<SyncErrorBanner> {
+  /// 这次没成之后又同步上了（改完一笔、回到前台那次）：这句过时了。
+  bool _outdated = false;
+
+  @override
+  void didUpdateWidget(SyncErrorBanner old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.error, widget.error)) _outdated = false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen(ledgerProvider, (_, next) {
+      if (next.hasValue && widget.error != null && !_outdated) setState(() => _outdated = true);
+    });
+    final error = widget.error;
+    if (error == null || _outdated || widget.silent) return const SizedBox.shrink();
+    return InlineError(
+      message: '同步失败：${describeError(error)}',
+      onRetry: widget.onRetry,
+      padding: const EdgeInsets.fromLTRB(
+        LedgerLayout.pagePadding,
+        LedgerLayout.itemGap,
+        LedgerLayout.pagePadding,
+        0,
+      ),
+    );
+  }
 }
 
 /// 默认基金（没有就 null，交给服务端兜底）。
@@ -525,6 +520,9 @@ int? parsePercentBp(String text, {required int maxBp}) {
 /// 开仓、加减仓、记物品、卖物品失败时给用户的话。
 ///
 /// 这几个请求都带 clientId，服务端认得出重发（`server/src/lib/idempotency.js`）。
+/// 「同时记一笔」时发现这笔钱付款那会儿就记过了（抓到的通知、导进来的账单）：认的是那一笔。
+const String alreadyOnBooks = '这笔钱之前已经在账上，没有重复记';
+
 /// 请求可能已经送到（超时、半路断线）时要说清楚：不确定记上没有，但再点一次不会重复记 ——
 /// 否则用户对着「请求超时」只能猜，猜错了就是一笔记两遍。
 String describeWriteError(Object error) {

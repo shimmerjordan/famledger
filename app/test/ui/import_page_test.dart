@@ -221,6 +221,9 @@ class Harness {
   CapturePipeline? real;
   PickedImportFile? picked;
   Object? pickError;
+
+  /// 打开过几次文件选择器。
+  int picks = 0;
   FutureOr<http.Response> Function()? previewResponse;
   final ScriptedPipeline pipeline = ScriptedPipeline();
   late GoRouter router;
@@ -301,6 +304,7 @@ Future<List<Override>> overridesFor(WidgetTester tester, Harness h) async {
       ),
     ),
     importFilePickerProvider.overrideWithValue(() async {
+      h.picks++;
       final error = h.pickError;
       if (error != null) throw error;
       return h.picked;
@@ -380,6 +384,29 @@ PickedImportFile file(String name, [List<int>? bytes]) => PickedImportFile(
   bytes: Uint8List.fromList(bytes ?? utf8.encode('交易时间,收/支,当前状态\n')),
 );
 
+/// 服务端给的一条错误。
+http.Response failure(int status, String code, String message) => http.Response(
+  jsonEncode({
+    'error': {'code': code, 'message': message},
+  }),
+  status,
+  headers: {'content-type': 'application/json; charset=utf-8'},
+);
+
+/// 压缩包的密码是 246810：没给、给错、给对三种回应，和服务端一个说法。
+http.Response lockedZip(Harness h) {
+  final body = jsonDecode(h.previews.last.body) as Map<String, dynamic>;
+  return switch (body['password']) {
+    null => failure(400, 'zip_password_required', '这个压缩包有密码'),
+    '246810' => http.Response(
+      jsonEncode(previewJson()),
+      200,
+      headers: {'content-type': 'application/json; charset=utf-8'},
+    ),
+    _ => failure(400, 'zip_password_wrong', '密码不对，再核对一下'),
+  };
+}
+
 String? errorText(WidgetTester tester) {
   final finder = find.byKey(const ValueKey('import-error'));
   if (finder.evaluate().isEmpty) return null;
@@ -419,13 +446,19 @@ void main() {
       expect(h.previews, hasLength(1));
     });
 
-    testWidgets('不是 csv/xlsx、太大、没选：都不发请求', (tester) async {
-      final h = Harness()..picked = file('账单.pdf');
+    testWidgets('格式不对、太大、没选：都不发请求', (tester) async {
+      final h = Harness()..picked = file('账单.numbers');
       await pumpImport(tester, harness: h);
 
       await tester.tap(find.byKey(const ValueKey('import-pick')));
       await tester.pumpAndSettle();
-      expect(errorText(tester), contains('只认 csv 和 xlsx'));
+      expect(errorText(tester), '「账单.numbers」读不了，要 csv、xlsx 或 zip');
+
+      // 支付宝申请账单时选错用途，发来的就是 pdf：说清回去该选哪个。
+      h.picked = file('账单.pdf');
+      await tester.tap(find.byKey(const ValueKey('import-pick')));
+      await tester.pumpAndSettle();
+      expect(errorText(tester), contains('用途选「用于个人对账」'));
 
       h.picked = PickedImportFile(
         name: 'big.csv',
@@ -452,15 +485,10 @@ void main() {
     testWidgets('服务端认不出：把它的中文说明摆在按钮下面，留在这页', (tester) async {
       final h = Harness()
         ..picked = file('random.csv')
-        ..previewResponse = () => http.Response(
-          jsonEncode({
-            'error': {
-              'code': 'unsupported_file',
-              'message': '认不出这个表格：支持支付宝账单、微信账单和通用模板',
-            },
-          }),
+        ..previewResponse = () => failure(
           400,
-          headers: {'content-type': 'application/json; charset=utf-8'},
+          'unsupported_file',
+          '认不出这个表格：支持支付宝账单、微信账单和通用模板',
         );
       await pumpImport(tester, harness: h);
 
@@ -468,6 +496,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(errorText(tester), '认不出这个表格：支持支付宝账单、微信账单和通用模板');
       expect(find.text('核对导入'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('import-retry')),
+        findsNothing,
+        reason: '文件本身的事，再发一遍还是这样',
+      );
     });
 
     testWidgets('认出来了但一笔交易都没有', (tester) async {
@@ -491,6 +524,160 @@ void main() {
       await tester.pumpAndSettle();
       expect(errorText(tester), '认出是支付宝账单，但里面一笔交易都没有');
     });
+  });
+
+  group('没连上', () {
+    testWidgets('断网、服务端出错都能再试一次，不用重新选文件', (tester) async {
+      final h = Harness()
+        ..picked = file('wechat.xlsx', [7, 8, 9])
+        ..previewResponse = () => throw http.ClientException('连不上');
+      await pumpImport(tester, harness: h);
+      await tester.tap(find.byKey(const ValueKey('import-pick')));
+      await tester.pumpAndSettle();
+      expect(errorText(tester), isNotNull);
+
+      h.previewResponse = () => failure(500, 'internal', '服务器开小差了');
+      await tester.tap(find.byKey(const ValueKey('import-retry')));
+      await tester.pumpAndSettle();
+      expect(errorText(tester), '服务器开小差了');
+
+      h.previewResponse = null;
+      await tester.tap(find.byKey(const ValueKey('import-retry')));
+      await tester.pumpAndSettle();
+      expect(find.byType(ImportPreviewPage), findsOneWidget);
+      expect(h.picks, 1);
+      final body = jsonDecode(h.previews.last.body) as Map<String, dynamic>;
+      expect(base64Decode(body['data'] as String), [7, 8, 9]);
+    });
+  });
+
+  group('带密码的压缩包', () {
+    Future<Harness> pickLocked(WidgetTester tester) async {
+      final h = Harness()..picked = file('微信支付账单.zip', [80, 75, 3, 4]);
+      h.previewResponse = () => lockedZip(h);
+      await pumpImport(tester, harness: h);
+      await tester.tap(find.byKey(const ValueKey('import-pick')));
+      await tester.pumpAndSettle();
+      return h;
+    }
+
+    final password = find.byKey(const ValueKey('import-password'));
+    final unlock = find.byKey(const ValueKey('import-unlock'));
+
+    testWidgets('就地要密码；填错说一声、一改字就收起来；填对进核对页', (tester) async {
+      final h = await pickLocked(tester);
+      expect(find.text('「微信支付账单.zip」有密码'), findsOneWidget);
+      expect(errorText(tester), isNull, reason: '有密码不是出错');
+      expect(
+        (jsonDecode(h.previews.single.body) as Map).containsKey('password'),
+        isFalse,
+      );
+
+      await tester.tap(unlock);
+      await tester.pumpAndSettle();
+      expect(find.text('先填密码'), findsOneWidget);
+      expect(h.previews, hasLength(1), reason: '空着不发');
+
+      await tester.enterText(password, '000000');
+      await tester.tap(unlock);
+      await tester.pumpAndSettle();
+      expect(find.text('密码不对，再核对一下'), findsOneWidget);
+      final field = tester.state<EditableTextState>(find.descendant(of: password, matching: find.byType(EditableText)));
+      expect(field.widget.focusNode.hasFocus, isTrue, reason: '接着打就行，不用再点一下');
+      expect(field.textEditingValue.selection.textInside('000000'), '000000', reason: '整段选中，打字就换掉');
+      await tester.enterText(password, '24681');
+      await tester.pumpAndSettle();
+      expect(find.text('密码不对，再核对一下'), findsNothing);
+
+      // 密码多半是粘来的，前后带空格也认；键盘上按完成就是打开。
+      await tester.enterText(password, ' 246810 ');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(find.byType(ImportPreviewPage), findsOneWidget);
+      expect(h.picks, 1, reason: '同一份文件，不用再选');
+      final body = jsonDecode(h.previews.last.body) as Map<String, dynamic>;
+      expect(body['password'], '246810');
+      expect(base64Decode(body['data'] as String), [80, 75, 3, 4]);
+
+      // 返回来是干净的选文件页，密码没留着。
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(password, findsNothing);
+      expect(find.text('选账单文件'), findsOneWidget);
+    });
+
+    testWidgets('换个文件：没密码的直接进核对页；又是带密码的，上一份的密码不留', (tester) async {
+      final h = await pickLocked(tester);
+      await tester.enterText(password, '000000');
+      await tester.tap(unlock);
+      await tester.pumpAndSettle();
+
+      h.picked = file('支付宝账单.zip', [80, 75, 3, 4]);
+      await tester.tap(find.text('换个文件'));
+      await tester.pumpAndSettle();
+      expect(find.text('「支付宝账单.zip」有密码'), findsOneWidget);
+      expect(tester.widget<TextField>(password).controller!.text, isEmpty);
+      expect(find.text('密码不对，再核对一下'), findsNothing);
+
+      // 打开选择器又不选了：还停在填密码这一步。
+      h.picked = null;
+      await tester.tap(find.text('换个文件'));
+      await tester.pumpAndSettle();
+      expect(find.text('「支付宝账单.zip」有密码'), findsOneWidget);
+
+      h
+        ..picked = file('alipay.csv')
+        ..previewResponse = null;
+      await tester.tap(find.text('换个文件'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ImportPreviewPage), findsOneWidget);
+      expect(
+        (jsonDecode(h.previews.last.body) as Map).containsKey('password'),
+        isFalse,
+      );
+    });
+
+    testWidgets('填着密码断网了：文件和密码都还在，再试一次就行', (tester) async {
+      final h = await pickLocked(tester);
+      h.previewResponse = () => throw http.ClientException('连不上');
+      await tester.enterText(password, '246810');
+      await tester.tap(unlock);
+      await tester.pumpAndSettle();
+      expect(errorText(tester), isNotNull);
+      expect(tester.widget<TextField>(password).controller!.text, '246810');
+
+      h.previewResponse = () => lockedZip(h);
+      await tester.tap(find.byKey(const ValueKey('import-retry')));
+      await tester.pumpAndSettle();
+      expect(find.byType(ImportPreviewPage), findsOneWidget);
+    });
+
+    for (final width in [360.0, 1400.0]) {
+      testWidgets('宽 $width、字放大一倍：填密码这一步不溢出', (tester) async {
+        tester.platformDispatcher.textScaleFactorTestValue = 2;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final h = Harness()
+          ..picked = file('${'很长' * 20}的账单文件名(20261201-20261224).zip');
+        h.previewResponse = () => lockedZip(h);
+        await pumpImport(tester, harness: h, size: Size(width, 900));
+        await tester.tap(find.byKey(const ValueKey('import-pick')));
+        await tester.pumpAndSettle();
+        await tester.enterText(password, '000000');
+        await tester.tap(unlock);
+        await tester.pumpAndSettle();
+        expect(find.text('密码不对，再核对一下'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      });
+    }
+  });
+
+  testWidgets('账单怎么导出收着，点开才看得见步骤', (tester) async {
+    await pumpImport(tester);
+    expect(find.textContaining('开具交易流水证明'), findsNothing);
+    await tester.tap(find.text('账单从哪来'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('开具交易流水证明'), findsOneWidget);
+    expect(find.textContaining('不用解压'), findsOneWidget);
   });
 
   testWidgets('下载模板打开 {baseUrl}/api/v1/import/template.csv', (tester) async {
@@ -523,10 +710,10 @@ void main() {
     expect(find.text('没有要核对的账单'), findsOneWidget);
   });
 
-  group('粘贴导入', () {
+  group('粘贴文字', () {
     testWidgets('空行分段，一段一笔；每段各给结论，顶上一句汇总', (tester) async {
       final h = await pumpImport(tester);
-      await tester.tap(find.text('粘贴导入'));
+      await tester.tap(find.text('粘贴文字'));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const ValueKey('paste-run')));
@@ -563,7 +750,7 @@ void main() {
 
     testWidgets('没送到服务器的段单独标出来，不算「记下」；点重发补上', (tester) async {
       final h = await pumpImport(tester);
-      await tester.tap(find.text('粘贴导入'));
+      await tester.tap(find.text('粘贴文字'));
       await tester.pumpAndSettle();
       expect(find.textContaining('没写日期的按今天记'), findsOneWidget);
 
@@ -595,7 +782,7 @@ void main() {
     testWidgets('结果行不照搬通知的「点击修改」；送到了的整行点开那笔流水', (tester) async {
       final h = Harness()..real = realPipeline();
       await pumpImport(tester, harness: h);
-      await tester.tap(find.text('粘贴导入'));
+      await tester.tap(find.text('粘贴文字'));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('paste-text')),
@@ -617,7 +804,7 @@ void main() {
     testWidgets('服务端拒收的那段：说没记上要手动补，不写「点击打开处理」，也不装作能点', (tester) async {
       final h = Harness()..real = realPipeline(reject: '类别不存在');
       await pumpImport(tester, harness: h);
-      await tester.tap(find.text('粘贴导入'));
+      await tester.tap(find.text('粘贴文字'));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('paste-text')),
@@ -637,7 +824,7 @@ void main() {
 
     testWidgets('读不到剪贴板（浏览器不让）和剪贴板真是空的，说法不一样', (tester) async {
       await pumpImport(tester);
-      await tester.tap(find.text('粘贴导入'));
+      await tester.tap(find.text('粘贴文字'));
       await tester.pumpAndSettle();
 
       Object? clip;
@@ -694,7 +881,7 @@ void main() {
     );
   });
 
-  testWidgets('服务端还在读文件时，粘贴导入和下载模板点不了；读完不会把核对页叠到别的页上', (tester) async {
+  testWidgets('服务端还在读文件时，粘贴文字和下载模板点不了；读完不会把核对页叠到别的页上', (tester) async {
     final gate = Completer<http.Response>();
     final h = Harness()
       ..picked = file('wechat.xlsx')
@@ -704,14 +891,10 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('import-pick')));
     await tester.pump();
     expect(find.text('正在读…'), findsOneWidget);
-    ButtonStyleButton button(String label) => tester.widget<ButtonStyleButton>(
-      find.ancestor(
-        of: find.text(label),
-        matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
-      ),
-    );
-    expect(button('粘贴导入').enabled, isFalse);
-    expect(button('下载模板').enabled, isFalse);
+    ListTile row(String key) =>
+        tester.widget<ListTile>(find.byKey(ValueKey(key)));
+    expect(row('import-paste').enabled, isFalse);
+    expect(row('import-template').enabled, isFalse);
 
     // 浏览器地址栏之类的办法还是能走开：预览回来时这页已经不在最上面，就别跳。
     h.router.push('/import/paste');
@@ -730,7 +913,7 @@ void main() {
 
     await tester.pageBack();
     await tester.pumpAndSettle();
-    expect(button('粘贴导入').enabled, isTrue);
+    expect(row('import-paste').enabled, isTrue);
   });
 
   testWidgets('导完点「再导一个」，之后再进核对页（浏览器前进）不会把刚导过的那批再摆出来', (tester) async {
@@ -762,7 +945,7 @@ void main() {
       expect(errorText(tester), isNotNull);
       expect(tester.takeException(), isNull);
 
-      await tester.tap(find.text('粘贴导入'));
+      await tester.tap(find.text('粘贴文字'));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('paste-text')),
@@ -779,6 +962,8 @@ void main() {
 
   testWidgets('宽屏上鼠标停在两侧空白处，选文件页照样能用滚轮滚', (tester) async {
     await pumpImport(tester, size: const Size(1400, 400));
+    await tester.tap(find.text('账单从哪来'));
+    await tester.pumpAndSettle();
     final list = find
         .descendant(
           of: find.byType(ListView),
@@ -788,8 +973,8 @@ void main() {
     final position = tester.state<ScrollableState>(list).position;
     expect(position.maxScrollExtent, greaterThan(0));
     expect(
-      tester.getTopLeft(find.text('从表格导入')).dx,
-      (1400 - 720) / 2 + LedgerLayout.widePagePadding,
+      tester.getTopLeft(find.byKey(const ValueKey('import-pick'))).dx,
+      (1400 - 720) / 2 + LedgerLayout.pagePadding,
     );
     final pointer = TestPointer(1, PointerDeviceKind.mouse);
     pointer.hover(const Offset(40, 200));
@@ -818,26 +1003,17 @@ void main() {
       return container;
     }
 
-    testWidgets('「我的 › 智能与数据」有「导入账单」入口（账单页顶栏那个也在）；/import 照常，粘贴导入是 /import/paste', (tester) async {
+    testWidgets('导入页里的「粘贴文字」是 /import/paste', (tester) async {
       final h = Harness();
       final container = await boot(tester, h);
-
-      await tester.tap(find.text('我的').last);
-      await tester.pumpAndSettle();
-      await tester.scrollUntilVisible(
-        find.byKey(const ValueKey('settings-entry-/import')),
-        200,
-        scrollable: find.byType(Scrollable).last,
-      );
-      expect(find.text('导入账单'), findsOneWidget);
-
       final router = container.read(routerProvider);
-      await tester.tap(find.byKey(const ValueKey('settings-entry-/import')));
-      await tester.pumpAndSettle();
-      expect(find.byType(ImportPage), findsOneWidget);
-      expect(router.state.matchedLocation, '/import');
 
-      await tester.tap(find.text('粘贴导入'));
+      router.go('/transactions');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('tx-import')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('粘贴文字'));
       await tester.pumpAndSettle();
       expect(find.byType(PasteImportPage), findsOneWidget);
       expect(router.state.matchedLocation, '/import/paste');
@@ -852,7 +1028,7 @@ void main() {
 
       router.go('/transactions');
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('导入'));
+      await tester.tap(find.byKey(const ValueKey('tx-import')));
       await tester.pumpAndSettle();
       expect(find.byType(ImportPage), findsOneWidget);
       expect(router.state.matchedLocation, '/import');
