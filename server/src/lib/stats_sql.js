@@ -127,6 +127,23 @@ function deltaMap(db, side, onlyId = null) {
   return new Map(rows.map((r) => [r.ref, cents(r.delta)]));
 }
 
+/**
+ * 一笔流水动了哪几个余额：`[{table, id, currency, cents}]`。口径和 deltaMap 的 account 侧（只看真账户，债务内部账户不走这里）、
+ * fundBalancesByCurrency 一样，只是一次算一行 —— 余额校准过以后，补记旧账要知道它会动多少。
+ */
+function effectsOf(row) {
+  if (!row || row.deleted_at || row.status !== 'confirmed') return [];
+  const out = { currency: row.currency || 'CNY', cents: row.type === 'income' ? row.amount_cents : -row.amount_cents };
+  const into = { currency: row.to_currency || out.currency, cents: row.to_amount_cents ?? row.amount_cents };
+  const moves = row.type === 'transfer';
+  return [
+    !row.off_balance && row.account_id && { table: 'accounts', id: row.account_id, ...out },
+    !row.off_balance && moves && row.to_account_id && { table: 'accounts', id: row.to_account_id, ...into },
+    row.fund_id && { table: 'funds', id: row.fund_id, ...out },
+    moves && row.to_fund_id && { table: 'funds', id: row.to_fund_id, ...into },
+  ].filter(Boolean);
+}
+
 /** 板块的期初余额（`funds.opening_balances`，按币种的 JSON）→ `Map<currency, cents>`；坏数据当空。 */
 function parseOpenings(raw) {
   const out = new Map();
@@ -350,7 +367,7 @@ function investPositions(db, today) {
 
 module.exports = {
   CONFIRMED, MONTH_OF, DATE_OF, EXPENSE_SUM, INCOME_SUM,
-  nextMonth, monthRange, filterClause, deltaMap, fundBalancesByCurrency, parseOpenings, monthSums, monthSumsByCurrency, totalsByColumn,
+  nextMonth, monthRange, filterClause, deltaMap, effectsOf, fundBalancesByCurrency, parseOpenings, monthSums, monthSumsByCurrency, totalsByColumn,
   expenseByColumn, monthlyTotals, dailyTotals,
   marketCents, investPositions,
 };

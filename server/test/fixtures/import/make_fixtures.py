@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-# 生成导入测试夹具：python3 make_fixtures.py（需要 openpyxl）。
+# 生成导入测试夹具：python3 make_fixtures.py（需要 openpyxl、pyzipper 和系统的 zip 命令）。
 # Node 只能解码 GBK 不能编码，所以支付宝样例得在这里产出二进制；版式照真实导出抄，
 # 前面的说明文字、末尾的汇总行、订单号后面的制表符都是真账单里有的东西。
 
 import datetime
 import os
+import subprocess
+import tempfile
 
 import openpyxl
+import pyzipper
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -86,6 +89,31 @@ def csv_line(cells):
     return ','.join(q(c) for c in cells)
 
 
+ZIP_PASSWORD = '246810'
+
+
+def encrypted_zips():
+    """支付宝、微信发到邮箱的是带密码的 zip。两种加密各做一个，都用别家的工具，免得自己加密自己解密看不出错。"""
+    # 微信：传统的 ZipCrypto，表格在一层目录里。
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = '微信支付账单(20260901-20260915)'
+        os.mkdir(os.path.join(tmp, folder))
+        with open(os.path.join(HERE, 'wechat.xlsx'), 'rb') as f:
+            data = f.read()
+        with open(os.path.join(tmp, folder, folder + '.xlsx'), 'wb') as f:
+            f.write(data)
+        out = os.path.join(HERE, 'wechat_zipcrypto.zip')
+        if os.path.exists(out):
+            os.remove(out)
+        subprocess.run(['zip', '-q', '-r', '-P', ZIP_PASSWORD, out, folder], cwd=tmp, check=True)
+
+    # 支付宝：WinZip AES-256。
+    with pyzipper.AESZipFile(os.path.join(HERE, 'alipay_aes.zip'), 'w', compression=pyzipper.ZIP_DEFLATED,
+                             encryption=pyzipper.WZ_AES) as z:
+        z.setpassword(ZIP_PASSWORD.encode())
+        z.write(os.path.join(HERE, 'alipay_gbk.csv'), '支付宝交易明细(20260901-20260915).csv')
+
+
 def main():
     with open(os.path.join(HERE, 'alipay_gbk.csv'), 'wb') as f:
         f.write('\r\n'.join(ALIPAY_HEAD + ALIPAY_ROWS + ALIPAY_TAIL + ['']).encode('gbk'))
@@ -107,6 +135,8 @@ def main():
         ws.append([when] + [c.rstrip('\t') for c in r[1:]])
         ws.cell(row=ws.max_row, column=1).number_format = 'yyyy-mm-dd hh:mm:ss'
     wb.save(os.path.join(HERE, 'wechat.xlsx'))
+
+    encrypted_zips()
 
 
 if __name__ == '__main__':

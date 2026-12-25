@@ -4,12 +4,14 @@
 // 月份的行覆盖它 —— 所以 `GET /budgets?month=2026-09` 返回的是「本月生效值」，
 // 每个 refId 只给一条。没有单独的 POST/PATCH/DELETE：一个 PUT 就是 upsert，
 // `amountCents: null` 表示把这条去掉（软删，同步得看得见墓碑）。
+// `GET /budgets/suggestions?month=` 按前三个月花的给出建议值，口径在 stats.js。
 
 const crypto = require('node:crypto');
 
 const { sendJson } = require('../lib/router');
 const { rowToJson } = require('../lib/db');
 const v = require('../lib/validate');
+const stats = require('./stats');
 
 const SCOPES = ['fund', 'category'];
 const toJson = (row) => rowToJson(row);
@@ -38,6 +40,11 @@ module.exports = (ctx) => {
       if (!winner.has(key) || row.month === month) winner.set(key, row);
     }
     sendJson(res, 200, { items: [...winner.values()].map(toJson) });
+  }
+
+  function suggest(req, res, reqCtx) {
+    const { month } = reqCtx.query;
+    sendJson(res, 200, stats.computeBudgetSuggestions(db, month ? v.month(month, 'month') : undefined));
   }
 
   function upsert(req, res, reqCtx) {
@@ -78,6 +85,7 @@ module.exports = (ctx) => {
     name: 'budgets',
     routes: [
       { method: 'GET', pattern: '/budgets', handler: list, maxBody: 0 },
+      { method: 'GET', pattern: '/budgets/suggestions', handler: suggest, maxBody: 0 },
       { method: 'PUT', pattern: '/budgets', handler: upsert },
     ],
   };

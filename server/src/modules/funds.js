@@ -4,7 +4,7 @@
 // 账户回答钱在哪，板块回答钱归谁管 —— 一笔支出同时从某个账户和某个板块里扣。
 // 板块可以挂「每月固定进账」规则：每月某天往某个账户记一笔真的收入（工资），生成见 fund_income.js。
 // 余额 = 期初（按币种，opening_balances）+ 流水。「校准余额」= PATCH currentBalances（现在实际有多少），
-// 差额进期初：不多记流水，不进月收支。
+// 差额进期初：不多记流水，不进月收支。校准以前的账都算在这个数里了，之后再补也不动它（calibrated_at，同 accounts.js）。
 
 const { HttpError, sendJson } = require('../lib/router');
 const { makeCrud } = require('../lib/crud');
@@ -38,7 +38,7 @@ module.exports = (ctx) => {
     resource: 'funds',
     singular: 'fund',
     label: '板块',
-    toJson: (row) => rowToJson(row, { bools: ['archived', 'is_default'], json: ['opening_balances'] }),
+    toJson: (row) => rowToJson(row, { bools: ['archived', 'is_default'], json: ['opening_balances', 'calibrated_at'] }),
     fields: {
       name: { type: 'string', required: true, max: 40 },
       kind: { type: 'enum', values: KINDS, default: 'custom' },
@@ -91,15 +91,18 @@ module.exports = (ctx) => {
       if (given('openingBalances') || given('currentBalances')) {
         const oldOpen = sql.parseOpenings(row?.opening_balances);
         const open = given('openingBalances') ? balanceMap(body.openingBalances, 'openingBalances') : new Map(oldOpen);
+        const calibrated = given('openingBalances') ? {} : JSON.parse(row?.calibrated_at || '{}');
         if (given('currentBalances')) {
           const now = row ? sql.fundBalancesByCurrency(db, row.id).get(row.id) || new Map() : new Map();
           for (const [cur, target] of balanceMap(body.currentBalances, 'currentBalances')) {
             const flows = (now.get(cur) || 0) - (oldOpen.get(cur) || 0);
             if (Math.abs(target - flows) > MAX_AMOUNT) v.bad('currentBalances', '差得太多了');
             open.set(cur, target - flows);
+            calibrated[cur] = db.now();
           }
         }
         out.opening_balances = openingsJson(open);
+        out.calibrated_at = JSON.stringify(calibrated);
       }
 
       const amount = given('monthlyIncomeCents') ? Number(body.monthlyIncomeCents) || 0 : Number(row?.monthly_income_cents) || 0;

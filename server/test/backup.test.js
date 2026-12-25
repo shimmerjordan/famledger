@@ -258,6 +258,25 @@ test('backup 全部端点需要 admin', async (t) => {
   }
 });
 
+test('第一次填好备份地址，定时备份就跟着打开；说了不要的不开，之后再改也不动它', async (t) => {
+  const { a, token, fake } = await fixture(t);
+  const save = async (body) => {
+    const r = await put(a, '/backup/config', body, { token });
+    assert.equal(r.status, 200, r.text);
+    return r.json;
+  };
+  const webdav = { url: fake.url, username: fake.user, password: fake.pass };
+  assert.equal((await save({ encryption: { enabled: false } })).schedule.enabled, false, '还没地方存');
+  const on = await save({ webdav });
+  assert.deepEqual(on.schedule, { enabled: true, hour: 3, keep: 14 });
+  assert.ok(on.nextRun);
+  await save({ schedule: { enabled: false } });
+  assert.equal((await save({ webdav: { ...webdav, remoteDir: '/bak' } })).schedule.enabled, false, '他关掉的');
+
+  await save({ webdav: { url: '' } });
+  assert.equal((await save({ webdav, schedule: { enabled: false } })).schedule.enabled, false);
+});
+
 test('PUT /backup/config 保存配置；password:"" 表示不修改', async (t) => {
   const { a, token, fake } = await fixture(t);
 

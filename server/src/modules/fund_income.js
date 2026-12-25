@@ -2,12 +2,14 @@
 
 // 板块的「每月固定进账」：每月 income_day 号往 income_account_id 记一笔**真实的**收入流水
 // （类别 income_category_id，没设就用「工资」，没有「工资」就建一个），落在这个板块里。
-// 家里接不了银行，工资本来就靠手记；开了它就不用每月手记，也不会重复（表单上说了别再手记）。
+// 家里接不了银行，工资本来就靠手记；开了它就不用每月手记，手记了、抓到了、导进来了也只算一次。
 //
 //   · 什么时候跑：服务启动时、每小时、以及板块保存后（funds.js 的 onWrite 调 ctx.fundIncome.runFund）。
 //   · 记哪几个月：从起算月到本月，凡是「那个月的到账日已经到了」的；一次最多往回补 24 个月。
 //   · 幂等：生成过的月份记进 fund_income_runs（主键 fund_id + month），永不重来 —— 用户删掉某个月那笔，
 //     也不会被补回来。流水本身也带 clientId `fund-income:<板块>:<月份>`，双保险。
+//   · 不和真账重复：那几天已经有这笔工资了（抓到的、手记的、周期账单记的）就不再加；自动记了以后真账才来，
+//     自动的那笔让位，和周期账单一个规矩（modules/recurring.js 的 claim / findIncome / foldWhole）。
 //   · 改额度、换账户只影响以后的月份（以前的是真流水，照常在）；清空金额 = 不再生成。
 //   · 币种跟账户走（transactions.js 强制），金额就是那个账户币种的金额。
 
@@ -16,6 +18,8 @@ const v = require('../lib/validate');
 
 const MAX_BACKFILL_MONTHS = 24;
 const DEFAULT_TICK_MS = 60 * 60 * 1000;
+/** 这两种来源的板块、类别是猜的，不是人定的。 */
+const GUESSED = new Set(['notification', 'share']);
 
 /** `YYYY-MM` 往前 / 往后挪 n 个月。 */
 function shiftMonth(month, n) {
@@ -88,8 +92,19 @@ module.exports = (ctx) => {
     return db.tx(() => {
       const categoryId = salaryCategoryId(fund.income_category_id);
       const day = String(Number(fund.income_day) || 1).padStart(2, '0');
+      let made = 0;
       for (const month of months) {
-        const { row } = ctx.createTransaction({
+        // 真账先到了，或者周期账单里也设了同一笔：这个月就算有了，不再加一次。
+        const real = ctx.recurring.findIncome(fund, categoryId, `${month}-${day}`);
+        // 抓来的板块是猜的，放回它该在的这个（别的板块已经认走的不挪）；账户没写准的也补上。
+        if (real && !db.get('SELECT 1 AS ok FROM fund_income_runs WHERE transaction_id = ?', real.id)) {
+          const fix = {
+            ...(GUESSED.has(real.root.source) && real.root.fund_id !== fund.id ? { fundId: fund.id } : {}),
+            ...ctx.recurring.accountFix(real, { accountId: fund.income_account_id }),
+          };
+          if (Object.keys(fix).length > 0) ctx.updateTransaction(real.id, fix, { member: { id: memberId }, query: {} });
+        }
+        const row = real ?? ctx.createTransaction({
           clientId: `fund-income:${fund.id}:${month}`,
           type: 'income',
           amountCents: Number(fund.monthly_income_cents),
@@ -101,13 +116,15 @@ module.exports = (ctx) => {
           merchant: fund.name,
           note: '每月固定进账',
           source: 'recurring',
-        }, { member: { id: memberId }, query: {} });
+        }, { member: { id: memberId }, query: {} }).row;
+        if (!real) made++;
         db.run(
           'INSERT INTO fund_income_runs(fund_id, month, transaction_id, created_at) VALUES(?, ?, ?, ?)',
           fund.id, month, row.id, db.now(),
         );
+        if (!real) ctx.recurring.foldWhole(fund, `${month}-${day}`);
       }
-      return months.length;
+      return made;
     });
   }
 

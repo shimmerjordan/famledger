@@ -1,33 +1,27 @@
 'use strict';
 
-// 测试脚手架自己的行为：startServer 起服务端子进程这一步不能偶发失败。
+// 测试脚手架自己的行为：startServer 起服务端子进程这一步不能偶发失败，更不能连到别人起的服务上去。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const net = require('node:net');
+const fs = require('node:fs');
+const path = require('node:path');
 
-const { startServer, freePort } = require('./helpers');
+const { SETUP } = require('./fixtures');
+const { startServer, api, tmpDir } = require('./helpers');
 
-test('startServer：问到的端口在子进程 listen 之前被别人占了（EADDRINUSE），换一个端口重起', async (t) => {
-  // 占住一个端口；连进来的直接断开，让健康检查快速失败而不是挂着等。
-  const blocker = net.createServer((s) => s.destroy());
-  await new Promise((r) => blocker.listen(0, '127.0.0.1', r));
-  t.after(() => blocker.close());
-  const busy = blocker.address().port;
+test('startServer：端口由子进程自己拿，同时起几个，连上的都是自己那一个', async (t) => {
+  const all = await Promise.all(Array.from({ length: 6 }, () => startServer()));
+  t.after(() => Promise.all(all.map((srv) => srv.stop())));
+  assert.equal(new Set(all.map((srv) => srv.port)).size, all.length);
+  for (const srv of all) {
+    const r = await api(srv.base).post('/setup', SETUP);
+    assert.equal(r.status, 200, `每个都是没初始化过的新家庭：${r.text}`);
+  }
+});
 
-  const tried = [];
-  const srv = await startServer({}, {
-    pickPort: async () => {
-      const p = tried.length === 0 ? busy : await freePort();
-      tried.push(p);
-      return p;
-    },
-  });
-  t.after(() => srv.stop());
-
-  assert.equal(tried.length, 2, '第一次撞上，第二次起来');
-  assert.equal(tried[0], busy);
-  assert.equal(srv.port, tried[1]);
-  const r = await fetch(`${srv.base}/healthz`);
-  assert.equal(await r.text(), 'ok');
+test('startServer：起不来就报错，带上子进程说的原因', async () => {
+  const file = path.join(tmpDir('blocked'), 'not-a-dir');
+  fs.writeFileSync(file, '');
+  await assert.rejects(startServer({ DATA_DIR: file }), /server did not start[\s\S]*not-a-dir/);
 });

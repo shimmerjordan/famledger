@@ -176,8 +176,9 @@ function undoImport({ db, ctx, importRow, reqCtx }) {
 
     // 4. 随物品新建的流水。
     for (const id of txIds) {
-      if (keptTx.has(id) || !alive('transactions', id)) continue;
-      bury('transactions', id);
+      const tx = keptTx.has(id) ? null : alive('transactions', id);
+      if (!tx) continue;
+      ctx.eraseTransaction(tx, now);
       out.undone.transactions++;
     }
 

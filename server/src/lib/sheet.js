@@ -1,18 +1,16 @@
 'use strict';
 
-// 导入用的表格读取（CSV / XLSX → 字符串二维数组）。零依赖：XLSX 只是 ZIP 包着几份 XML，
-// 导入只要值，样式和公式都不必懂。输入是用户上传的任意字节，所以任何畸形都必须变成
-// 400 unsupported_file，而不是 500，更不能让一个 zip 炸弹吃光内存。
+// 导入用的表格读取（CSV / XLSX → 字符串二维数组），支付宝、微信发来的 zip 也直接收：里面那份表格
+// 自己找出来读。零依赖：XLSX 只是 ZIP 包着几份 XML（lib/zip.js），导入只要值，样式和公式都不必懂。
+// 输入是用户上传的任意字节，所以任何畸形都必须变成 400，而不是 500。
 
 const path = require('node:path');
-const zlib = require('node:zlib');
 
 const { HttpError } = require('./router');
+const { isZip, openZip } = require('./zip');
 
-const MAX_UNZIPPED = 50 * 1024 * 1024;
 // 账单只有十来列；列号上限挡住 `r="XFD1"` 这种一格撑出上万个空串的放大攻击。
 const MAX_COLS = 256;
-const MAX_ZIP_ENTRIES = 10000;
 // 空单元格不落进结果，但每个仍要扫一遍；几 KB 的 zip 就能解出上千万个 `<c/>` 卡住事件循环。
 const MAX_CELLS = 1_000_000;
 
@@ -20,7 +18,7 @@ function unsupported(message) {
   return new HttpError(400, 'unsupported_file', message);
 }
 
-const broken = () => unsupported('xlsx 文件不完整或已损坏');
+const broken = () => unsupported('文件不完整或已损坏');
 
 /** 行的上限按非空行数算：Excel 给整片区域刷过格式时会写出成千上万行空行，它们不该占名额。 */
 class Rows {
@@ -131,71 +129,6 @@ function readCsv(buf, rows) {
   const text = decodeText(buf);
   if (text.includes('\u0000')) throw unsupported('这不是表格文件：支持 CSV 和 xlsx');
   parseCsv(text, detectSeparator(text), rows);
-}
-
-// ── ZIP ──────────────────────────────────────────────────────────────────
-
-function readZipDirectory(buf) {
-  const min = Math.max(0, buf.length - 22 - 65535);
-  let eocd = -1;
-  for (let p = buf.length - 22; p >= min; p--) {
-    if (buf.readUInt32LE(p) === 0x06054b50) {
-      eocd = p;
-      break;
-    }
-  }
-  if (eocd < 0) throw unsupported('xlsx 文件不完整或已损坏');
-  const count = buf.readUInt16LE(eocd + 10);
-  const cdSize = buf.readUInt32LE(eocd + 12);
-  const cdOffset = buf.readUInt32LE(eocd + 16);
-  if (count === 0xffff || cdOffset === 0xffffffff) throw unsupported('不支持 ZIP64 格式的文件');
-  if (cdOffset + cdSize > buf.length || count > MAX_ZIP_ENTRIES) throw unsupported('xlsx 文件不完整或已损坏');
-
-  const entries = new Map();
-  let p = cdOffset;
-  for (let i = 0; i < count; i++) {
-    if (p + 46 > cdOffset + cdSize || buf.readUInt32LE(p) !== 0x02014b50) throw unsupported('xlsx 文件不完整或已损坏');
-    const nameLen = buf.readUInt16LE(p + 28);
-    const end = p + 46 + nameLen;
-    if (end > buf.length) throw unsupported('xlsx 文件不完整或已损坏');
-    entries.set(buf.toString('utf8', p + 46, end), {
-      flags: buf.readUInt16LE(p + 8),
-      method: buf.readUInt16LE(p + 10),
-      compSize: buf.readUInt32LE(p + 20),
-      offset: buf.readUInt32LE(p + 42),
-    });
-    p = end + buf.readUInt16LE(p + 30) + buf.readUInt16LE(p + 32);
-  }
-  return entries;
-}
-
-/** `budget.left` 是整包剩余的解压额度：中央目录里声明的大小可以撒谎，额度不会。 */
-function inflateEntry(buf, entry, budget) {
-  if (entry.flags & 1) throw unsupported('文件加了密码，请先解密再导入');
-  const off = entry.offset;
-  if (off + 30 > buf.length || buf.readUInt32LE(off) !== 0x04034b50) throw unsupported('xlsx 文件不完整或已损坏');
-  const start = off + 30 + buf.readUInt16LE(off + 26) + buf.readUInt16LE(off + 28);
-  const end = start + entry.compSize;
-  if (end > buf.length) throw unsupported('xlsx 文件不完整或已损坏');
-  const data = buf.subarray(start, end);
-  if (budget.left <= 0) throw unsupported('文件解压后超过 50MB');
-
-  let out;
-  if (entry.method === 0) {
-    out = data;
-  } else if (entry.method === 8) {
-    try {
-      out = zlib.inflateRawSync(data, { maxOutputLength: budget.left });
-    } catch (e) {
-      if (e && e.code === 'ERR_BUFFER_TOO_LARGE') throw unsupported('文件解压后超过 50MB');
-      throw unsupported('xlsx 文件不完整或已损坏');
-    }
-  } else {
-    throw unsupported('xlsx 用了不支持的压缩方式');
-  }
-  if (out.length > budget.left) throw unsupported('文件解压后超过 50MB');
-  budget.left -= out.length;
-  return out.toString('utf8');
 }
 
 // ── XLSX ─────────────────────────────────────────────────────────────────
@@ -343,64 +276,73 @@ function parseSheet(xml, shared, rows) {
 }
 
 /** 用户眼里的第一张表是 workbook.xml 里排第一的那张，文件未必叫 sheet1.xml。 */
-function firstSheetPath(entries, read) {
-  const wb = entries.has('xl/workbook.xml') ? stripPrefixes(read('xl/workbook.xml')) : '';
+function firstSheetPath(zip, read) {
+  const wb = stripPrefixes(read('xl/workbook.xml'));
   const sheet = firstElement(wb, 'sheet', false);
   const rid = sheet ? attr(sheet.attrs, 'r:id') : null;
-  if (rid && entries.has('xl/_rels/workbook.xml.rels')) {
+  if (rid && zip.has('xl/_rels/workbook.xml.rels')) {
     const rels = stripPrefixes(read('xl/_rels/workbook.xml.rels'));
     for (const rel of elements(rels, 'Relationship', false)) {
       if (attr(rel.attrs, 'Id') !== rid) continue;
       const target = attr(rel.attrs, 'Target') || '';
       const p = target.startsWith('/') ? target.slice(1) : path.posix.normalize(`xl/${target}`);
-      if (entries.has(p)) return { sheet: p, workbook: wb };
+      if (zip.has(p)) return { sheet: p, workbook: wb };
     }
   }
-  const guess = [...entries.keys()].filter((k) => /^xl\/worksheets\/[^/]+\.xml$/.test(k)).sort()[0];
+  const guess = zip.names.filter((k) => /^xl\/worksheets\/[^/]+\.xml$/.test(k)).sort()[0];
   return { sheet: guess || null, workbook: wb };
 }
 
 /** @returns {boolean} 是否 1904 日期系统 */
-function readXlsx(buf, rows) {
-  const entries = readZipDirectory(buf);
-  if (!entries.has('xl/workbook.xml')) {
-    if ([...entries.keys()].some((k) => /\.csv$/i.test(k))) {
-      throw unsupported('这是一个压缩包：请先解压，再导入里面的 CSV 文件');
-    }
-    throw unsupported('不是有效的 xlsx 文件');
-  }
-  const budget = { left: MAX_UNZIPPED };
-  const read = (name) => inflateEntry(buf, entries.get(name), budget);
+function readXlsx(zip, rows) {
+  if (!zip.has('xl/workbook.xml')) throw unsupported('不是有效的 xlsx 文件');
+  const read = (name) => zip.read(name).toString('utf8');
 
-  const { sheet, workbook } = firstSheetPath(entries, read);
+  const { sheet, workbook } = firstSheetPath(zip, read);
   if (!sheet) throw unsupported('xlsx 里没有工作表');
   const pr = firstElement(workbook, 'workbookPr', false);
   const d1904 = pr ? attr(pr.attrs, 'date1904') : null;
-  const shared = entries.has('xl/sharedStrings.xml') ? parseSharedStrings(read('xl/sharedStrings.xml')) : [];
+  const shared = zip.has('xl/sharedStrings.xml') ? parseSharedStrings(read('xl/sharedStrings.xml')) : [];
   parseSheet(read(sheet), shared, rows);
   return d1904 === '1' || d1904 === 'true';
 }
 
 // ── 入口 ─────────────────────────────────────────────────────────────────
 
+/** 压缩包里的那份表格。账单包里只有一份；有好几份就请人分开导，不替他挑一份、丢下其余的不说。 */
+function tableInside(zip) {
+  const tables = zip.names.filter((n) => /\.(csv|xlsx)$/i.test(n) && !/(^|\/)(__MACOSX\/|\._)/.test(n));
+  if (tables.length > 1) throw unsupported(`压缩包里有 ${tables.length} 份表格，一次只能导一份：先解压，再分开导入`);
+  if (tables.length === 0) throw unsupported('压缩包里没有账单表格（csv、xlsx）：申请账单时，用途选「用于个人对账」');
+  return tables[0];
+}
+
 /**
  * 全空的行不出现在结果里（表头前后的空行对识别和导入都没有意义）。
  * @param {Buffer} buffer 上传的原始字节
  * @param {string} [filename] 只用来给出更好懂的报错，格式按魔数判断
- * @param {{maxRows?: number}} [opts] 非空行读满 maxRows 就停，免得巨型文件先整个物化进内存再被拒
+ * @param {{maxRows?: number, password?: string|null}} [opts] 非空行读满 maxRows 就停，免得巨型文件先整个物化进内存
+ *   再被拒；password 是压缩包的密码
  * @returns {{rows: string[][], date1904: boolean, truncated: boolean}} truncated：后面还有没读的行
  */
-function readTable(buffer, filename = '', { maxRows = Infinity } = {}) {
+function readTable(buffer, filename = '', { maxRows = Infinity, password = null } = {}) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) throw unsupported('文件是空的');
   const rows = new Rows(maxRows);
   let date1904 = false;
   try {
-    if (buffer.length >= 4 && buffer.readUInt32LE(0) === 0x04034b50) {
-      date1904 = readXlsx(buffer, rows);
+    if (isZip(buffer)) {
+      const zip = openZip(buffer, { password });
+      if (zip.has('xl/workbook.xml')) {
+        date1904 = readXlsx(zip, rows);
+      } else {
+        const table = zip.read(tableInside(zip));
+        if (isZip(table)) date1904 = readXlsx(openZip(table, { budget: zip.budget }), rows);
+        else readCsv(table, rows);
+      }
     } else if (buffer.length >= 4 && buffer.readUInt32LE(0) === 0xe011cfd0) {
       throw unsupported('暂不支持旧版 .xls：请在 Excel 里另存为 .xlsx 或 CSV 再导入');
     } else if (/\.(xlsx|zip)$/i.test(filename)) {
-      throw unsupported('xlsx 文件不完整或已损坏');
+      throw broken();
     } else {
       readCsv(buffer, rows);
     }

@@ -1,8 +1,10 @@
 'use strict';
 
 // 账户 = 钱实际待着的地方（现金、储蓄卡、支付宝…）。余额不存在这张表里：
-// 它永远是 initialBalanceCents + Σ流水，由 stats 现算。「校准余额」= PATCH currentBalanceCents
-// （现在实际有多少），差额进 initialBalanceCents，不多记流水。
+// 它永远是 initialBalanceCents + Σ流水，由 stats 现算。「校准余额」= currentBalanceCents
+// （现在实际有多少），差额进 initialBalanceCents，不多记流水。校准填的是真实数，以前的账都算在里面了：
+// calibrated_at 记下是哪一刻，之后补记、改、删那以前的账都不再动余额（transactions.js 的 holdBalance；投资、股票账户除外）。
+// 直接改 initialBalanceCents 的，是要按「期初 + 流水」算，就不再守着。
 //
 // 股票账户（kind = 'stock'）不挂持仓，整户记一个「当前市值」：余额（期初 + 流水）= 投入的本金，
 // value_cents = 照券商 App 填的市值（空 = 还没填过，按投入算），value_on = 哪天的数，value_log = 历次市值
@@ -101,6 +103,9 @@ module.exports = (ctx) => {
         const flows = row ? sql.deltaMap(db, 'account', row.id).get(row.id) || 0 : 0;
         if (Math.abs(target - flows) > 1e14) v.bad('currentBalanceCents', '差得太多了');
         out.initial_balance_cents = target - flows;
+        out.calibrated_at = db.now();
+      } else if (row?.calibrated_at && body.initialBalanceCents !== undefined && Number(body.initialBalanceCents) !== row.initial_balance_cents) {
+        out.calibrated_at = null;
       }
       if (isPatch && out.currency && out.currency !== row.currency) {
         if (row.kind === 'debt') v.bad('currency', '债务的内部账户跟着债务走，不能单独改币种');

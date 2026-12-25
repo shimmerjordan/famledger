@@ -21,7 +21,7 @@ const MAX_LIMIT = 2000;
 const SYNCED = [
   ['members', { omit: ['password_hash'], bools: ['archived'] }],
   ['accounts', { bools: ['archived'], json: ['match_hints', 'value_log'] }],
-  ['funds', { bools: ['archived', 'is_default'], json: ['opening_balances'] }],
+  ['funds', { bools: ['archived', 'is_default'], json: ['opening_balances', 'calibrated_at'] }],
   ['categories', { bools: ['archived'] }],
   ['transactions', { json: ['tags'], bools: ['off_balance'] }],
   ['budgets', {}],
@@ -33,6 +33,7 @@ const SYNCED = [
   ['benefits', { bools: ['archived', 'remind'], json: ['quota', 'limits', 'origin'] }],
   ['benefit_events', {}],
   ['debts', { bools: ['archived', 'counted'], json: ['memo_log'] }],
+  ['recurring', { bools: ['enabled', 'amount_varies', 'off_balance'] }],
 ];
 
 module.exports = (ctx) => {

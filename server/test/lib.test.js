@@ -9,7 +9,6 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
-const os = require('node:os');
 const path = require('node:path');
 
 const { openDb, rowToJson } = require('../src/lib/db');
@@ -22,10 +21,7 @@ const { openSse } = require('../src/lib/sse');
 const { HttpError, sendError } = require('../src/lib/router');
 const { makeCrud } = require('../src/lib/crud');
 const v = require('../src/lib/validate');
-
-function tmp(tag) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `famledger-${tag}-`));
-}
+const { tmpDir: tmp } = require('./helpers');
 
 test('db: migrations run once, seq is monotonic, tx rolls back', (t) => {
   const dir = tmp('db');

@@ -14,6 +14,7 @@ const idem = require('../lib/idempotency');
 const v = require('../lib/validate');
 const valuation = require('../lib/valuation');
 const perks = require('../lib/perks_schema');
+const { guessedSide } = require('../lib/same_money');
 
 // 类别名单就是估值默认表的键（顺序也是）：加类别在 lib/valuation.js 加一行，
 // App 那边同改 asset.dart、asset_widgets.dart 的图标和 asset_valuation.dart 的默认表。
@@ -54,7 +55,7 @@ module.exports = (ctx) => {
   );
 
   /**
-   * 「同时记账」请求体 → createTransaction 的一部分。只收这几个键：类型、金额、时间
+   * 「同时记账」请求体 → recordOnce 的一部分。只收这几个键：类型、金额、时间
    * 由资产本身决定，不能被请求体顺手改掉。成员缺省跟着资产走。
    */
   function recordFrom(raw, asset) {
@@ -66,6 +67,9 @@ module.exports = (ctx) => {
     if (typeof out.accountId === 'string') requireSameCurrency(db, out.accountId, asset.currency, 'accountId', '这件物品');
     return out;
   }
+
+  /** 这次新建认的是已经在账上的那笔（请求体 → 有没有），createExtra 拿它告诉 App。 */
+  const alreadyPaid = new WeakSet();
 
   const crud = makeCrud({
     db,
@@ -162,16 +166,19 @@ module.exports = (ctx) => {
       const rec = recordFrom(body.recordTransaction, row);
       if (!rec) return;
       // 流水校验失败会直接抛出，外层事务连同刚插入的资产一起回滚。
-      const { row: tx } = ctx.createTransaction({
+      const { row: tx, found } = ctx.recordOnce({
         ...rec,
         type: 'expense',
         amountCents: row.price_cents,
         occurredAt: noonOf(row.purchased_on),
         merchant: row.name,
-        source: 'manual',
-      }, reqCtx);
+      }, reqCtx, { guessed: guessedSide(body.recordTransaction) });
+      if (found) alreadyPaid.add(body);
       db.run('UPDATE assets SET transaction_id = ? WHERE id = ?', tx.id, row.id);
     },
+
+    /** 付款时那笔已经在账上，认的是它、没有再记一遍：告诉 App 一声。 */
+    createExtra: (row, body) => (alreadyPaid.has(body) ? { alreadyRecorded: true } : {}),
   });
 
   function sell(req, res, reqCtx) {
@@ -198,23 +205,22 @@ module.exports = (ctx) => {
 
     const next = db.tx(() => {
       const made = rec
-        ? ctx.createTransaction({
+        ? ctx.recordOnce({
             ...rec,
             type: 'income',
             amountCents: saleCents,
             occurredAt: noonOf(endedOn),
             merchant: `卖出 ${row.name}`,
-            source: 'manual',
-          }, reqCtx)
+          }, reqCtx, { guessed: guessedSide(body.recordTransaction) })
         : null;
       db.run(
         'UPDATE assets SET status = ?, ended_on = ?, sale_cents = ?, sale_transaction_id = ?, updated_at = ?, seq = ? WHERE id = ?',
         'sold', endedOn, saleCents, made ? made.row.id : null, db.now(), db.nextSeq(), row.id,
       );
       idem.remember(db, 'asset.sell', clientId, row.id);
-      return db.get('SELECT * FROM assets WHERE id = ?', row.id);
+      return { asset: crud.toJson(db.get('SELECT * FROM assets WHERE id = ?', row.id)), ...(made?.found ? { alreadyRecorded: true } : {}) };
     });
-    sendJson(res, 200, { asset: crud.toJson(next) });
+    sendJson(res, 200, next);
   }
 
   return {

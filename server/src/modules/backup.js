@@ -330,6 +330,9 @@ module.exports = (ctx) => {
       if (s.hour !== undefined) next.schedule.hour = v.int(s.hour, 'hour', { min: 0, max: 23 });
       if (s.keep !== undefined) next.schedule.keep = v.int(s.keep, 'keep', { min: 1, max: 3650 });
     }
+    // Filling in the address for the first time *is* asking for backups: unless the request says otherwise, turn the
+    // daily run on too. Configured-but-off looks exactly like protected until the day someone needs a snapshot.
+    if (!cur.webdav.url && next.webdav.url && b.schedule?.enabled === undefined) next.schedule.enabled = true;
     if (b.encryption !== undefined) {
       const e = v.isObject(b.encryption) ? b.encryption : v.bad('encryption', 'encryption 必须是对象');
       if (e.passphrase !== undefined) {

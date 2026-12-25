@@ -87,7 +87,8 @@ function netMessage(e) {
 }
 
 function statusMessage(status, text) {
-  if (status === 401 || status === 403) return `认证失败：用户名或口令不对（${status}）`;
+  if (status === 401) return '用户名或口令不对（401）';
+  if (status === 403) return '用户名或口令不对，或者这个账号没有权限（403）';
   if (status === 404) return `路径不存在（404）`;
   if (status === 405) return `服务器不接受该操作（405）`;
   if (status === 409) return `上级目录不存在（409）`;
@@ -273,7 +274,9 @@ class WebDavClient {
       const { res } = await this._req('MKCOL', cur);
       await res.body?.cancel().catch(() => {});
       if (res.ok || res.status === 405 || REDIRECTS.has(res.status)) continue;
-      throw new WebDavError(res.status, `创建目录 ${cur} 失败：${statusMessage(res.status, '')}`);
+      // A rejected login says so and nothing else: the fix is the password, not the directory.
+      const why = statusMessage(res.status, '');
+      throw new WebDavError(res.status, res.status === 401 ? why : `创建目录 ${cur} 失败：${why}`);
     }
   }
 

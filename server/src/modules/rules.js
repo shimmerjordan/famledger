@@ -1,7 +1,8 @@
 'use strict';
 
-// 自动识别规则：通知/分享文本进来时按 priority 从小到大匹配，命中就把类别、
-// 基金、账户、成员填上。匹配本身在客户端 capture 管线里跑，这里只负责存。
+// 自动识别规则：通知 / 分享文本进来、账单导进来时按 priority **从大到小**匹配，命中就把类别、
+// 板块、账户填上。通知那边的匹配在 App 的 capture 管线里跑（app/lib/capture/classifier.dart），
+// 导入账单在 lib/rules_match.js 里跑，两份实现同一套语义；这里只负责存。
 
 const { makeCrud } = require('../lib/crud');
 const v = require('../lib/validate');

@@ -62,6 +62,31 @@ test('验收（服务端）：订单导入的两件物品撤销 → 物品没了
   assert.ok(changes.transactions.some((x) => x.id === made && x.deletedAt));
 });
 
+test('付款时已经抓到了，导入时又选「同时记一笔」→ 认那笔，不再扣一次；撤销导入也不删它', async (t) => {
+  const { up, h } = await setup(t);
+  const paid = (await h.tx({
+    type: 'expense', amountCents: 189900, occurredAt: '2026-09-20T12:05:00+08:00', accountId: h.account.id,
+    merchant: '天猫', source: 'notification', sourceApp: 'com.eg.android.AlipayGphone', rawText: '你有一笔1899.00元的支出',
+  })).json.transaction;
+  const spent = async () => (await h.a.get('/stats/overview?month=2026-09', h.auth)).json.month.expenseCents;
+  assert.equal(await spent(), 189900);
+  const done = await extractDraft(h, up, ORDER, ORDER_SOURCE, { want: 'items' });
+  const applied = await h.a.post('/asset-import/apply', applyBodyOf(done, {
+    edit: (n, item) => {
+      if (n.fields.name === 'AirPods Pro') Object.assign(item, { linkTransactionId: undefined, recordTransaction: { fundId: h.fund.id } });
+    },
+  }), h.auth);
+  assert.equal(applied.status, 200, applied.text);
+  assert.deepEqual([applied.json.created.items, applied.json.created.transactions, applied.json.alreadyRecorded], [2, 0, 1], '没有新记，也说了一声');
+  assert.equal(await spent(), 189900, '还是花了一次');
+  assert.equal((await items(h, '/assets')).find((a) => a.name === 'AirPods Pro').transactionId, paid.id);
+
+  const r = await undo(h, done.importId);
+  assert.equal(r.json.undone.transactions, 0, r.text);
+  assert.equal((await h.a.get(`/transactions/${paid.id}`, h.auth)).json.transaction.status, 'confirmed', '钱是真付过的，撤销导入不动它');
+  assert.equal(await spent(), 189900);
+});
+
 test('更新过的行恢复原字段、并入时追加的别名拿掉、新建的平台 / 权益删掉 —— 回到导入前的样子', async (t) => {
   const { up, h } = await setup(t);
   const tb = (await h.a.post('/platforms', { name: '淘宝' }, h.auth)).json.platform;

@@ -26,6 +26,7 @@ const { logActivity } = require('../lib/activity');
 const idem = require('../lib/idempotency');
 const quotes = require('../lib/quotes');
 const invest = require('../lib/invest');
+const { guessedSide } = require('../lib/same_money');
 const v = require('../lib/validate');
 
 const MARKETS = ['fund', 'sh', 'sz', 'bj', 'other'];
@@ -132,6 +133,14 @@ module.exports = (ctx) => {
   function record(body, reqCtx) {
     return ctx.createTransaction({ source: 'manual', ...body }, reqCtx).row;
   }
+
+  /**
+   * 钱真的在两个账户之间动了的（买入、卖出、到账的分红）：银行、支付宝多半已经推过通知，先认那一笔（transactions.js 的
+   * recordOnce）。已实现盈亏只是算出来的数，没有通知，照旧用 record。
+   */
+  const recordMoved = (body, reqCtx, guessed = null) => ctx.recordOnce(body, reqCtx, { guessed });
+  /** 这次新建认的是已经在账上的那笔（请求体），createExtra 拿它告诉 App。 */
+  const alreadyPaid = new WeakSet();
 
   const crud = makeCrud({
     db,
@@ -308,7 +317,9 @@ module.exports = (ctx) => {
           } else {
             const rt = recordSpec(body.recordTransaction);
             if (!rt) throw needsTransfer();
-            pendingMoves.set(body, { from: counterAccount(rt.fromAccountId, 'fromAccountId', next), to: next, verb: '转入' });
+            pendingMoves.set(body, {
+              from: counterAccount(rt.fromAccountId, 'fromAccountId', next), to: next, verb: '转入', guessed: guessedSide(rt),
+            });
           }
         }
       }
@@ -338,26 +349,29 @@ module.exports = (ctx) => {
       if (isPatch) {
         const move = pendingMoves.get(body);
         if (!move) return;
-        record({
+        recordMoved({
           type: 'transfer',
           amountCents: row.cost_cents,
           occurredAt: noonOf(today()),
           accountId: move.from,
           toAccountId: move.to,
           merchant: `${move.verb} ${labelOf(row)}`,
-        }, reqCtx);
+        }, reqCtx, move.guessed);
         return;
       }
       if (!body.recordTransaction || row.cost_cents === 0) return;
-      record({
+      const { found } = recordMoved({
         type: 'transfer',
         amountCents: row.cost_cents,
         occurredAt: noonOf(row.opened_on),
         accountId: body.recordTransaction.fromAccountId,
         toAccountId: row.account_id,
         merchant: `买入 ${labelOf(row)}`,
-      }, reqCtx);
+      }, reqCtx, guessedSide(body.recordTransaction));
+      if (found) alreadyPaid.add(body);
     },
+
+    createExtra: (row, body) => (alreadyPaid.has(body) ? { alreadyRecorded: true } : {}),
   });
 
   function trade(req, res, reqCtx) {
@@ -456,19 +470,25 @@ module.exports = (ctx) => {
 
       const txs = [];
       const at = noonOf(occurredOn);
+      let already = false;
+      const moved = (body) => {
+        const { row, found } = recordMoved(body, reqCtx, guessedSide(rt, side === 'sell' ? 'to_account_id' : 'account_id'));
+        already ||= found;
+        txs.push(row);
+      };
       if (into) {
-        txs.push(record({
+        moved({
           type: 'income', amountCents: amount, occurredAt: at, accountId: into,
           categoryId: pnlCategoryId('income'), merchant: `${mode === 'unit' ? '分红' : '利息'} ${label}`,
-        }, reqCtx));
+        });
       } else if (counter) {
         const verbs = mode === 'unit' ? ['买入', '卖出'] : mode === 'balance' ? ['存入', '取出'] : ['存入', '到期'];
         if (amount > 0) {
           const [from, to] = side === 'buy' ? [counter, h.account_id] : [h.account_id, counter];
-          txs.push(record({
+          moved({
             type: 'transfer', amountCents: amount, occurredAt: at, accountId: from, toAccountId: to,
             merchant: `${side === 'buy' ? verbs[0] : verbs[1]} ${label}`,
-          }, reqCtx));
+          });
         }
         if (realized !== 0) {
           const kind = realized > 0 ? 'income' : 'expense';
@@ -482,6 +502,7 @@ module.exports = (ctx) => {
       const response = {
         holding: crud.toJson(db.get('SELECT * FROM holdings WHERE id = ?', h.id)),
         transactions: txs.map(txJson),
+        ...(already ? { alreadyRecorded: true } : {}),
       };
       idem.remember(db, 'holding.trade', clientId, h.id, response);
       return response;

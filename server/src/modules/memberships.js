@@ -19,6 +19,7 @@ const { makeCrud, requireSameCurrency } = require('../lib/crud');
 const { rowToJson } = require('../lib/db');
 const idem = require('../lib/idempotency');
 const v = require('../lib/validate');
+const { guessedSide } = require('../lib/same_money');
 const perks = require('../lib/perks_schema');
 const { CHARGE_DAYS_BEFORE, CHARGE_DAYS_AFTER, CHARGE_TX_SQL, matchChargeHints } = require('../lib/charge_hints');
 
@@ -48,6 +49,9 @@ module.exports = (ctx) => {
     checkLinked(txId, membershipId);
   }
 
+  /** 这次新建认的是已经在账上的那笔扣费（请求体），createExtra 拿它告诉 App。 */
+  const alreadyPaid = new WeakSet();
+
   /** 存活、确认过的支出（checkCharge 的前半句，不报错）。 */
   const isCharge = (txId) =>
     !!db.get("SELECT 1 AS ok FROM transactions WHERE id = ? AND deleted_at IS NULL AND type = 'expense' AND status = 'confirmed'", txId);
@@ -63,7 +67,7 @@ module.exports = (ctx) => {
     }
   }
 
-  /** 「同时记账」请求体 → createTransaction 的一部分；类型、金额、日期由会员本身决定。 */
+  /** 「同时记账」请求体 → recordOnce 的一部分；类型、金额、日期由会员本身决定。 */
   function recordFrom(raw, row) {
     if (raw === undefined || raw === null || raw === false) return null;
     if (!v.isObject(raw)) v.bad('recordTransaction', 'recordTransaction 必须是对象');
@@ -184,21 +188,22 @@ module.exports = (ctx) => {
       // 本期从将来才开始（预约开通）也只能记到今天：还没发生的事不该有账。
       const today = v.localDay();
       const day = row.term_start_on && row.term_start_on < today ? row.term_start_on : today;
-      const { row: tx } = ctx.createTransaction({
+      const { row: tx, found } = ctx.recordOnce({
         ...rec,
         type: 'expense',
         amountCents: amount,
         occurredAt: noonOf(day),
         merchant: row.tier ? `${row.name} ${row.tier}` : row.name,
-        source: 'manual',
-      }, reqCtx);
+      }, reqCtx, { guessed: guessedSide(body.recordTransaction) });
+      if (found) alreadyPaid.add(body);
       db.run('UPDATE memberships SET last_charge_tx_id = ? WHERE id = ?', tx.id, row.id);
     },
 
     /** 顺带建了权益的，回应里一并带上（含选项）：App 落本地，不用等下一次同步。 */
     createExtra(row, body) {
-      if (!Array.isArray(body.benefits) || body.benefits.length === 0) return {};
-      return { benefits: ctx.perks.benefitsOf(row.id) };
+      const out = alreadyPaid.has(body) ? { alreadyRecorded: true } : {};
+      if (Array.isArray(body.benefits) && body.benefits.length > 0) out.benefits = ctx.perks.benefitsOf(row.id);
+      return out;
     },
 
     canDelete(row, reqCtx) {
@@ -264,14 +269,13 @@ module.exports = (ctx) => {
       if (rec && amount) {
         // 提前续（本期还没开始）也只记到今天：和新建时「同时记一笔」一个口径。
         const today = v.localDay();
-        const { row: tx } = ctx.createTransaction({
+        const { row: tx } = ctx.recordOnce({
           ...rec,
           type: 'expense',
           amountCents: amount,
           occurredAt: noonOf(termStartOn < today ? termStartOn : today),
           merchant: row.tier ? `${row.name} ${row.tier}` : row.name,
-          source: 'manual',
-        }, reqCtx);
+        }, reqCtx, { guessed: guessedSide(body.recordTransaction) });
         txId = tx.id;
       }
       db.run(

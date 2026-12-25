@@ -1,15 +1,24 @@
 'use strict';
 
-// 流水。这张表是整个账本，别的东西都是它的视角。四件事在这里定死：
+// 流水。这张表是整个账本，别的东西都是它的视角。这几件事在这里定死：
 //
 //   1. 幂等：`clientId` 是客户端生成的主键。同一个 clientId 再来一次，返回已有
 //      的那条（200，不是 201），离线补传和重试都安全。
 //   2. 转账的正交性：账户对（钱在哪）与基金对（钱归谁管）各自可选，至少要有一对。
-//   3. 服务端查重：只有通知/分享抓来的记录才查 —— 手工录入的「两杯一样的咖啡」
-//      是真的两杯。命中就落成 status:'duplicate' 并把响应标上 duplicate:true。
+//   3. 同一笔钱只算一次。怎么算同一笔只在 lib/same_money.js 里判，这里照着落库：
+//      · 抓来的命中了，标成 status:'duplicate'，响应带 duplicate:true；
+//      · 手记的碰上付款时抓到的、导进来的，让位的是那一条（响应带 `replaced`）；碰上登记物品、借还时顺带记过的，
+//        标成重复的是手记的这条（响应带 `sameAs`）。两样都能反悔：restore 就是「两笔都留」；
+//      · 两条手记的不查：「两杯一样的咖啡」是真的两杯；
+//      · 别的模块「同时记一笔」走 recordOnce，先认已经在账上的那笔。
+//      「确认」说的是这笔钱：点在哪条重复上，都是确认留下的那笔（paymentOf）。说了「不是重复」才是单独的一笔（writeStatus）。
+//      删掉手记的、登记的，标成它的重复的那条顶上来：钱是真付过的。
 //   4. 软删 + seq：删除只是墓碑，别的设备靠 GET /changes 才知道该删。
 //   5. `offBalance`（列 off_balance）：账单导入进来、余额靠账户校准的那种流水，不进真账户的余额，
 //      但照常进收支统计、板块余额、预算；债务内部账户那一侧照常算。口径在 lib/stats_sql.js 的 deltaMap。
+//   6. 周期账单自动记的那笔是占位：真账（通知、导入、手记）来了就让位，回应里带 `replaced`。见 modules/recurring.js。
+//   7. 余额校准过的账户、板块，校准以前的账都已经算在填的那个数里了：之后补记、改、删那以前的账都不动余额（holdBalance）。
+//      写这张表只有两个口子，createOne 的 INSERT 和 writeCols，别的地方不要自己拼 UPDATE，不然这一条就漏了。
 //
 // 时间模型：`occurredAt` 原样存客户端给的「带时区偏移的本地时间」（如
 // `2026-09-05T01:00:00+08:00`），服务端**不做时区换算**。所以按日期筛选比的是
@@ -21,6 +30,12 @@ const crypto = require('node:crypto');
 const { HttpError, sendJson } = require('../lib/router');
 const { rowToJson } = require('../lib/db');
 const { logActivity } = require('../lib/activity');
+const { loadMerchantMemory, MAX_ITEMS } = require('../lib/merchant_memory');
+const {
+  DAY_ONLY_RE, findEcho, tellsMore, findTwin, findRetold, findOtherSide, findCaught, findNoted, findPaid, isLoose, isFlagged, rootOf, asTransfer,
+  guessedSide, onlyWallet, fixById,
+} = require('../lib/same_money');
+const sql = require('../lib/stats_sql');
 const v = require('../lib/validate');
 
 const TYPES = ['expense', 'income', 'transfer'];
@@ -30,10 +45,6 @@ const STATUSES = ['confirmed', 'pending', 'duplicate', 'void'];
 const CREATE_STATUSES = ['confirmed', 'pending'];
 /** 只有这两种来源会触发查重。 */
 const DEDUPE_SOURCES = new Set(['notification', 'share']);
-const DEDUPE_WINDOW_MS = 180 * 1000;
-// occurred_at 存的是带偏移的本地时间，字符串粗筛时它可能比同一瞬间的 UTC 串前后
-// 差一整个时区（-12:00 ~ +14:00）。粗筛放宽 26 小时，精确判定仍在 JS 里按毫秒做。
-const OFFSET_SLACK_MS = 26 * 3600 * 1000;
 const MAX_BATCH = 200;
 const MAX_BULK = 500;
 /** 批量修改只开放多选后真会一起改的几项；时间、金额这类逐条不同的不在其列。 */
@@ -55,6 +66,8 @@ function queryFlag(raw, field) {
 /** `YYYY-MM-DDTHH:MM:SS[.mmm](Z|±HH:MM)` —— 偏移必须写出来，否则「哪一天」没有答案。 */
 const ISO_OFFSET_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+/** 手机和服务器的表对不齐、短信只写到几点几分：差这么点时间的，当成同时。 */
+const CLOCK_SLACK_MS = 3 * 60 * 1000;
 
 /**
  * 服务器本地墙上时间 + 数字偏移（秒精度），如 `2026-09-13T01:00:00+08:00`。
@@ -82,36 +95,6 @@ function isoInstant(raw, field) {
     v.bad(field, `${field} 必须是带时区偏移的 ISO-8601 时间，如 2026-09-05T01:00:00+08:00`);
   }
   return raw;
-}
-
-/**
- * 找出这条新记录可能重复的那一笔：同 type、同金额、发生时间相差 ≤180s，
- * 且自己没被删/没被标成 duplicate 或 void 的行里最早的一条。
- * @returns {object|null} 原始那笔的行，没有就是 null
- */
-function detectDuplicate(db, { type, amountCents, occurredAt, excludeId = null }) {
-  const t = Date.parse(occurredAt);
-  if (Number.isNaN(t)) return null;
-  // ISO 串在 SQL 里按字典序粗筛一遍（走 idx_tx_dedupe），真正的判定在 JS 里按毫秒做。
-  const rows = db.all(
-    'SELECT * FROM transactions WHERE deleted_at IS NULL AND type = ? AND amount_cents = ?' +
-      " AND status NOT IN ('duplicate', 'void') AND occurred_at >= ? AND occurred_at <= ?",
-    type, amountCents,
-    new Date(t - DEDUPE_WINDOW_MS - OFFSET_SLACK_MS).toISOString(),
-    new Date(t + DEDUPE_WINDOW_MS + OFFSET_SLACK_MS).toISOString(),
-  );
-  let best = null;
-  let bestAt = Infinity;
-  for (const row of rows) {
-    if (excludeId && row.id === excludeId) continue;
-    const at = Date.parse(row.occurred_at);
-    if (Number.isNaN(at) || Math.abs(at - t) > DEDUPE_WINDOW_MS) continue;
-    if (at < bestAt || (at === bestAt && best && row.id < best.id)) {
-      best = row;
-      bestAt = at;
-    }
-  }
-  return best;
 }
 
 module.exports = (ctx) => {
@@ -167,7 +150,21 @@ module.exports = (ctx) => {
       }
       return id;
     };
+    /**
+     * 支出只挂支出的类别，收入只挂收入的。挂错边的当没填、不报错：App 自动归类、批量改混着收支的一堆、只改了收支没改类别，都会碰上。
+     * 这次没动收支、也没动类别的不管，免得改个备注把以前的类别改没了。
+     */
+    const categoryOf = () => {
+      if (type === 'transfer') return null;
+      const id = ref('categoryId', 'category_id', 'categories', '类别');
+      if (!id || !(given('type') || given('categoryId'))) return id;
+      const fits = (x) => (x && db.get('SELECT kind FROM categories WHERE id = ?', x)?.kind === type ? x : null);
+      return fits(id) ?? fits(row?.category_id);
+    };
     const text = (name, col, max) => (given(name) ? (v.optStr(b[name], name, { max }) ?? '') : (row ? row[col] : ''));
+    // 「疑似转账，请确认类型」是 App 写的记号，不是谁的备注：新来的都等人选过再算，选过了就去掉。
+    const note = text('note', 'note', 1000);
+    const flagged = isFlagged({ note });
 
     let accountId = ref('accountId', 'account_id', 'accounts', '账户');
     let toAccountId = ref('toAccountId', 'to_account_id', 'accounts', '转入账户');
@@ -228,15 +225,15 @@ module.exports = (ctx) => {
       to_account_id: toAccountId,
       fund_id: fundId,
       to_fund_id: toFundId,
-      category_id: type === 'transfer' ? null : ref('categoryId', 'category_id', 'categories', '类别'),
+      category_id: categoryOf(),
       member_id: ref('memberId', 'member_id', 'members', '成员') || row?.member_id || member.id,
       merchant: text('merchant', 'merchant', 120),
-      note: text('note', 'note', 1000),
+      note: flagged && !isNew && status === 'confirmed' ? '' : note,
       tags: given('tags')
         ? JSON.stringify(v.list(b.tags, 'tags', { max: 32 }).map((x) => v.str(x, 'tags', { max: 32 })))
         : (row ? row.tags : '[]'),
       source,
-      status,
+      status: flagged && isNew ? 'pending' : status,
       // 新建缺省计入余额；PATCH 没传就沿用（转成债务往来时也不动它，见 debts.js）。
       off_balance: given('offBalance') ? (v.bool(b.offBalance, 'offBalance') ? 1 : 0) : (row ? row.off_balance : 0),
       confidence: given('confidence') ? (v.isMissing(b.confidence) ? null : v.num(b.confidence, 'confidence', { min: 0, max: 1 })) : (row ? row.confidence : null),
@@ -246,36 +243,158 @@ module.exports = (ctx) => {
     };
   }
 
+  /** 这次请求里有没有账户因为余额校准过、没跟着这笔动：回给 App 说一声（`balanceHeld`）。处理函数都是同步的，不会串。 */
+  let held = false;
+  const reply = (res, status, row, extra) => sendJson(res, status, { transaction: txJson(row), ...extra, ...(held ? { balanceHeld: true } : {}) });
+
+  /** `at` 那一刻校准余额时填的数，是不是已经把这笔算在里面了：那时它就在账上，或者钱是那以前动的。只知道哪天的按天比。 */
+  function isSettled(row, at) {
+    if (row.created_at <= at) return true;
+    if (DAY_ONLY_RE.test(row.occurred_at)) {
+      return row.occurred_at.slice(0, 10) < new Date(Date.parse(at) + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    }
+    return Date.parse(row.occurred_at) <= Date.parse(at) - CLOCK_SLACK_MS;
+  }
+
+  /**
+   * 这个账户（板块）的余额是哪一刻校准的，没校准过回空。投资、股票账户不守：那里的余额是投进去的本金，补登一笔早先买的理财，
+   * 本金就该加进来（钱从哪个账户出的，那边照守）。
+   */
+  function calibratedAt(table, id, currency) {
+    const row = db.get(`SELECT * FROM ${table} WHERE id = ?`, id);
+    if (table === 'funds') return JSON.parse(row?.calibrated_at || '{}')[currency];
+    return row?.kind === 'invest' || row?.kind === 'stock' ? null : row?.calibrated_at;
+  }
+
+  /**
+   * 一行流水从 `before` 写成了 `after`（新记的 before 是 null）。余额校准过的，填的是那一刻的真实数，以前的账都算在里面了 ——
+   * 晚到的通知、补记的旧发票、删掉一笔记重的，都不该再动它：动了多少，从期初里找回来。校准以后的账照常加减。
+   * 人亲手把旧账的「不计余额」翻过来的，是要按期初 + 流水算，这个账户就不再守着。
+   */
+  function holdBalance(before, after) {
+    const flipped = !!before && before.off_balance !== after.off_balance;
+    const pots = new Map();
+    for (const [row, sign] of [[before && { ...before, off_balance: after.off_balance }, -1], [after, 1]]) {
+      for (const { table, id, currency, cents } of sql.effectsOf(row)) {
+        const key = `${table} ${id} ${currency}`;
+        if (!pots.has(key)) pots.set(key, { table, id, currency, cents: 0, all: 0, at: calibratedAt(table, id, currency) });
+        const pot = pots.get(key);
+        pot.all += sign * cents;
+        if (pot.at && isSettled(row, pot.at)) pot.cents += sign * cents;
+      }
+    }
+    for (const { table, id, currency, cents, all, at } of pots.values()) {
+      const stamp = [db.now(), db.nextSeq(), id];
+      if (flipped && table === 'accounts' && at && isSettled(after, at)) {
+        db.run('UPDATE accounts SET calibrated_at = NULL, updated_at = ?, seq = ? WHERE id = ?', ...stamp);
+      }
+      if (cents === 0) continue;
+      if (table === 'accounts') {
+        db.run('UPDATE accounts SET initial_balance_cents = initial_balance_cents - ?, updated_at = ?, seq = ? WHERE id = ?', cents, ...stamp);
+        held ||= cents === all;
+      } else {
+        const open = sql.parseOpenings(db.get('SELECT opening_balances AS o FROM funds WHERE id = ?', id).o);
+        open.set(currency, (open.get(currency) || 0) - cents);
+        db.run('UPDATE funds SET opening_balances = ?, updated_at = ?, seq = ? WHERE id = ?', JSON.stringify(Object.fromEntries(open)), ...stamp);
+      }
+    }
+  }
+
+  /** 让位：标成重复，指着它的（物品、周期账单的某一期……）都改认留下的那条。 */
+  function yieldTo(row, keep) {
+    writeCols(row.id, { status: 'duplicate', duplicate_of_id: keep.id }, db.now());
+    ctx.recurring?.repoint(row.id, keep.id);
+  }
+
+  /** 照 lib/same_money.js 说的，把一笔的账户改准。 */
+  function applyFix(id, fix, reqCtx) {
+    if (!fix) return;
+    updateOne(id, fix.patch, reqCtx, 'merge');
+    markGuess(id, fix.guess);
+  }
+
+  /** 人改过这笔（只点了「正确」的不算）。 */
+  const isEdited = (id) => !!db.get("SELECT 1 AS ok FROM activity WHERE entity = 'transaction' AND entity_id = ? AND action = 'update'", id);
+
+  /** 同一刻先到的那条 echo，跟着后来的这条一起并到 keep 上：它知道钱从哪张卡走的，别丢了。 */
+  function fold(echo, keep, reqCtx) {
+    applyFix(keep.id, fixById(db, keep.id, echo), reqCtx);
+    yieldTo(echo, keep);
+  }
+
+  /** 照对上的那一条（findCaught、findPaid 给的 side / to / sure）定下账户，返回现在哪一边还是猜的。说准了没有账户的，就空着。 */
+  function seat(cols, guess, { side, to, sure }) {
+    if (to || sure) cols[side] = to;
+    if (!sure) return side;
+    return guess === side ? null : guess;
+  }
+
+  /** 记下（`side` 为空就清掉）这笔哪一边的账户是猜的，见 lib/same_money.js。 */
+  function markGuess(id, side) {
+    if (side) db.run('INSERT OR REPLACE INTO tx_guesses(transaction_id, side) VALUES(?, ?)', id, side);
+    else db.run('DELETE FROM tx_guesses WHERE transaction_id = ?', id);
+  }
+
   /**
    * 写一条流水。校验先做（不占写锁），幂等检查与查重在同一个事务里。
-   * @returns {{row: object, created: boolean, duplicate: boolean}}
+   * @param {{typed?: boolean, guessed?: 'account_id' | 'to_account_id' | null}} opts typed = 人在 App 里亲手记的（别的模块替人记的不算）；
+   *   guessed = 哪一边的账户是猜的（不传就看请求体的 `accountGuessed` / `toAccountGuessed`）
+   * @returns {{row: object, created: boolean, duplicate?: object|null, replaced?: object|null}} duplicate = 它是哪一笔的重复 {id, name}
    */
-  function createOne(body, reqCtx) {
+  function createOne(body, reqCtx, { typed = false, guessed = null } = {}) {
     const b = v.body(body);
     const clientId = v.optStr(b.clientId, 'clientId', { max: 64 });
     const existing = clientId ? db.get('SELECT * FROM transactions WHERE client_id = ?', clientId) : null;
-    if (existing) return { row: existing, created: false, duplicate: false };
+    if (existing) return { row: existing, created: false };
 
     const cols = normalize(b, { member: reqCtx.member });
+    const caught = DEDUPE_SOURCES.has(cols.source);
+    const byHand = typed && cols.source === 'manual';
+    let guess = guessed ?? guessedSide(b) ?? onlyWallet(db, cols);
+    if (guess && !cols[guess]) guess = null;
 
     return db.tx(() => {
       if (clientId) {
         const again = db.get('SELECT * FROM transactions WHERE client_id = ?', clientId);
-        if (again) return { row: again, created: false, duplicate: false };
+        if (again) return { row: again, created: false };
       }
-      let duplicate = false;
-      if (DEDUPE_SOURCES.has(cols.source)) {
-        const other = detectDuplicate(db, {
-          type: cols.type,
-          amountCents: cols.amount_cents,
-          occurredAt: cols.occurred_at,
-        });
-        if (other) {
-          duplicate = true;
-          cols.status = 'duplicate';
-          cols.duplicate_of_id = other.id;
+      // 先认同一刻的（不然第二条通知会去顶另一笔自动记的），再顶替自动记的那笔（不然真账会被当成它的重复），最后按日子认。
+      // 同一刻的那条要是还没和别的账对上，这一条接着认：支付宝说的账户对得上，银行那条就跟着它走。
+      const opts = { guessed: guess };
+      const echo = caught ? findEcho(db, cols, opts) : null;
+      const open = !echo || isLoose(db, echo.id);
+      const claimed = open ? ctx.recurring?.claim(cols, b, { ...opts, byName: !typed }) ?? null : null;
+      if (claimed && claimed[guess] === cols[guess]) guess = null;
+      // 自动记的那笔已经让过位了：这一期的真账，按规则找得到是哪一笔。
+      const run = !claimed && open && (caught || byHand) ? ctx.recurring?.paidRun(cols, opts) : null;
+      // 手记的照记，让位的是已经抓到的那条；它知道的（哪家店、哪个账户）补上来。
+      const mine = byHand ? findCaught(db, cols, { guessed: guess, run }) : [];
+      let twin = null;
+      if (caught && !claimed) {
+        if (open) {
+          twin = findTwin(db, cols, { ...opts, run }) || ctx.recurring?.splitTwin(cols, opts)
+            || (echo ? null : findRetold(db, cols, opts) || findOtherSide(db, cols, opts));
+        }
+        twin ||= echo;
+      } else if (byHand && !claimed && mine.length === 0) {
+        twin = findNoted(db, cols, opts);
+      }
+      if (twin) {
+        const more = open && twin === echo ? tellsMore(echo, cols) : null;
+        if (more && !isEdited(twin.id)) updateOne(twin.id, more, reqCtx, 'merge');
+        applyFix(twin.id, twin.fix, reqCtx);
+        if (echo && echo.id !== twin.id) fold(echo, twin, reqCtx);
+        Object.assign(cols, { status: 'duplicate', duplicate_of_id: twin.id });
+      }
+
+      for (const m of mine) guess = seat(cols, guess, m);
+      if (mine.length > 0 && cols.type !== 'transfer') {
+        for (const [name, col] of [['merchant', 'merchant'], ['categoryId', 'category_id']]) {
+          if (v.isMissing(b[name]) || b[name] === '') cols[col] = mine[0][col];
         }
       }
+      // 晚上才想起来记中午的饭钱，时间没改、还是现在：几点付的听抓到的那条。
+      if (mine.length > 0 && Math.abs(Date.parse(cols.occurred_at) - Date.now()) <= CLOCK_SLACK_MS) cols.occurred_at = mine[0].occurred_at;
       const id = crypto.randomUUID();
       const now = db.now();
       const all = {
@@ -292,16 +411,65 @@ module.exports = (ctx) => {
         `INSERT INTO transactions(${keys.join(', ')}) VALUES(${keys.map(() => '?').join(', ')})`,
         ...keys.map((k) => all[k]),
       );
+      if (guess && cols[guess]) markGuess(id, guess);
       logActivity(db, { memberId: reqCtx.member.id, action: 'create', entity: 'transaction', entityId: id, at: now });
-      return { row: reread(id), created: true, duplicate };
+      const row = reread(id);
+      holdBalance(null, row);
+      for (const other of mine) yieldTo(other, row);
+      const replaced = claimed
+        ? ctx.recurring.settled(claimed, row)
+        : mine.length > 0 ? { id: mine[0].id, name: mine[0].merchant || row.merchant } : null;
+      if (claimed && echo) fold(echo, row, reqCtx);
+      return { row: reread(id), created: true, duplicate: twin ? { id: twin.id, name: twin.merchant || twin.note } : null, replaced };
+    });
+  }
+
+  /**
+   * 「同时记一笔」：物品、持仓、会员、债务那边说「这笔钱动了」。付款时多半已经抓到、或者从账单里导进来过 ——
+   * 认下那一笔（补上这边填的账户、板块、类别，顺带确认），不再记一遍；真没有才新建。
+   * @param {{guessed?: 'account_id' | 'to_account_id' | null, days?: number}} opts guessed = 哪一边的账户是表单猜的、不是人选的；
+   *   days = 日子最多差几天
+   * @returns {{row: object, found: boolean}} found = 认的是已经在账上的
+   */
+  function recordOnce(body, reqCtx, { guessed = null, days } = {}) {
+    const b = { source: 'manual', ...body };
+    const cols = normalize(b, { member: reqCtx.member });
+    return db.tx(() => {
+      const replay = b.clientId && db.get('SELECT 1 AS ok FROM transactions WHERE client_id = ?', b.clientId);
+      const seen = replay ? [] : findPaid(db, cols, { guessed, days });
+      if (seen.length === 0) return { row: createOne(b, reqCtx, { guessed }).row, found: false };
+
+      let guess = guessed;
+      for (const p of seen) guess = seat(cols, guess, p);
+      const [paid] = seen;
+      const transfer = cols.type === 'transfer';
+      // 不计余额的导入行改成转账，另一头（投资账户）也会跟着不算；照新的记一笔，那行只留个底。
+      const inDebt = transfer && [cols.account_id, cols.to_account_id]
+        .some((id) => db.get('SELECT kind FROM accounts WHERE id = ?', id)?.kind === 'debt');
+      const convert = !transfer || inDebt || !paid.off_balance;
+      const given = (name) => (v.isMissing(b[name]) || b[name] === '' ? {} : { [name]: b[name] });
+      const row = !convert ? createOne({ ...b, accountId: cols.account_id, toAccountId: cols.to_account_id }, reqCtx).row : updateOne(paid.id, transfer
+        ? {
+            ...asTransfer(cols.account_id, cols.to_account_id), merchant: cols.merchant, status: 'confirmed',
+            ...(isFlagged(paid) ? { note: cols.note } : {}),
+          }
+        : {
+            ...given('fundId'), ...given('categoryId'), ...given('memberId'), status: 'confirmed', accountId: cols.account_id,
+            merchant: paid.merchant || cols.merchant,
+            note: (!isFlagged(paid) && paid.note) || cols.note || cols.merchant,
+          }, reqCtx);
+      markGuess(row.id, guess && row[guess] ? guess : null);
+      // 转账的另一头也抓到了（或者上面没改那行）：都是这一笔，标成重复，不再算。
+      for (const twin of convert ? seen.slice(1) : seen) yieldTo(twin, row);
+      return { row, found: true };
     });
   }
 
   function create(req, res, reqCtx) {
-    const { row, created, duplicate } = createOne(reqCtx.body, reqCtx);
-    const out = { transaction: txJson(row) };
-    if (duplicate) out.duplicate = true;
-    sendJson(res, created ? 201 : 200, out);
+    held = false;
+    const { row, created, duplicate, replaced } = createOne(reqCtx.body, reqCtx, { typed: true });
+    if (replaced || duplicate) held = false; // 说的是「替下了」「已经记过了」那一句
+    reply(res, created ? 201 : 200, row, { ...(duplicate ? { duplicate: true, sameAs: duplicate } : {}), ...(replaced ? { replaced } : {}) });
   }
 
   /** 批量导入/补传：每条各自成败，HTTP 恒 200，客户端按 results 逐条处理。 */
@@ -311,9 +479,10 @@ module.exports = (ctx) => {
     const results = items.map((item) => {
       const clientId = v.isObject(item) && typeof item.clientId === 'string' ? item.clientId : null;
       try {
-        const { row, created, duplicate } = createOne(item, reqCtx);
+        const { row, created, duplicate, replaced } = createOne(item, reqCtx, { typed: true });
         const out = { clientId, id: row.id, status: created ? 'created' : 'exists' };
-        if (duplicate) out.duplicate = true;
+        if (duplicate) Object.assign(out, { duplicate: true, sameAs: duplicate });
+        if (replaced) out.replaced = replaced;
         return out;
       } catch (e) {
         if (!(e instanceof HttpError)) log.error('transactions', `batch item failed: ${e.stack || e}`);
@@ -397,51 +566,146 @@ module.exports = (ctx) => {
     sendJson(res, 200, out);
   }
 
-  // ── 单条 ───────────────────────────────────────────────────────────────
-  function read(req, res, reqCtx) {
-    sendJson(res, 200, { transaction: txJson(mustExist(reqCtx.params.id)) });
+  /** 去过的店各自归到哪：记一笔的联想、App 识别通知都靠它。口径在 lib/merchant_memory.js。 */
+  function merchants(req, res, reqCtx) {
+    sendJson(res, 200, { items: loadMerchantMemory(db, { memberId: reqCtx.member.id }).items.slice(0, MAX_ITEMS) });
   }
 
-  function writeCols(id, cols, now) {
+  // ── 单条 ───────────────────────────────────────────────────────────────
+  /** 这笔算在哪条周期账单上，也一并告诉详情页（`recurringId`，没有就不带）。 */
+  function read(req, res, reqCtx) {
+    const row = mustExist(reqCtx.params.id);
+    const out = { transaction: txJson(row) };
+    const rule = ctx.recurring?.ruleOf(row.id);
+    if (rule) out.recurringId = rule.id;
+    sendJson(res, 200, out);
+  }
+
+  function writeCols(id, cols, now = db.now()) {
+    const before = reread(id);
     const keys = Object.keys(cols);
     db.run(
       `UPDATE transactions SET ${[...keys.map((k) => `${k} = ?`), 'updated_at = ?', 'seq = ?'].join(', ')} WHERE id = ?`,
       ...keys.map((k) => cols[k]), now, db.nextSeq(), id,
     );
+    holdBalance(before, reread(id));
   }
 
-  function softDelete(id, now) {
-    db.run('UPDATE transactions SET deleted_at = ?, updated_at = ?, seq = ? WHERE id = ?', now, now, db.nextSeq(), id);
+  /** 这一笔算不算数。 */
+  const counts = (row) => !row.deleted_at && (row.status === 'confirmed' || row.status === 'pending');
+
+  /**
+   * 人改的、删的走这里：写完再看这笔还算不算数。
+   *   · 不算了（删了、作废了），标成它的重复的那条顶上：钱是真动过的，不能跟着一起没了。人手记的总要顶上；
+   *     抓来的，只在这笔是手记的、导进来的时候顶上 —— 两条都是抓来的，删掉就是都不要了。
+   *     顶上来的那条还指着它（duplicate_of_id），它又算数了（撤销删除、重新确认）再让回去；
+   *   · 说了「不是重复」的，从此是单独的一笔，不再指着谁。手记的那笔当初借了它的时间，也还自己的。
+   */
+  function writeStatus(row, cols, now) {
+    if (row.status === 'duplicate' && cols.status && cols.status !== 'duplicate') {
+      const typed = byId(row.duplicate_of_id);
+      if (row.source !== 'manual' && typed?.source === 'manual' && typed.occurred_at === row.occurred_at) {
+        writeCols(typed.id, { occurred_at: localIso(new Date(typed.created_at)) }, now);
+      }
+      cols = { ...cols, duplicate_of_id: null };
+    }
+    writeCols(row.id, cols, now);
+    const on = counts(reread(row.id));
+    if (on === counts(row)) return;
+    const heir = on
+      ? db.get("SELECT id FROM transactions WHERE duplicate_of_id = ? AND status = 'confirmed' AND deleted_at IS NULL", row.id)
+      : db.get(
+        "SELECT id FROM transactions WHERE duplicate_of_id = ? AND status = 'duplicate' AND deleted_at IS NULL AND (source = 'manual'" +
+          ` OR (type = ? AND ${row.source === 'manual' || row.source === 'import'}))` +
+          " ORDER BY source <> 'manual', source = 'import', account_id IS NOT ?, occurred_at LIMIT 1",
+        row.id, row.type, row.account_id,
+      );
+    if (heir) writeCols(heir.id, { status: on ? 'duplicate' : 'confirmed', duplicate_of_id: row.id }, now);
   }
+
+  /** 删一笔（软删）。 */
+  const erase = (row, now) => writeStatus(row, { deleted_at: now }, now);
+
+  /**
+   * 通知上的「正确」「修改」、待处理里的「确认」，说的是这笔钱，不是那一行：它后来并进了别的一笔（标成重复），就落到留下的那笔上。
+   * 照着那一行改，会当成「不是重复」、又算一遍。真要说不是重复的，是 PATCH 状态、或者 restore。
+   */
+  const paymentOf = (row) => (row.status === 'duplicate' && rootOf(db, row)) || row;
+
+  /**
+   * 「疑似转账」的，光说一句「对」「照记」不算数：是挪了个地方还是真花掉了，没说。当成花掉的，还信用卡就把消费又算了一遍。
+   * 说了收支、挑了类别的才算选过；没选过的留在待确认里。
+   */
+  const isUndecided = (row, b = {}) => row.status !== 'confirmed' && isFlagged(row) && !b.type && !b.categoryId;
 
   /**
    * 改一条已有的流水：PATCH 的全部校验（没传的沿用旧值、转账成对）+ 写入 + 活动日志。
    * 债务把一笔已有的支出 / 收入转成往来也走这里（`ctx.updateTransaction`），不走 HTTP。
+   * @param {'update' | 'merge'} action 日志里怎么记：merge = 又来了一条说同一笔的，照它补准的，不是人改的
    * @returns {object} 改完后的行
    */
-  function updateOne(id, body, reqCtx) {
+  function updateOne(id, body, reqCtx, action = 'update') {
     const row = mustExist(id);
     const cols = normalize(body, { row, member: reqCtx.member });
     return db.tx(() => {
-      writeCols(row.id, cols, db.now());
-      logActivity(db, { memberId: reqCtx.member.id, action: 'update', entity: 'transaction', entityId: row.id });
-      return reread(row.id);
+      writeStatus(row, cols, db.now());
+      if (body.accountId !== undefined || body.toAccountId !== undefined) markGuess(row.id, null);
+      logActivity(db, { memberId: reqCtx.member.id, action, entity: 'transaction', entityId: row.id });
+      const next = reread(row.id);
+      ctx.recurring?.follow(row, next);
+      return next;
     });
   }
 
+  /**
+   * 人在编辑页里改的。表单每次都把账户带上来：没换就还是猜的，只改了个备注，不等于账户说准了。
+   * 把抓来的一条「疑似转账」改成了转账：另一边的通知要是已经单独记着，那是同一笔，让位。
+   * `followDuplicate: true` = 改的时候看到的不是「重复」（通知上回的、确认一笔待确认的），见 paymentOf。
+   */
   function patch(req, res, reqCtx) {
-    sendJson(res, 200, { transaction: txJson(updateOne(reqCtx.params.id, reqCtx.body, reqCtx)) });
+    held = false;
+    const b = v.body(reqCtx.body);
+    const asked = mustExist(reqCtx.params.id);
+    const before = !v.isMissing(b.followDuplicate) && v.bool(b.followDuplicate, 'followDuplicate') ? paymentOf(asked) : asked;
+    // 留下的那笔已经是转账了（借还、理财）：支出的那几项不往上套，只跟着确认。
+    const body = before.type === asked.type ? { ...b } : { status: b.status };
+    if (body.status === 'confirmed' && isUndecided(before, body)) body.status = 'pending';
+    const guess = db.get('SELECT side FROM tx_guesses WHERE transaction_id = ?', before.id)?.side;
+    const next = db.tx(() => {
+      const row = updateOne(before.id, body, reqCtx);
+      if (guess && row[guess] && row[guess] === before[guess]) markGuess(row.id, guess);
+      if (DEDUPE_SOURCES.has(row.source) && before.type !== 'transfer' && row.type === 'transfer') {
+        for (const other of findCaught(db, { ...row, created_at: null }, { was: before.type })) yieldTo(other, row);
+      }
+      return row;
+    });
+    reply(res, 200, next);
   }
 
   function remove(req, res, reqCtx) {
+    held = false;
     const row = mustExist(reqCtx.params.id);
     const next = db.tx(() => {
       const now = db.now();
-      softDelete(row.id, now);
+      erase(row, now);
       logActivity(db, { memberId: reqCtx.member.id, action: 'delete', entity: 'transaction', entityId: row.id, at: now });
       return reread(row.id);
     });
-    sendJson(res, 200, { transaction: txJson(next) });
+    reply(res, 200, next);
+  }
+
+  /** 撤销删除，也用来撤销「替下了自动记的那笔」（两笔都要）：删了的放回来，标成重复的照记。别的原样返回。 */
+  function restore(req, res, reqCtx) {
+    const row = reread(reqCtx.params.id);
+    if (!row) throw new HttpError(404, 'not_found', '这笔流水不存在');
+    if (row.deleted_at || row.status === 'duplicate') {
+      db.tx(() => {
+        const now = db.now();
+        writeStatus(row, row.deleted_at ? { deleted_at: null } : { status: isUndecided(row) ? 'pending' : 'confirmed' }, now);
+        logActivity(db, { memberId: reqCtx.member.id, action: 'restore', entity: 'transaction', entityId: row.id, at: now });
+      });
+    }
+    sendJson(res, 200, { transaction: txJson(reread(row.id)) });
   }
 
   /**
@@ -478,8 +742,16 @@ module.exports = (ctx) => {
       const now = db.now();
       for (const id of ids) {
         const row = mustExist(id);
-        if (isDelete) softDelete(row.id, now);
-        else writeCols(row.id, normalize(row.type === 'transfer' ? transferBody : patchBody, { row, member: reqCtx.member }), now);
+        if (isDelete) {
+          erase(row, now);
+          continue;
+        }
+        // 「确认」只管待确认的：一起选中的「疑似重复」不会变成「不是重复」，「疑似转账」得点开选。
+        const { status, ...rest } = row.type === 'transfer' ? transferBody : patchBody;
+        const body = row.status === 'duplicate' || isUndecided(row, rest) ? rest : { ...rest, status };
+        writeStatus(row, normalize(body, { row, member: reqCtx.member }), now);
+        if (patchBody.accountId !== undefined) markGuess(row.id, null);
+        ctx.recurring?.follow(row, reread(row.id));
       }
       logActivity(db, {
         memberId: reqCtx.member.id, action: isDelete ? 'bulk_delete' : 'bulk_update', entity: 'transaction', at: now,
@@ -491,9 +763,13 @@ module.exports = (ctx) => {
 
   /** confirm / void：状态流转是单独的接口，客户端不用拼 PATCH 体。 */
   const setStatus = (status) => (req, res, reqCtx) => {
-    const row = mustExist(reqCtx.params.id);
+    const asked = mustExist(reqCtx.params.id);
+    const row = status === 'confirmed' ? paymentOf(asked) : asked;
+    if (status === 'confirmed' && isUndecided(row)) {
+      throw new HttpError(409, 'needs_type', `这笔像是转账，点开选一下：是转账，还是真的${row.type === 'income' ? '收到了' : '花掉了'}`);
+    }
     const next = db.tx(() => {
-      db.run('UPDATE transactions SET status = ?, updated_at = ?, seq = ? WHERE id = ?', status, db.now(), db.nextSeq(), row.id);
+      writeStatus(row, { status }, db.now());
       logActivity(db, { memberId: reqCtx.member.id, action: status, entity: 'transaction', entityId: row.id });
       return reread(row.id);
     });
@@ -502,8 +778,18 @@ module.exports = (ctx) => {
 
   // 资产/投资模块「同时记账」要复用同一套校验与写入；它们按字母序先加载，只能在请求时再取。
   ctx.createTransaction = createOne;
+  // 物品、持仓、会员、债务的「同时记一笔」：先认已经在账上的，没有才新建。
+  ctx.recordOnce = recordOnce;
+  // 分给几个板块的工资，来的那一整笔让位（modules/recurring.js 的 foldWhole）。
+  ctx.yieldTransaction = yieldTo;
+  // 撤销智能导入时，删掉随物品新记的那几笔（lib/perk_import_undo.js）。
+  ctx.eraseTransaction = erase;
   // 债务「关联已有流水」把一笔支出 / 收入改成转账：同一套 PATCH 校验与写入。
   ctx.updateTransaction = updateOne;
+  // 不校验、直接改几列（自动记的那笔让位）：这张表的 UPDATE 只有这一处，余额校准过的才守得住。
+  ctx.writeTransaction = writeCols;
+  // 周期账单的规则和流水是同一套字段，校验也用同一套。
+  ctx.normalizeTransaction = normalize;
   return {
     name: 'transactions',
     routes: [
@@ -513,15 +799,17 @@ module.exports = (ctx) => {
       { method: 'POST', pattern: '/transactions/batch', handler: batch, maxBody: 2 * 1024 * 1024 },
       // 500 个 id 约 20KB，默认上限够用。
       { method: 'POST', pattern: '/transactions/bulk', handler: bulk },
+      // 路由取第一条匹配的，静态段要排在 :id 前面。
+      { method: 'GET', pattern: '/transactions/merchants', handler: merchants, maxBody: 0 },
       { method: 'GET', pattern: '/transactions/:id', handler: read, maxBody: 0 },
       { method: 'PATCH', pattern: '/transactions/:id', handler: patch },
       { method: 'DELETE', pattern: '/transactions/:id', handler: remove, maxBody: 0 },
       { method: 'POST', pattern: '/transactions/:id/confirm', handler: setStatus('confirmed') },
       { method: 'POST', pattern: '/transactions/:id/void', handler: setStatus('void') },
+      { method: 'POST', pattern: '/transactions/:id/restore', handler: restore },
     ],
   };
 };
 
 // 查重规则给导入/恢复这类「不走 HTTP 的写入」共用（导出函数上的属性，装载器只看
 // 导出本身是不是函数，所以不影响自动装载）。
-module.exports.detectDuplicate = detectDuplicate;

@@ -93,13 +93,19 @@ function median(sorted) {
 /** 空白或标点（去两头用）。 */
 const EDGE = /[\s\p{P}]/u;
 
-/** 去掉两头的空白和标点：逐个字符往里收，线性（不用 /[\s\p{P}]+$/ —— 中间一长串标点时它每个起点都要扫到头再退回来）。 */
+/** 收尾的括号 → 它的另一半（已经过 NFKC，全角圆括号都成了半角）。 */
+const OPENER = { ')': '(', ']': '[', '}': '{', '】': '【', '」': '「', '』': '『', '》': '《', '〉': '〈' };
+
+/**
+ * 去掉两头的空白和标点：逐个字符往里收（不用 /[\s\p{P}]+$/ —— 中间一长串标点时它每个起点都要扫到头再退回来）。
+ * 末尾的括号在里面有另一半的留着：「盒马鲜生(浦东店)」不能收成「盒马鲜生(浦东店」。
+ */
 function trimEdges(s) {
   const chars = [...s];
   let a = 0;
   let b = chars.length;
   while (a < b && EDGE.test(chars[a])) a++;
-  while (b > a && EDGE.test(chars[b - 1])) b--;
+  while (b > a && EDGE.test(chars[b - 1]) && !chars.slice(a, b - 1).includes(OPENER[chars[b - 1]])) b--;
   return chars.slice(a, b).join('');
 }
 

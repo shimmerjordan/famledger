@@ -34,6 +34,7 @@ const { rowToJson } = require('../lib/db');
 const { logActivity } = require('../lib/activity');
 const idem = require('../lib/idempotency');
 const sql = require('../lib/stats_sql');
+const { guessedSide } = require('../lib/same_money');
 const v = require('../lib/validate');
 
 const DIRECTIONS = ['lend', 'borrow'];
@@ -105,8 +106,8 @@ module.exports = (ctx) => {
   }
 
   /** 走 transactions.js 的同一套校验与写入；它按字母序后加载，所以只能在请求时取。 */
-  function record(body, reqCtx) {
-    return ctx.createTransaction({ source: 'manual', ...body }, reqCtx).row;
+  function record(body, reqCtx, guessed) {
+    return ctx.recordOnce(body, reqCtx, { guessed });
   }
 
   const balanceOf = (account) =>
@@ -169,9 +170,11 @@ module.exports = (ctx) => {
    * 钱这一次怎么动。`effect` 是对内部账户余额的影响（+ 让「别人欠我」变多 / 「我欠别人」变少）。
    * 有 `accountId`：借款类记一笔转账；人情记一笔支出/收入并改期初。有 `transactionId`（关联已有流水，文件头第 8 条）：
    * 借款类把那笔改成转账；人情不动那笔，只改期初。都没有：只改期初、留一行备忘。
-   * @returns {{txs: object[], memo: object|null}} 记下 / 改过的流水，和要追加的备忘
+   * 说「记一笔」的也先看付款时是不是已经抓到了，是就认那笔（transactions.js 的 recordOnce），不记两遍；`guessed` = 账户是表单猜的。
+   * 人情的那笔也在备忘里记下 id：它就有主了，同一天同样的礼钱、同价的物品不会来认它。
+   * @returns {{txs: object[], memo: object|null, found: boolean}} 记下 / 改过的流水，要追加的备忘，认没认已有的
    */
-  function move(debt, account, { effect, amount, accountId, transactionId, occurredOn, merchant, note }, reqCtx) {
+  function move(debt, account, { effect, amount, accountId, transactionId, occurredOn, merchant, note, guessed = false }, reqCtx) {
     const txs = [];
     const linked = transactionId ? linkedTransaction(debt, transactionId, effect, amount) : null;
     if (debt.kind !== 'favor' && (accountId || linked)) {
@@ -183,20 +186,26 @@ module.exports = (ctx) => {
         }, reqCtx));
       } else {
         const [from, to] = effect > 0 ? [accountId, account.id] : [account.id, accountId];
-        txs.push(record({
+        const { row, found } = record({
           type: 'transfer', amountCents: amount, occurredAt: noonOf(occurredOn), accountId: from, toAccountId: to,
           merchant, note: note || '',
-        }, reqCtx));
+        }, reqCtx, guessed ? (effect > 0 ? 'account_id' : 'to_account_id') : null);
+        return { txs: [row], memo: null, found };
       }
-      return { txs, memo: null };
+      return { txs, memo: null, found: false };
     }
     // 人情的钱：内部余额变多 = 我随礼出去了（支出），变少 = 我收到礼了（收入）。关联了已有流水的，那笔本来就记着，不动。
+    let known = linked?.id ?? null;
+    let seen = false;
     if (accountId) {
       const kind = effect > 0 ? 'expense' : 'income';
-      txs.push(record({
+      const { row, found } = record({
         type: kind, amountCents: amount, occurredAt: noonOf(occurredOn), accountId,
         categoryId: favorCategoryId(kind), merchant, note: note || '',
-      }, reqCtx));
+      }, reqCtx, guessed ? 'account_id' : null);
+      txs.push(row);
+      known = row.id;
+      seen = found;
     }
     db.run(
       'UPDATE accounts SET initial_balance_cents = initial_balance_cents + ?, updated_at = ?, seq = ? WHERE id = ?',
@@ -206,8 +215,9 @@ module.exports = (ctx) => {
       txs,
       memo: {
         on: occurredOn, amountCents: effect * amount, note: note || merchant, recorded: !!(accountId || linked),
-        ...(linked ? { transactionId: linked.id } : {}),
+        ...(known ? { transactionId: known } : {}),
       },
+      found: seen,
     };
   }
 
@@ -271,7 +281,10 @@ module.exports = (ctx) => {
     toJson: (row) => rowToJson(row, { bools: ['archived', 'counted'], json: ['memo_log'] }),
     // 起始那笔钱（新记的转账 / 关联后改成转账的那笔，人情是空）也在建债务的回应里，App 不用再拉一次；
     // 幂等回放时按内部账户上的流水给。
-    createExtra: (row, body) => ({ transactions: pendingCreate.get(body)?.txs ?? flowsOf(row.account_id) }),
+    createExtra: (row, body) => ({
+      transactions: pendingCreate.get(body)?.txs ?? flowsOf(row.account_id),
+      ...(pendingCreate.get(body)?.found ? { alreadyRecorded: true } : {}),
+    }),
 
     fromBody(body, isPatch, row) {
       const out = {};
@@ -332,7 +345,7 @@ module.exports = (ctx) => {
           if (!v.isMissing(rt.transactionId)) transactionId = v.str(rt.transactionId, 'transactionId', { max: 64 });
           else accountId = moneyAccount(rt.accountId, 'accountId', out.currency);
         }
-        pendingCreate.set(body, { accountId, transactionId, settled });
+        pendingCreate.set(body, { accountId, transactionId, settled, guessed: !!guessedSide(rt) });
       }
       return out;
     },
@@ -381,7 +394,7 @@ module.exports = (ctx) => {
         }
         return;
       }
-      const { accountId = null, transactionId = null, settled = 0 } = pendingCreate.get(body) || {};
+      const { accountId = null, transactionId = null, settled = 0, guessed = false } = pendingCreate.get(body) || {};
       const sign = row.direction === 'lend' ? 1 : -1;
       const now = db.now();
       const id = crypto.randomUUID();
@@ -397,12 +410,13 @@ module.exports = (ctx) => {
       const merchant = row.kind === 'favor'
         ? `人情 ${row.counterparty}`
         : `${row.direction === 'lend' ? '借给' : '借入'} ${row.counterparty}`;
-      const { txs, memo } = move(row, account, {
+      const { txs, memo, found } = move(row, account, {
         effect: sign, amount: row.amount_cents, accountId, transactionId, occurredOn: row.started_on, merchant,
-        note: row.note || '',
+        note: row.note || '', guessed,
       }, reqCtx);
       const pending = pendingCreate.get(body) || {};
       pending.txs = txs.map(txJson);
+      pending.found = found;
       pendingCreate.set(body, pending);
       if (memo) db.run('UPDATE debts SET memo_log = ? WHERE id = ?', appendMemo(row.id, { ...memo, note: '起始' }), row.id);
       // 已收回的部分：起始经账户记的，收回也经同一个账户；起始是关联已有流水的（accountId 为空），
@@ -482,7 +496,7 @@ module.exports = (ctx) => {
         : action === 'settle'
           ? `${d.direction === 'lend' ? '收回' : '还'} ${cp}`
           : `${d.direction === 'lend' ? '借给' : '借入'} ${cp}`;
-      const { txs, memo } = move(d, account, { effect, amount, accountId, transactionId, occurredOn, merchant, note }, reqCtx);
+      const { txs, memo, found } = move(d, account, { effect, amount, accountId, transactionId, occurredOn, merchant, note }, reqCtx);
 
       const sets = ['updated_at = ?', 'seq = ?'];
       const args = [db.now(), db.nextSeq()];
@@ -500,6 +514,7 @@ module.exports = (ctx) => {
       const response = {
         debt: crud.toJson(db.get('SELECT * FROM debts WHERE id = ?', d.id)),
         transactions: txs.map(txJson),
+        ...(found ? { alreadyRecorded: true } : {}),
       };
       idem.remember(db, 'debt.settle', clientId, d.id, response);
       return response;

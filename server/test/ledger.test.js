@@ -203,6 +203,45 @@ test('预算：* 默认月生效，精确月覆盖，amountCents:null 删除', a
   assert.equal(badScope.json.error.code, 'invalid_scope');
 });
 
+test('预算建议：前三个整月支出的中位数、向上取整；只有一个月有支出的、归档的不给', async (t) => {
+  const h = await household(t);
+  const { a, auth, fund } = h;
+  const cat = (name) => h.categories.find((c) => c.name === name).id;
+  const spend = async (month, name, amountCents, extra = {}) => {
+    const r = await h.tx({ type: 'expense', amountCents, occurredAt: `${month}-15T12:00:00+08:00`, categoryId: cat(name), ...extra });
+    assert.equal(r.status, 201, r.text);
+  };
+  await spend('2026-05', '餐饮', 990000);
+  await spend('2026-06', '餐饮', 210000);
+  await spend('2026-07', '餐饮', 850000); // 七月请了次客
+  await spend('2026-08', '餐饮', 231200);
+  await spend('2026-06', '通讯', 9900);
+  await spend('2026-07', '通讯', 9900);
+  await spend('2026-08', '保险', 360000);
+  await spend('2026-07', '宠物', 30000);
+  await spend('2026-08', '宠物', 30000);
+  await spend('2026-07', '教育', 20000, { status: 'pending' });
+  await spend('2026-08', '教育', 20000, { status: 'pending' });
+  assert.equal((await a.patch(`/categories/${cat('宠物')}`, { archived: true }, auth)).status, 200);
+
+  const g = await a.get('/budgets/suggestions?month=2026-09', auth);
+  assert.equal(g.status, 200, g.text);
+  assert.deepEqual(g.json, {
+    months: ['2026-06', '2026-07', '2026-08'],
+    items: [
+      // 六月 2,199、七月 8,899、八月 6,212 → 中位数 6,212
+      { scope: 'fund', refId: fund.id, amountCents: 650000 },
+      { scope: 'category', refId: cat('餐饮'), amountCents: 240000 },
+      { scope: 'category', refId: cat('通讯'), amountCents: 10000 },
+    ],
+  });
+
+  // 不写月份 = 本月；看以后的月份，也只数到上个月为止。
+  const now = (await a.get('/budgets/suggestions', auth)).json.months;
+  assert.deepEqual((await a.get('/budgets/suggestions?month=2999-01', auth)).json.months, now);
+  assert.equal((await a.get('/budgets/suggestions?month=2026-9', auth)).json.error.code, 'invalid_month');
+});
+
 // ── rules ───────────────────────────────────────────────────────────────
 test('规则 CRUD：按 priority 排序，regex 必须能编译', async (t) => {
   const { a, auth, fund, category } = await household(t);

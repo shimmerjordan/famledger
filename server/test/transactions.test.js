@@ -339,6 +339,28 @@ test('PATCH 改金额；DELETE 后 GET /:id → 404', async (t) => {
   assert.equal((await a.get('/transactions', auth)).json.items.length, 0);
 });
 
+test('支出、收入的类别是两套：挂错边的当没填，不报错', async (t) => {
+  const { a, auth, categories } = await household(t);
+  const id = (name, kind) => categories.find((c) => c.name === name && c.kind === kind).id;
+  const [food, other, salary, otherIn] = [id('餐饮', 'expense'), id('其他', 'expense'), id('工资', 'income'), id('其他', 'income')];
+  const make = async (type, categoryId) => (await a.post('/transactions', { type, amountCents: 100, categoryId }, auth)).json.transaction;
+  const edit = async (tx, body) => (await a.patch(`/transactions/${tx.id}`, body, auth)).json.transaction.categoryId;
+
+  assert.equal((await make('expense', salary)).categoryId, null, '老版本 App 自动归类时不分收支');
+  const lunch = await make('expense', food);
+  assert.equal(lunch.categoryId, food);
+  assert.equal(await edit(lunch, { categoryId: salary }), food, '给了个挂不上的：留着原来的');
+  assert.equal(await edit(lunch, { categoryId: null }), null, '说了不要类别就是不要');
+  assert.equal(await edit(await make('expense', food), { type: 'income' }), null, '只改了收支：支出的类别不能留着');
+  assert.equal(await edit(await make('expense', food), { type: 'income', categoryId: otherIn }), otherIn);
+
+  const pay = await make('income', salary);
+  const both = await a.post('/transactions/bulk', { ids: [lunch.id, pay.id], patch: { categoryId: other } }, auth);
+  assert.equal(both.status, 200, both.text);
+  const now = async (tx) => (await a.get(`/transactions/${tx.id}`, auth)).json.transaction.categoryId;
+  assert.deepEqual([await now(lunch), await now(pay)], [other, salary], '混着收支批量改：只改对得上的那几笔');
+});
+
 test('POST /:id/confirm 把 pending 变 confirmed；/void 置 void', async (t) => {
   const { a, auth, fund } = await household(t);
   const tx = (await a.post('/transactions', {

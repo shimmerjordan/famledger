@@ -18,7 +18,7 @@
 // are handled here and must NOT be declared in `fields`.
 //
 // Hooks, all optional:
-//   fromBody(body, isPatch, row) → extra column values, merged last
+//   fromBody(body, isPatch, row, reqCtx) → extra column values, merged last
 //   canDelete(row, reqCtx)       → throw HttpError(409, …) to refuse a delete
 //   onWrite(row, {isPatch, body, reqCtx}) → runs inside the same transaction
 //   onDelete(row, reqCtx)        → runs inside the delete's transaction, right after the
@@ -177,7 +177,7 @@ function makeCrud(opts) {
   }
 
   /** Validate a body into `{column: value}`. Absent fields are skipped on PATCH. */
-  function columnsFrom(body, isPatch, row) {
+  function columnsFrom(body, isPatch, row, reqCtx) {
     const out = coerceFields(fields, body, isPatch);
     if (archived) {
       if (body.archived !== undefined) out.archived = v.bool(body.archived, 'archived') ? 1 : 0;
@@ -186,7 +186,7 @@ function makeCrud(opts) {
     if (sortColumn && body.sortOrder !== undefined) {
       out[sortColumn] = v.int(body.sortOrder, 'sortOrder', { min: 0, max: 1000000 });
     }
-    if (fromBody) Object.assign(out, fromBody(body, isPatch, row) || {});
+    if (fromBody) Object.assign(out, fromBody(body, isPatch, row, reqCtx) || {});
     return out;
   }
 
@@ -207,7 +207,7 @@ function makeCrud(opts) {
 
   /** Validate, insert, run onWrite — one (re-entrant) transaction; `after(id)` runs last inside it. */
   function insert(body, reqCtx, after = null) {
-    const cols = columnsFrom(body, false, null);
+    const cols = columnsFrom(body, false, null, reqCtx);
     return db.tx(() => {
       if (sortColumn && cols[sortColumn] === undefined) cols[sortColumn] = nextSort();
       const now = db.now();
@@ -238,7 +238,7 @@ function makeCrud(opts) {
   function patch(req, res, reqCtx) {
     const body = v.body(reqCtx.body);
     const row = mustExist(reqCtx.params.id);
-    const cols = columnsFrom(body, true, row);
+    const cols = columnsFrom(body, true, row, reqCtx);
     const next = db.tx(() => {
       const keys = Object.keys(cols);
       db.run(

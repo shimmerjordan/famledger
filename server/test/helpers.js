@@ -1,16 +1,16 @@
 'use strict';
 
-// Test helpers: spawn `src/server.js` as a real child process on a free port
-// with a throw-away DATA_DIR and WEB_ROOT, and talk to it over real HTTP.
+// Test helpers: spawn `src/server.js` as a real child process on a port the OS
+// hands it, with a throw-away DATA_DIR and WEB_ROOT, and talk to it over real HTTP.
 // Nothing is stubbed — every test exercises the same binary the deploy runs.
 
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
-const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 
 const SERVER = path.join(__dirname, '..', 'src', 'server.js');
+const REPORT_PORT = path.join(__dirname, 'report_port.js');
 
 // 找到了一个真实 bug：只钉死下面 startServer() 生成的子进程的 TZ 是不够的——
 // 这个测试文件自己（node --test 的外层进程）也会调 `new Date().getHours()`
@@ -27,48 +27,37 @@ const SERVER = path.join(__dirname, '..', 'src', 'server.js');
 // require 这个模块。
 process.env.TZ = 'Asia/Shanghai';
 
-/** Ask the OS for a port nobody is using, then release it. */
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.on('error', reject);
-    s.listen(0, '127.0.0.1', () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
-    });
-  });
-}
+// 这个测试文件建过的临时目录，退出时一起删：跑一遍全量要起几百个服务，每个一份库，不删的话 /tmp 很快就是几十 GB。
+const made = [];
+process.on('exit', () => {
+  for (const dir of made) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* 删不掉就留着，不算测试没过 */
+    }
+  }
+});
 
 function tmpDir(tag) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `famledger-${tag}-`));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `famledger-${tag}-`));
+  made.push(dir);
+  return dir;
 }
 
 /**
  * Start a server. `env` overrides any environment variable; DATA_DIR and
- * WEB_ROOT default to fresh temp directories. `pickPort` is only for the
- * helper's own test.
+ * WEB_ROOT default to fresh temp directories.
  * @returns {Promise<{base:string, port:number, dataDir:string, webRoot:string, stderr:()=>string, stdout:()=>string, stop:()=>Promise<void>}>}
  */
-async function startServer(env = {}, { pickPort = freePort } = {}) {
+async function startServer(env = {}) {
   const dataDir = env.DATA_DIR || tmpDir('data');
   const webRoot = env.WEB_ROOT || tmpDir('web');
-  // freePort() 问到的端口要等子进程真正 listen 才算占住，中间这段它是空着的：同时在跑的其他测试文件
-  // 发请求时，出站连接的本地端口也从同一段临时端口里分配，偶尔正好拿走它，子进程就 EADDRINUSE 起不来。
-  // 撞上了就换个端口重起；数据目录照用（失败的那次最多跑完了迁移，和重启一次没有区别）。
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await launch(await pickPort(), dataDir, webRoot, env);
-    } catch (e) {
-      if (e.code !== 'EADDRINUSE' || attempt >= 5) throw e;
-    }
-  }
-}
-
-async function launch(port, dataDir, webRoot, env) {
-  const child = spawn(process.execPath, [SERVER], {
+  // PORT=0：端口由系统在子进程 listen 的那一刻分给它，再由 report_port.js 报回来。
+  const child = spawn(process.execPath, ['-r', REPORT_PORT, SERVER], {
     env: {
       ...process.env,
-      PORT: String(port),
+      PORT: '0',
       HOST: '127.0.0.1',
       DATA_DIR: dataDir,
       WEB_ROOT: webRoot,
@@ -83,7 +72,7 @@ async function launch(port, dataDir, webRoot, env) {
       FX_BASE: 'http://127.0.0.1:9',
       ...env,
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   // 'exit' 可能比 stderr 的最后一段先到；判断起没起来之前等管道关掉，报错信息才是全的。
   const closed = new Promise((resolve) => child.once('close', resolve));
@@ -98,27 +87,14 @@ async function launch(port, dataDir, webRoot, env) {
     out += d.toString();
   });
 
-  const base = `http://127.0.0.1:${port}`;
-  let up = false;
-  for (let i = 0; i < 200 && !up; i++) {
-    if (child.exitCode !== null) break;
-    try {
-      const r = await fetch(`${base}/healthz`);
-      if (r.ok && (await r.text()) === 'ok') up = true;
-    } catch {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-  }
-  if (!up) {
-    child.kill('SIGKILL');
-    await closed;
-    const e = new Error(`server did not start on ${port}\n--- stderr ---\n${err}`);
-    if (err.includes('EADDRINUSE')) e.code = 'EADDRINUSE';
-    throw e;
-  }
+  const port = await Promise.race([
+    new Promise((resolve) => child.once('message', (m) => resolve(m.port))),
+    closed.then(() => null),
+  ]);
+  if (!port) throw new Error(`server did not start\n--- stderr ---\n${err}`);
 
   return {
-    base,
+    base: `http://127.0.0.1:${port}`,
     port,
     dataDir,
     webRoot,
@@ -170,4 +146,4 @@ function api(base) {
   };
 }
 
-module.exports = { startServer, api, freePort, tmpDir };
+module.exports = { startServer, api, tmpDir };

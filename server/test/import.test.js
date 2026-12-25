@@ -14,14 +14,17 @@ const { DatabaseSync } = require('node:sqlite');
 const { household } = require('./fixtures');
 const { readTable, excelSerialToDate } = require('../src/lib/sheet');
 const nb = require('../src/lib/nb');
+const { addDays } = require('../src/lib/perks_schema');
 const { NB_SEED } = require('../src/modules/seed');
 
 const FIX = path.join(__dirname, 'fixtures', 'import');
 const fixture = (name) => fs.readFileSync(path.join(FIX, name));
+/** 几天前的某个时刻。商户记忆只看最近 400 天，写死日期的话过一阵子就不算数了。 */
+const ago = (days, time = '10:00:00') => `${addDays(new Date().toISOString().slice(0, 10), -days)}T${time}+08:00`;
 const clientIdOf = (basis) => `imp-${crypto.createHash('sha1').update(basis).digest('hex').slice(0, 16)}`;
 
-function preview(h, filename, data) {
-  return h.a.post('/import/preview', { filename, data: Buffer.from(data).toString('base64') }, h.auth);
+function preview(h, filename, data, extra = {}) {
+  return h.a.post('/import/preview', { filename, data: Buffer.from(data).toString('base64'), ...extra }, h.auth);
 }
 
 /** 只写 xlsx 读取需要的那几样：本地头、中央目录、目录尾。 */
@@ -34,7 +37,7 @@ function zip(entries) {
     const method = e.store ? 0 : 8;
     const body = e.store ? raw : zlib.deflateRawSync(raw);
     const name = Buffer.from(e.name, 'utf8');
-    const crc = zlib.crc32(raw);
+    const crc = e.crc ?? zlib.crc32(raw);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
@@ -198,8 +201,6 @@ test('sheet: 畸形文件与 zip 炸弹 → 400 unsupported_file，不抛别的�
   assertUnsupported(() => readTable(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0])), /\.xls/);
   assertUnsupported(() => readTable(Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0x01, 0x02])), /不是表格/);
   assertUnsupported(() => readTable(Buffer.from('日期,金额\n'), 'bill.xlsx'), /损坏/);
-  assertUnsupported(() => readTable(zip([{ name: 'alipay_record.csv', data: 'x' }])), /解压/);
-  assertUnsupported(() => readTable(zip([{ name: 'xl/workbook.xml', data: '<workbook/>', flags: 1 }])), /密码/);
 
   // 60MB 的空格压成几十 KB，还谎报成 100 字节。
   const bomb = xlsx({ sheet: Buffer.alloc(60 * 1024 * 1024, 0x20) });
@@ -210,6 +211,69 @@ test('sheet: 畸形文件与 zip 炸弹 → 400 unsupported_file，不抛别的�
     { name: 'xl/worksheets/sheet1.xml', data: Buffer.alloc(51 * 1024 * 1024, 0x20), claimedSize: 100 },
   ]);
   assertUnsupported(() => readTable(liar), /50MB/);
+});
+
+test('sheet: 压缩包里的表格直接读；没有、不止一份、套了两层的都说清楚', () => {
+  const csv = '日期,金额\n2026-09-12,5\n';
+  const rows = [['日期', '金额'], ['2026-09-12', '5']];
+  assert.deepEqual(readTable(zip([{ name: '账单/', data: '' }, { name: '账单/支付宝.CSV', data: csv }])).rows, rows);
+  const book = xlsx({ sheet: row(1, [inl('A1', '日期'), inl('B1', '金额')]) + row(2, [inl('A2', '2026-09-12'), num('B2', 5)]) });
+  assert.deepEqual(readTable(zip([{ name: '微信.xlsx', data: book, store: true }])).rows, rows);
+  // macOS 打包时夹带的 ._ 文件不算一份表格。
+  assert.deepEqual(readTable(zip([{ name: '__MACOSX/._a.csv', data: 'x' }, { name: '._a.csv', data: 'x' }, { name: 'a.csv', data: csv }])).rows, rows);
+
+  assertUnsupported(() => readTable(zip([{ name: '交易流水证明.pdf', data: 'x' }])), /用于个人对账/);
+  assertUnsupported(() => readTable(zip([{ name: 'a.csv', data: csv }, { name: 'b.csv', data: csv }])), /2 份表格/);
+  assertUnsupported(() => readTable(zip([{ name: 'a.csv', data: zip([{ name: 'b.csv', data: csv }]) }])), /不是有效的 xlsx/);
+  // 外层和里面的 xlsx 共用一份解压额度。
+  const half = { name: 'xl/worksheets/sheet1.xml', data: Buffer.alloc(30 * 1024 * 1024, 0x20), store: true };
+  const inner = zip([{ name: 'xl/workbook.xml', data: '<workbook/>' }, half]);
+  assertUnsupported(() => readTable(zip([{ name: 'a.xlsx', data: inner }])), /50MB/);
+});
+
+/** 传统 ZipCrypto 的加密端。没有 flags 第 3 位，校验字节就是 CRC 的最高字节（zip -P 走的是另一支：修改时间）。 */
+function zipCryptoEncrypt(plain, password, check) {
+  let keys = [0x12345678, 0x23456789, 0x34567890];
+  const crcByte = (crc, b) => (zlib.crc32(Buffer.from([b]), (crc ^ 0xffffffff) >>> 0) ^ 0xffffffff) >>> 0;
+  const update = (b) => {
+    const k0 = crcByte(keys[0], b);
+    const k1 = Number((BigInt((keys[1] + (k0 & 0xff)) >>> 0) * 134775813n + 1n) & 0xffffffffn);
+    keys = [k0, k1, crcByte(keys[2], k1 >>> 24)];
+  };
+  for (const b of Buffer.from(password)) update(b);
+  return Buffer.concat([Buffer.alloc(11, 7), Buffer.from([check]), plain]).map((b) => {
+    const t = (keys[2] | 2) & 0xffff;
+    const c = b ^ (((t * (t ^ 1)) >>> 8) & 0xff);
+    update(b);
+    return c;
+  });
+}
+
+test('sheet: 带密码的压缩包：两种加密都认，没给密码和给错了分得清', () => {
+  const failsWith = (fn, code) => assert.throws(fn, (e) => e.status === 400 && e.code === code && e instanceof Error);
+  for (const [name, plain] of [['wechat_zipcrypto.zip', 'wechat.xlsx'], ['alipay_aes.zip', 'alipay_gbk.csv']]) {
+    const data = fixture(name);
+    failsWith(() => readTable(data, name), 'zip_password_required');
+    failsWith(() => readTable(data, name, { password: '000000' }), 'zip_password_wrong');
+    assert.deepEqual(readTable(data, name, { password: '246810' }), readTable(fixture(plain), plain), name);
+  }
+
+  // 校验只有 1 个字节，每 256 个错密码就有一个能混过去：靠解压和 CRC 兜底，一个都不能当成读出来了。
+  const wechat = fixture('wechat_zipcrypto.zip');
+  for (let i = 0; i < 1500; i++) failsWith(() => readTable(wechat, '', { password: `x${i}` }), 'zip_password_wrong');
+
+  const csv = Buffer.from('日期,金额\n2026-09-12,5\n');
+  const crc = zlib.crc32(csv);
+  const locked = zipCryptoEncrypt(csv, '密码 1', crc >>> 24);
+  const pack = zip([{ name: 'a.csv', data: locked, store: true, flags: 1, crc }]);
+  assert.deepEqual(readTable(pack, '', { password: '密码 1' }).rows, [['日期', '金额'], ['2026-09-12', '5']]);
+  failsWith(() => readTable(pack, '', { password: '密码 2' }), 'zip_password_wrong');
+
+  // 密码对、内容坏了的 AES 包：校验过得去、HMAC 对不上，不能怪到密码头上。
+  const torn = Buffer.from(fixture('alipay_aes.zip'));
+  torn[200] ^= 0xff;
+  assertUnsupported(() => readTable(torn, '', { password: '246810' }), /损坏/);
+  assertUnsupported(() => readTable(zip([{ name: 'a.csv', data: 'x', flags: 0x41 }]), '', { password: '1' }), /加密方式/);
 });
 
 /** 在同步阻塞的解析上挂计时：修之前这些输入要卡住进程几十秒到几小时。 */
@@ -315,9 +379,12 @@ test('支付宝 GBK 账单：识别来源、跳过规则、账户猜测、稳定
       categoryId: h.categories.find((c) => c.name === '餐饮').id,
       fundId: null,
       accountId: alipay.id,
+      accountGuessed: true,
+      guessedBy: 'model',
       skip: null,
       exists: false,
       duplicateOf: null,
+      fixAccountId: null,
       hint: null,
     },
   );
@@ -414,6 +481,28 @@ const TEMPLATE_ROWS = [
   '20260917,支出,1.5,,,,八位日期',
   '2026-02-30,支出,1,,,,不存在的日期',
 ];
+
+test('支付宝 / 微信发来的带密码压缩包：填上密码直接预览，和解压后导入一模一样', async (t) => {
+  const h = await household(t);
+  for (const [name, plain, source] of [['wechat_zipcrypto.zip', 'wechat.xlsx', 'wechat'], ['alipay_aes.zip', 'alipay_gbk.csv', 'alipay']]) {
+    const locked = await preview(h, name, fixture(name));
+    assert.equal(locked.status, 400);
+    assert.equal(locked.json.error.code, 'zip_password_required');
+    assert.match(locked.json.error.message, /有密码/);
+
+    const wrong = await preview(h, name, fixture(name), { password: '135791' });
+    assert.equal(wrong.status, 400);
+    assert.equal(wrong.json.error.code, 'zip_password_wrong');
+
+    const r = await preview(h, name, fixture(name), { password: '246810' });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.source, source);
+    // clientId 也一样：先导了解压出来的那份，再导压缩包，不会重复入账。
+    assert.deepEqual(r.json, (await preview(h, plain, fixture(plain))).json);
+  }
+  assert.ok(!/246810|135791/.test(h.srv.stderr()), '密码不进日志');
+  assert.equal((await preview(h, 'x.zip', fixture('alipay_aes.zip'), { password: 246810 })).json.error.code, 'invalid_password');
+});
 
 test('通用模板：名称精确匹配与 hint、负数当支出、日期格式、同键第 n 次', async (t) => {
   const h = await household(t);
@@ -680,6 +769,53 @@ test('模型不可信时不猜，交易分类兜底照样生效', async (t) => {
   const [mapped, unmapped] = (await preview(h, 'a.csv', alipayCsv([['美团', '餐饮美食', '支出'], ['美团', '商业服务', '支出']]))).json.rows;
   assert.deepEqual([mapped.categoryId, mapped.confidence], [food.id, 0.6]);
   assert.deepEqual([unmapped.categoryId, unmapped.confidence], [null, null], '种子认得美团，但一个类的模型不可信');
+});
+
+test('猜分类的先后：识别规则 → 这家店上次归到哪 → 模型 → 交易分类，guessedBy 写明是谁猜的', async (t) => {
+  const h = await household(t);
+  const { bank } = await withAccounts(h);
+  const cat = (name) => h.categories.find((c) => c.name === name && c.kind === 'expense').id;
+  const trip = (await h.a.post('/funds', { name: '旅行基金', kind: 'goal' }, h.auth)).json.fund;
+  const csv = alipayCsv([['美团', '餐饮美食', '支出'], ['喵星人小铺', '商业服务', '支出'], ['阿福记', '餐饮美食', '支出']]);
+  const run = async () => (await preview(h, 'a.csv', csv)).json.rows;
+  const rule = async (body) => assert.equal((await h.a.post('/rules', body, h.auth)).status, 201);
+
+  let [meituan, pet, food] = await run();
+  assert.deepEqual([meituan.guessedBy, pet.guessedBy, food.guessedBy], ['model', null, 'bill']);
+  assert.deepEqual([meituan.categoryId, pet.categoryId, food.categoryId], [cat('餐饮'), null, cat('餐饮')]);
+  const alipay = meituan.accountId;
+
+  // 手动记过一次：下次导入就按那次归，板块一起带上；账户仍以账单里的支付方式为准。
+  await h.tx({ type: 'expense', amountCents: 990, occurredAt: ago(20), merchant: '喵星人小铺', categoryId: cat('宠物'), fundId: trip.id, accountId: bank.id });
+  await h.tx({ type: 'expense', amountCents: 1500, occurredAt: ago(19), merchant: '支付宝-美团', categoryId: cat('购物') });
+  [meituan, pet] = await run();
+  assert.deepEqual([pet.categoryId, pet.fundId, pet.accountId, pet.confidence, pet.guessedBy], [cat('宠物'), trip.id, alipay, 0.9, 'memory']);
+  assert.deepEqual([meituan.categoryId, meituan.guessedBy], [cat('购物'), 'memory'], '亲手定过的压过种子模型；带渠道前缀也认得出是同一家');
+
+  // 规则是家里人亲手写的：类别、板块、账户都听它的。
+  await rule({ field: 'merchant', op: 'contains', pattern: '喵星人', categoryId: cat('购物'), fundId: h.fund.id, accountId: bank.id });
+  await rule({ field: 'text', op: 'contains', pattern: '餐饮美食', categoryId: h.categories.find((c) => c.kind === 'income').id });
+  [meituan, pet, food] = await run();
+  assert.deepEqual([pet.categoryId, pet.fundId, pet.accountId, pet.confidence, pet.guessedBy], [cat('购物'), h.fund.id, bank.id, 1, 'rule']);
+  assert.deepEqual([food.categoryId, food.guessedBy], [cat('餐饮'), 'bill'], '规则指的类别收支方向不对，不能用');
+  assert.equal(meituan.guessedBy, 'memory');
+});
+
+test('常换类别的店：模型把握更大就听模型的，否则给上次那个、把握 0.6', async (t) => {
+  const h = await household(t);
+  const cat = (name) => h.categories.find((c) => c.name === name && c.kind === 'expense').id;
+  const spend = async (merchant, names) => {
+    for (const [i, name] of names.entries()) {
+      await h.tx({ type: 'expense', amountCents: 1000 + i, occurredAt: ago(30 - i), merchant, categoryId: cat(name) });
+    }
+  };
+  await spend('美团', ['交通', '购物', '娱乐']); // 三次三个样：不稳
+  await spend('阿福记', ['交通', '购物', '娱乐']);
+  const [meituan, unknown] = (await preview(h, 'a.csv', alipayCsv([['美团', '商业服务', '支出'], ['阿福记', '餐饮美食', '支出']]))).json.rows;
+  assert.equal(meituan.guessedBy, 'model');
+  assert.equal(meituan.categoryId, cat('餐饮'));
+  assert.ok(meituan.confidence > 0.6, `confidence=${meituan.confidence}`);
+  assert.deepEqual([unknown.categoryId, unknown.confidence, unknown.guessedBy], [cat('娱乐'), 0.6, 'memory']);
 });
 
 test('nb.predict 传入预先算好的词表与不传逐位一致', () => {

@@ -4,11 +4,18 @@
 // 查重提示和猜出的类别。这里不写流水 —— 用户在预览页改完再走 POST /transactions/batch，
 // 同一个文件导两次不重复入账，全靠这里算出的稳定 clientId。唯一可能落库的是新家庭第一次
 // 用到模型时懒建的种子模型，与 GET /model 同一条路，不推高 model_version。
+//
+// 类别按把握从大到小猜，猜的是谁写在 guessedBy 里：识别规则（rule）→ 这家店上次归到哪（memory，
+// lib/merchant_memory.js）→ 朴素贝叶斯（model）→ 支付宝自带的交易分类（bill）。
 
 const crypto = require('node:crypto');
 
 const { HttpError, sendJson } = require('../lib/router');
 const { readTable, excelSerialToDate } = require('../lib/sheet');
+const { loadMerchantMemory, STABLE_CONFIDENCE, UNSTABLE_CONFIDENCE } = require('../lib/merchant_memory');
+const { matchRules } = require('../lib/rules_match');
+const { OWN_MONEY, BANK_CARD } = require('../lib/recurring_detect');
+const { matchBill, accountByBill } = require('../lib/same_money');
 const nb = require('../lib/nb');
 const v = require('../lib/validate');
 
@@ -129,7 +136,7 @@ const WHEN_RE = /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[ T]+(\d{1,2})
 /**
  * 表格里的日期 → 带 +08:00 的本地时间。只有日期时落在中午：离两头的零点都远，
  * 哪个客户端按什么时区显示都还是同一天。
- * @returns {{iso: string, hour: number, weekday: number}|null}
+ * @returns {{iso: string, timed: boolean, hour: number, weekday: number}|null} timed = 写了几点几分
  */
 function parseWhen(raw, date1904) {
   let s = String(raw ?? '').trim();
@@ -149,6 +156,7 @@ function parseWhen(raw, date1904) {
   const p = (x) => String(x).padStart(2, '0');
   return {
     iso: `${y}-${p(mo)}-${p(d)}T${p(h)}:${p(mi)}:${p(se)}${OFFSET}`,
+    timed: m[4] !== undefined,
     hour: h,
     // App 端特征用 DateTime.weekday（1=周一 … 7=周日），这里要对得上。
     weekday: day.getUTCDay() || 7,
@@ -226,7 +234,7 @@ module.exports = (ctx) => {
       db.all(`SELECT ${cols} FROM ${table} WHERE archived = 0 AND deleted_at IS NULL ORDER BY sort_order, created_at`);
     const categories = live('categories', 'id, name, kind');
     const funds = live('funds', 'id, name');
-    const accounts = live('accounts', 'id, name, kind, match_hints').map((a) => {
+    const accounts = live('accounts', 'id, name, kind, currency, match_hints').map((a) => {
       let hints = {};
       try {
         hints = JSON.parse(a.match_hints || '{}');
@@ -238,15 +246,15 @@ module.exports = (ctx) => {
     return { categories, funds, accounts };
   }
 
-  /** 卡尾号比关键词具体，先比；都没命中就落到这个来源对应种类的第一个账户。 */
+  /**
+   * 卡尾号比关键词具体，先比；都没命中就落到这个来源对应种类的第一个账户：写着「零钱」「余额」的就是它，
+   * 什么都没写的，那是猜的（accountGuessed）。写着一张没登记过的卡，就空着：钱不是从钱包余额出的。
+   */
   function guessAccount(accounts, kind, method) {
-    if (method) {
-      const byTail = accounts.find((a) => a.tails.some((t) => method.includes(t)));
-      if (byTail) return byTail.id;
-      const byWord = accounts.find((a) => a.keywords.some((k) => method.includes(k)));
-      if (byWord) return byWord.id;
-    }
-    return accounts.find((a) => a.kind === kind)?.id ?? null;
+    const hit = method
+      && (accounts.find((a) => a.tails.some((t) => method.includes(t))) || accounts.find((a) => a.keywords.some((k) => method.includes(k))));
+    const accountId = (hit || (!BANK_CARD.test(method) && accounts.find((a) => a.kind === kind)))?.id ?? null;
+    return { accountId, accountGuessed: !!accountId && !hit && !OWN_MONEY.test(method) };
   }
 
   function billRow(format, col, row, when) {
@@ -318,7 +326,10 @@ module.exports = (ctx) => {
   function preview(req, res, reqCtx) {
     const b = v.body(reqCtx.body);
     const filename = v.optStr(b.filename, 'filename', { max: 255 }) || '';
-    const { rows, date1904, truncated } = readTable(decodeData(b.data), filename, { maxRows: READ_ROWS });
+    const { rows, date1904, truncated } = readTable(decodeData(b.data), filename, {
+      maxRows: READ_ROWS,
+      password: v.optStr(b.password, 'password', { max: 128, trim: false }),
+    });
 
     const found = findHeader(rows);
     if (!found) throw new HttpError(400, 'unsupported_file', '认不出这个表格：支持支付宝账单、微信账单和通用模板');
@@ -342,6 +353,12 @@ module.exports = (ctx) => {
 
     const refs = lookups();
     const parsed = data.map(({ row, when }) => (isBill ? billRow(format, col, row, when) : templateRow(col, row, when, refs)));
+    const ruleHits = matchRules(
+      db.all('SELECT * FROM rules WHERE enabled = 1 AND deleted_at IS NULL'),
+      parsed.map((p) => ({ merchant: p.merchant, text: [p.merchant, p.note, p.rawCategory].filter(Boolean).join(' ') })),
+    );
+    const memory = loadMerchantMemory(db, { memberId: reqCtx.member.id });
+    const base = db.meta('currency', 'CNY');
 
     // 与 GET /model 同一条懒初始化：新家庭还没有哪台设备拉过模型，也照样有种子模型可猜。
     // 在请求时取，见 model.js 挂上它的地方。
@@ -350,11 +367,56 @@ module.exports = (ctx) => {
     const predictFund = reliable(models.fund);
     const categoryById = new Map(refs.categories.map((c) => [c.id, c]));
     const fundIds = new Set(refs.funds.map((f) => f.id));
+    const accountIds = new Set(refs.accounts.map((a) => a.id));
     // 同名同方向的有几个就取排在最前的那个，与模板按名称挑类别一致。
     const categoryByName = new Map();
     for (const c of refs.categories) {
       const k = `${c.kind}\u0000${c.name}`;
       if (!categoryByName.has(k)) categoryByName.set(k, c.id);
+    }
+
+    /** 没写类别的行：按把握从大到小猜，空着的板块、账户顺手带上。 */
+    function guess(item, p, ruleCategoryId) {
+      const settle = (categoryId, confidence, by) => {
+        item.categoryId = categoryId;
+        item.confidence = Math.round(confidence * 1e4) / 1e4;
+        item.guessedBy = by;
+      };
+      const known = memory.find(item.type, item.merchant);
+      if (known) {
+        item.fundId ??= known.fundId;
+        if (item.accountId === null && known.accountId) Object.assign(item, { accountId: known.accountId, accountGuessed: true });
+      }
+      if (categoryById.get(ruleCategoryId)?.kind === item.type) settle(ruleCategoryId, 1, 'rule');
+      else if (known?.categoryId && known.stable) settle(known.categoryId, STABLE_CONFIDENCE, 'memory');
+
+      const wantCategory = item.categoryId === null && predictCategory;
+      const wantFund = item.fundId === null && predictFund;
+      // 有商户就只用商户：种子样本是「商户关键词 → 类别」，整句备注里的噪声字会压过商户词。
+      const tokens = wantCategory || wantFund ? nb.tokenize(item.merchant || item.note, nb.extrasFor({
+        merchant: item.merchant,
+        direction: item.type,
+        channel: format.channel,
+        amountCents: item.amountCents,
+        hour: p.when.hour,
+        weekday: p.when.weekday,
+        memberId: reqCtx.member.id,
+      })) : null;
+      if (wantFund) {
+        const hit = predictFund(tokens).find((x) => fundIds.has(x.label));
+        if (hit) item.fundId = hit.label;
+      }
+      if (item.categoryId !== null) return;
+
+      // 模型的标签可能是已删、已归档或收支方向不对的类别，挑第一个现在还能用的。
+      const hit = wantCategory && predictCategory(tokens).find((x) => categoryById.get(x.label)?.kind === item.type);
+      const guessed = hit ? hit.p : 0; // 不拿四舍五入后的 confidence 比：0.49996 显示成 0.5，也还是没把握
+      // 这家店记得、但时常换类别（美团有时吃饭有时骑车）：模型看得到金额和钟点，它更有把握就听它的。
+      if (known?.categoryId && guessed <= UNSTABLE_CONFIDENCE) return settle(known.categoryId, UNSTABLE_CONFIDENCE, 'memory');
+      if (guessed >= MIN_GUESS) settle(hit.label, guessed, 'model');
+      const mappedName = guessed < MAPPED_BELOW && format.categoryMap?.get(p.rawCategory);
+      const mapped = mappedName && categoryByName.get(`${item.type}\u0000${mappedName}`);
+      if (mapped) settle(mapped, MAPPED_CONFIDENCE, 'bill');
     }
 
     const occurrences = new Map();
@@ -363,13 +425,13 @@ module.exports = (ctx) => {
       const merchant = clip(p.merchant, MERCHANT_MAX);
       const note = clip(p.note, NOTE_MAX);
 
-      const base = p.order
+      const key = p.order
         ? `${format.source}|${p.order}`
         : `${format.source}|${occurredAt}|${p.amountCents}|${merchant}|${note}`;
-      const n = (occurrences.get(base) || 0) + 1;
-      occurrences.set(base, n);
+      const n = (occurrences.get(key) || 0) + 1;
+      occurrences.set(key, n);
       // 有订单号时第一次就用「来源|订单号」本身；同号再出现才加序号，免得两行抢一个 clientId。
-      const basis = p.order && n === 1 ? base : `${base}|${n}`;
+      const basis = p.order && n === 1 ? key : `${key}|${n}`;
       const clientId = `imp-${crypto.createHash('sha1').update(basis).digest('hex').slice(0, 16)}`;
 
       const item = {
@@ -383,60 +445,56 @@ module.exports = (ctx) => {
         rawCategory: p.rawCategory,
         categoryId: isBill ? null : p.categoryId,
         fundId: isBill ? null : p.fundId,
-        accountId: isBill ? guessAccount(refs.accounts, format.accountKind, p.method) : p.accountId,
+        ...(isBill ? guessAccount(refs.accounts, format.accountKind, p.method) : { accountId: p.accountId, accountGuessed: false }),
         confidence: null,
+        guessedBy: null,
         skip: p.skip,
-        exists: !!db.get('SELECT 1 AS ok FROM transactions WHERE client_id = ?', clientId),
+        exists: false,
         duplicateOf: null,
+        fixAccountId: null,
         hint: isBill ? null : p.hint,
       };
 
       if (!item.skip) {
-        const dup = db.get(
-          'SELECT id FROM transactions WHERE deleted_at IS NULL AND type = ? AND amount_cents = ?' +
-            ' AND substr(occurred_at, 1, 10) = ? AND (client_id IS NULL OR client_id <> ?)' +
-            " AND (? = '' OR merchant = '' OR merchant = ?) ORDER BY occurred_at, id LIMIT 1",
-          item.type, item.amountCents, occurredAt.slice(0, 10), clientId, merchant, merchant,
-        );
-        item.duplicateOf = dup ? dup.id : null;
-      }
-
-      if (!item.skip && item.categoryId === null) {
-        let guessed = 0; // 不拿四舍五入后的 confidence 比：0.49996 显示成 0.5，也还是没把握
-        if (predictCategory || predictFund) {
-          // 有商户就只用商户：种子样本是「商户关键词 → 类别」，整句备注里的噪声字会压过商户词。
-          const tokens = nb.tokenize(merchant || note, nb.extrasFor({
-            merchant,
-            direction: item.type,
-            channel: format.channel,
-            amountCents: item.amountCents,
-            hour: p.when.hour,
-            weekday: p.when.weekday,
-            memberId: reqCtx.member.id,
-          }));
-          if (predictCategory) {
-            // 模型的标签可能是已删、已归档或收支方向不对的类别，挑第一个现在还能用的。
-            const hit = predictCategory(tokens).find((x) => categoryById.get(x.label)?.kind === item.type);
-            if (hit && hit.p >= MIN_GUESS) {
-              item.categoryId = hit.label;
-              item.confidence = Math.round(hit.p * 1e4) / 1e4;
-              guessed = hit.p;
-            }
-          }
-          if (predictFund && item.fundId === null) {
-            const hit = predictFund(tokens).find((x) => fundIds.has(x.label));
-            if (hit) item.fundId = hit.label;
-          }
+        const rule = ruleHits[i];
+        if (item.fundId === null && fundIds.has(rule.fundId)) item.fundId = rule.fundId;
+        // 账单里的账户是按支付方式猜的，规则是家里人亲手写的；模板里的账户是他自己填的，不动。
+        if ((isBill || item.accountId === null) && accountIds.has(rule.accountId)) {
+          Object.assign(item, { accountId: rule.accountId, accountGuessed: false });
         }
-        const mappedName = guessed < MAPPED_BELOW && format.categoryMap?.get(p.rawCategory);
-        const mapped = mappedName && categoryByName.get(`${item.type}\u0000${mappedName}`);
-        if (mapped) {
-          item.categoryId = mapped;
-          item.confidence = MAPPED_CONFIDENCE;
-        }
+        if (item.categoryId === null) guess(item, p, rule.categoryId);
       }
       return item;
     });
+
+    // 哪些行库里已经有了：先是这份账单以前导过的，再是别的路进来的（lib/same_money.js），最后是到日子自动记过的 ——
+    // 房贷、工资这种，日期和写法多半和账单对不上，前面查不出来。已经有的不再导，但账单写着是哪张卡付的：
+    // 那笔的账户没写准，就用 fixAccountId 说该改成哪个。
+    const taken = [];
+    for (const item of items) {
+      const mine = db.get('SELECT id FROM transactions WHERE client_id = ?', item.clientId);
+      item.exists = !!mine;
+      if (mine) taken.push(mine.id);
+    }
+    const fresh = items.filter((x) => !x.skip && !x.exists);
+    const known = matchBill(db, fresh.map((item) => ({ ...item, sourceApp: format.label, timed: parsed[item.row - 1].when.timed, item })), taken);
+    for (const [row, id] of known) row.item.duplicateOf = id;
+    const autoRecorded = ctx.recurring.matcher(new Set([...taken, ...known.values()]));
+    for (const item of fresh) {
+      item.duplicateOf ??= autoRecorded({
+        type: item.type,
+        amount_cents: item.amountCents,
+        currency: refs.accounts.find((a) => a.id === item.accountId)?.currency || base,
+        occurred_at: item.occurredAt,
+        account_id: item.accountId,
+        category_id: item.categoryId,
+        merchant: item.merchant,
+        note: item.note,
+        source: 'import',
+        source_app: format.label,
+      }, item.accountGuessed ? 'account_id' : null);
+      if (item.duplicateOf) item.fixAccountId = accountByBill(db, { ...item, sourceApp: format.label }, item.duplicateOf);
+    }
 
     const skipped = items.filter((x) => x.skip).length;
     sendJson(res, 200, {

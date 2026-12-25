@@ -38,6 +38,7 @@ const { coerceFields } = require('./crud');
 const idem = require('./idempotency');
 const v = require('./validate');
 const perks = require('./perks_schema');
+const { guessedSide } = require('./same_money');
 const valuation = require('./valuation');
 const { matchPlatform, unionLimits, sameCard, sameBenefit, membershipDiff, benefitDiff } = require('./perk_import_match');
 
@@ -83,6 +84,7 @@ function applyImport({ db, ctx, body, reqCtx, importRow, clientId }) {
   const created = { platforms: 0, memberships: 0, benefits: 0, items: 0, transactions: 0 };
   const updated = { platforms: 0, memberships: 0, benefits: 0 };
   const autoMerged = [];
+  let alreadyRecorded = 0; // 「同时记一笔」认的是付款时就在账上的那笔，没有再记
   const undo = { created: [], updated: [], aliases: [], transactions: [] };
   const createdIds = new Set(); // 这次新建的行：挂在它们下面的不用重新比对（新的，下面还什么都没有）
 
@@ -413,18 +415,21 @@ function applyImport({ db, ctx, body, reqCtx, importRow, clientId }) {
       // 沿用物品接口「同时记账」的口径（modules/assets.js）：类型、金额、日期由物品决定；clientId 按导入 + key 定死，重放也只记一笔。
       const rec = {};
       for (const k of RECORD_KEYS) if (record[k] !== undefined) rec[k] = record[k];
-      const { row: tx } = ctx.createTransaction({
+      const { row: tx, found } = ctx.recordOnce({
         ...rec,
         type: 'expense',
         amountCents: priceCents,
         occurredAt: noonOf(purchasedOn),
         merchant: name,
-        source: 'manual',
         clientId: `${importId}:${item.key}`,
-      }, reqCtx);
+      }, reqCtx, { guessed: guessedSide(record) });
       db.run('UPDATE assets SET transaction_id = ? WHERE id = ?', tx.id, id);
-      undo.transactions.push(tx.id);
-      created.transactions++;
+      // 认的是已经在账上的那笔：不算这次记的，撤销导入时也不能删它。
+      if (found) alreadyRecorded++;
+      else {
+        undo.transactions.push(tx.id);
+        created.transactions++;
+      }
     }
     ids.set(item.key, id);
     created.items++;
@@ -440,7 +445,7 @@ function applyImport({ db, ctx, body, reqCtx, importRow, clientId }) {
       each(lists.benefits.filter(isOption), benefitStep);
       each(lists.items, itemStep);
       if (errors.length) throw new ImportInvalid(errors);
-      const response = { importId, created, updated, autoMerged, ids: Object.fromEntries(ids) };
+      const response = { importId, created, updated, autoMerged, ids: Object.fromEntries(ids), ...(alreadyRecorded ? { alreadyRecorded } : {}) };
       const summary = { ...JSON.parse(importRow.summary || '{}'), applied: { created, updated, autoMerged: autoMerged.length } };
       db.run(
         "UPDATE ai_imports SET status = 'applied', applied_at = ?, undo = ?, summary = ? WHERE id = ?",

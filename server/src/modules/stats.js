@@ -52,6 +52,8 @@ const settings = require('./settings');
 const TREND_DEFAULT_MONTHS = 12;
 const TREND_MAX_MONTHS = 60;
 const RECENT_LIMIT = 10;
+/** 预算建议看之前几个整月。 */
+const SUGGEST_MONTHS = 3;
 
 // transactions.js 没有导出它的 txJson，这里保持同一份形状：tags 是 JSON 列，
 // 其余原样 camelCase。`recent` 因此与 `GET /transactions` 的 items 逐字段一致。
@@ -509,6 +511,37 @@ function computeFundStats(db, fundId, month = currentMonth()) {
   };
 }
 
+/** 建议的预算向上取个整：五百以下到 50、五千以下到 100、再往上到 500。 */
+function roundBudget(cents) {
+  const step = cents < 50000 ? 5000 : cents < 500000 ? 10000 : 50000;
+  return Math.ceil(cents / step) * step;
+}
+
+/**
+ * 每个板块、支出类别一个月大概花多少，给预算页一键填：`month` 之前 3 个整月支出的中位数再取整 —— 哪个月突然多花了
+ * 一笔不会把它带偏。至少两个月有支出才给：一年一次的保险、刚用起来的类别，拿一个月推不出来。折成基准币（预算就是基准币）。
+ * @returns {{months: string[], items: {scope: string, refId: string, amountCents: number}[]}}
+ */
+function computeBudgetSuggestions(db, month = currentMonth()) {
+  // 看以后的月份时，这个月还没过完，也不能算进去。
+  const end = month < currentMonth() ? month : currentMonth();
+  const months = Array.from({ length: SUGGEST_MONTHS }, (_, i) => shiftMonth(end, i - SUGGEST_MONTHS));
+  const conv = makeConverter(db, baseCurrency(db));
+  const scopes = [
+    ['fund', 'fund_id', 'SELECT id FROM funds WHERE deleted_at IS NULL AND archived = 0 ORDER BY sort_order, created_at'],
+    ['category', 'category_id', "SELECT id FROM categories WHERE deleted_at IS NULL AND archived = 0 AND kind = 'expense' ORDER BY sort_order, created_at"],
+  ];
+  const items = [];
+  for (const [scope, column, alive] of scopes) {
+    const spent = months.map((m) => new Map(sql.expenseByColumn(db, m, column, undefined, conv).map((r) => [r.ref, r.expenseCents])));
+    for (const { id } of db.all(alive)) {
+      const cents = spent.map((byRef) => byRef.get(id) || 0).sort((a, b) => a - b);
+      if (cents[1] > 0) items.push({ scope, refId: id, amountCents: roundBudget(cents[1]) });
+    }
+  }
+  return { months, items };
+}
+
 /** 日历热力图：只给有流水的那几天，按日期升序。 */
 function computeCalendar(db, month = currentMonth()) {
   // 每天的热力值也是跨币种合计，折到基准币。
@@ -573,6 +606,7 @@ module.exports.computeOverview = computeOverview;
 module.exports.computeTrend = computeTrend;
 module.exports.computeFundStats = computeFundStats;
 module.exports.computeCalendar = computeCalendar;
+module.exports.computeBudgetSuggestions = computeBudgetSuggestions;
 module.exports.currentMonth = currentMonth;
 module.exports.shiftMonth = shiftMonth;
 module.exports.statsHooks = statsHooks;
