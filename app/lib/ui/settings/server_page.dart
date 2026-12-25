@@ -112,7 +112,7 @@ class _ServerPageState extends ConsumerState<ServerPage> {
   Future<void> _changePassword() async {
     final messenger = ScaffoldMessenger.of(context);
     final changed = await showManageSheet<bool>(context, (_) => const _ChangePasswordSheet());
-    if (changed == true) messenger.showSnackBar(const SnackBar(content: Text('密码已更新')));
+    if (changed == true) messenger.showSnackBar(const SnackBar(content: Text('密码已更新，别的设备要重新登录')));
   }
 
   Future<void> _logout({required String goTo}) async {
@@ -213,6 +213,7 @@ class _ServerPageState extends ConsumerState<ServerPage> {
           ListTile(
             leading: const Icon(Icons.lock_outline),
             title: const Text('修改密码'),
+            subtitle: const Text('手机丢了就改，别的设备都会退出'),
             trailing: const Icon(Icons.chevron_right, size: 20),
             onTap: _changePassword,
           ),

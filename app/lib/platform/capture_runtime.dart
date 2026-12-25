@@ -515,7 +515,7 @@ class CaptureRuntime {
     );
     // 令牌被服务端打回（过期 / 吊销）：这里是独立的后台引擎，拿不到主应用的 Riverpod 容器，
     // 只把安全存储里的会话删掉 —— 下一个事件来时 restore() 读不到会话，这套装配自然拆掉，
-    // 不再拿这个令牌发请求；主应用下次请求撞上 401、或下次启动 restore() 时自然回登录页。
+    // 不再拿这个令牌发请求；主应用下次请求撞上 401、或下次启动读不到会话时自然回登录页。
     client.onUnauthorized = () {
       _isSignedOut = true;
       unawaited(_dropSession(session.token));
@@ -619,7 +619,7 @@ class CaptureRuntime {
   }
 
   /// 登录过期了：拿手机里存着的主数据照样归类，记在本地，重新登录以后和断网时记的一起补传。
-  /// 一个月不登就到期，这期间付的钱不能就这么没了。自己退出登录的，主数据跟着清掉了，回 null：不记。
+  /// 一个月没用、在别处改了密码都会这样，这期间付的钱不能就这么没了。自己退出登录的，主数据跟着清掉了，回 null：不记。
   Future<CapturePipeline?> _signedOutPipeline() async {
     final cache = _OverlayLocalStore(_cache);
     final offline = ApiClient(baseUrl: ''); // 只读缓存，用不上
@@ -651,7 +651,7 @@ class CaptureRuntime {
     if (_httpClient == null) old.client.close();
   }
 
-  /// 删安全存储里的会话；删不掉也不能让后台管线崩 —— 下次启动 restore() 还会再判一次。
+  /// 删安全存储里的会话；删不掉也不能让后台管线崩 —— 下次请求还会撞 401 再删一次。
   /// 这当口人已经重新登录了（存着的换成了别的令牌），就不能把新的也踢掉。
   Future<void> _dropSession(String token) async {
     try {

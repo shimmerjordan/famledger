@@ -7,6 +7,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DatabaseSync } = require('node:sqlite');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
 
 const { startServer, api } = require('./helpers');
@@ -418,4 +420,65 @@ test('POST /auth/password 改口令后旧口令失效', async (t) => {
   assert.equal(ok.status, 200, ok.text);
   assert.equal((await a.post('/auth/login', { username: 'admin', password: 'hunter22' })).status, 401);
   assert.equal((await a.post('/auth/login', { username: 'admin', password: 'brandnew1' })).status, 200);
+});
+
+test('改密码：正拿着的这台还登录着，别的设备当场退出（手机丢了就靠这个）', async (t) => {
+  const { a, token } = await bootstrapped(t);
+  const lost = (await a.post('/auth/login', { username: 'admin', password: 'hunter22', deviceName: '丢了的手机' })).json.token;
+  assert.equal((await a.get('/auth/me', { token: lost })).status, 200);
+  assert.equal((await a.post('/auth/password', { oldPassword: 'hunter22', newPassword: 'brandnew1' }, { token })).status, 200);
+  assert.equal((await a.get('/auth/me', { token: lost })).status, 401);
+  assert.equal((await a.get('/auth/me', { token })).status, 200);
+});
+
+// 登录能用多久 -----------------------------------------------------------
+const DAY = 24 * 3600 * 1000;
+
+/** 一台登录着的设备；`usedDaysAgo` 直接改库，假装它上次是几天前用的（负数 = 几天后）。 */
+async function loggedIn(t) {
+  const { srv, a, token } = await bootstrapped(t);
+  const db = new DatabaseSync(path.join(srv.dataDir, 'famledger.db'));
+  db.exec('PRAGMA busy_timeout = 2000');
+  t.after(() => db.close());
+  return {
+    srv,
+    token,
+    me: (tok = token) => a.get('/auth/me', { token: tok }),
+    daysSinceUse: () => (Date.now() - Date.parse(db.prepare('SELECT last_seen_at AS at FROM devices').get().at)) / DAY,
+    usedDaysAgo: (days) =>
+      db.prepare('UPDATE devices SET last_seen_at = ?').run(new Date(Date.now() - days * DAY).toISOString()),
+  };
+}
+
+test('登录：用一次就从那天重新算 30 天；连着 30 天没用才失效，被拒的那次不算用过', async (t) => {
+  const { me, usedDaysAgo, daysSinceUse } = await loggedIn(t);
+  usedDaysAgo(29.9);
+  assert.equal((await me()).status, 200);
+  assert.ok(daysSinceUse() < 0.01, `用过了就是今天，不是 ${daysSinceUse()} 天前`);
+
+  usedDaysAgo(30.1);
+  for (let i = 0; i < 2; i++) {
+    const late = await me();
+    assert.equal(late.status, 401);
+    assert.equal(late.json.error.code, 'unauthorized');
+  }
+  assert.ok(daysSinceUse() > 30);
+});
+
+test('登录：令牌里不写到期日（1.3.1 的 App 见到了会自己按它退出）；以前签的写着，也不看，一样越用越续', async (t) => {
+  const { srv, token, me } = await loggedIn(t);
+  const payload = JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString('utf8'));
+  assert.deepEqual(Object.keys(payload).sort(), ['iat', 'sub', 'tid']);
+
+  const key = Buffer.from(fs.readFileSync(path.join(srv.dataDir, 'secret.key'), 'utf8').trim(), 'hex');
+  const head = Buffer.from(JSON.stringify({ ...payload, exp: payload.iat - 1 }), 'utf8').toString('base64url');
+  const old = `${head}.${crypto.createHmac('sha256', key).update(head).digest('base64url')}`;
+  assert.equal((await me(old)).status, 200);
+});
+
+test('登录：服务器的钟一时走慢了，「上次用」不往回改，不然对上时间那一刻全家都得重新登录', async (t) => {
+  const { me, usedDaysAgo, daysSinceUse } = await loggedIn(t);
+  usedDaysAgo(-40); // 库里记的是 40 天以后：现在的钟慢了 40 天
+  assert.equal((await me()).status, 200);
+  assert.ok(daysSinceUse() < -39);
 });

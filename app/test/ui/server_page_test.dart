@@ -127,6 +127,7 @@ void main() {
       );
     });
     await pump(tester, await boot(FakeTxRepo(const []), client: client));
+    expect(find.text('手机丢了就改，别的设备都会退出'), findsOneWidget);
     await tester.tap(find.text('修改密码'));
     await tester.pumpAndSettle();
     final fields = find.byType(TextField);
@@ -153,7 +154,7 @@ void main() {
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(fields, findsNothing);
-    expect(find.text('密码已更新'), findsOneWidget);
+    expect(find.text('密码已更新，别的设备要重新登录'), findsOneWidget);
     expect(sent.last, {'oldPassword': 'demo1234', 'newPassword': 'newpass1'});
   });
 
@@ -322,6 +323,7 @@ void main() {
   testWidgets('退出登录会清掉还没传上去的：等着传的和没收下的都算上，先问一句', (tester) async {
     final repo = FakeTxRepo([failure('c1', 3250, '板块不存在')])..pending = 2;
     await pump(tester, await boot(repo));
+    await tester.scrollUntilVisible(find.text('退出登录'), 100, scrollable: find.byType(Scrollable).first);
     await tapVisible(tester, find.text('退出登录'));
     expect(find.text('还有 3 笔没传上去'), findsOneWidget);
     await tester.tap(find.text('取消'));

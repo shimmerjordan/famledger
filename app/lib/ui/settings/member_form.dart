@@ -130,7 +130,7 @@ class _MemberFormSheetState extends ConsumerState<MemberFormSheet> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text('对方下次登录要用新密码，旧密码立刻失效。'),
+                    const Text('所有设备都会退出登录，再登录要用新密码。'),
                     const SizedBox(height: 12),
                     PasswordField(
                       controller: controller,

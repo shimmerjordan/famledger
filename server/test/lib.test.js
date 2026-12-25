@@ -86,7 +86,7 @@ test('auth: scrypt hashes verify and never collide', () => {
   }
 });
 
-test('auth: tokens are signed, scoped and expiring', () => {
+test('auth: tokens are signed and scoped; how long they last is the server\'s call', () => {
   const secret = Buffer.alloc(32, 7);
   const other = Buffer.alloc(32, 8);
   const token = signToken(secret, { sub: 'm1', tid: 't1' });
@@ -94,16 +94,14 @@ test('auth: tokens are signed, scoped and expiring', () => {
   const payload = verifyToken(secret, token);
   assert.equal(payload.sub, 'm1');
   assert.equal(payload.tid, 't1');
-  assert.ok(payload.exp - payload.iat === 30 * 24 * 3600, '30-day expiry');
 
   assert.equal(verifyToken(other, token), null, 'another secret must not verify');
   assert.equal(verifyToken(secret, token.slice(0, -2) + 'AA'), null, 'tampered signature');
   const [head, sig] = token.split('.');
-  const forged = Buffer.from(JSON.stringify({ sub: 'admin', tid: 't1', exp: 2 ** 40 }), 'utf8').toString('base64url');
+  const forged = Buffer.from(JSON.stringify({ sub: 'admin', tid: 't1' }), 'utf8').toString('base64url');
   assert.equal(verifyToken(secret, `${forged}.${sig}`), null, 'swapped payload');
   assert.equal(verifyToken(secret, head), null, 'no signature');
   assert.equal(verifyToken(secret, `${head}.${sig}.extra`), null, 'three parts');
-  assert.equal(verifyToken(secret, signToken(secret, { sub: 'm', tid: 't', exp: 1 })), null, 'expired');
   for (const junk of ['', '.', 'abc', null, 42]) assert.equal(verifyToken(secret, junk), null);
 });
 

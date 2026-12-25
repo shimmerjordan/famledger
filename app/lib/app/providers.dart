@@ -62,7 +62,7 @@ final logoutHooksProvider = Provider<LogoutHooks>((ref) => LogoutHooks());
 final localStoreEpochProvider = StateProvider<int>((ref) => 0);
 
 /// 登录页顶上要显示的一句话（「登录已过期，请重新登录」）；null = 没话说。
-/// 令牌过期时由 [SessionController.expire] 或启动时的 `restore()` 放进来，登录成功后登录页清掉。
+/// 登录被服务端打回时由 [SessionController.expire] 放进来，登录成功后登录页清掉。
 final sessionNoticeProvider = StateProvider<String?>((ref) => null);
 
 /// 当前会话；null = 没登录。
@@ -78,13 +78,6 @@ class SessionController extends Notifier<Session?> {
     // 没登录就启动了（停在登录页）：把系统里排着的会员提醒撤干净 —— 上次退出登录时进程可能在撤到一半时被杀了，
     // 上一家的卡名不该再弹 30 天。登录着的由外壳里的排程接手（platform/perk_reminders.dart）。
     if (current == null) unawaited(clearPerkNotifications(ref.read(perkNotificationSchedulerProvider), DateTime.now()));
-    // 启动时 restore() 发现令牌已经过期：把那句话搬给登录页。build 里不许改别的 provider
-    // （Riverpod 会断言「modify other providers during their initialization」），推到下一个微任务。
-    final notice = repo.lastNotice;
-    if (notice != null) {
-      repo.lastNotice = null;
-      unawaited(Future.microtask(() => ref.read(sessionNoticeProvider.notifier).state = notice));
-    }
     return current;
   }
 
@@ -145,7 +138,7 @@ class SessionController extends Notifier<Session?> {
     try {
       await _repo.dropSession();
     } catch (_) {
-      // 安全存储抽风也要把人送回登录页；下次启动 restore() 还会再判一次。
+      // 安全存储抽风也要把人送回登录页；没删掉的，下次启动再撞一次 401 就又回来。
     }
     state = null;
     ref.read(sessionNoticeProvider.notifier).state = reason;

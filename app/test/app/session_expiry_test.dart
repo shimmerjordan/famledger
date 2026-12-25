@@ -19,12 +19,6 @@ import 'package:http/testing.dart';
 const _server = 'https://ledger.example.com';
 const _notice = '登录已过期，请重新登录';
 
-/// 服务端那种令牌：`base64url(JSON{sub,tid,exp,iat})` + `.` + 签名。
-String _token({int? exp}) {
-  final payload = {'sub': 'm1', 'tid': 't1', 'iat': 1700000000, if (exp != null) 'exp': exp};
-  return '${base64Url.encode(utf8.encode(jsonEncode(payload))).replaceAll('=', '')}.c2ln';
-}
-
 /// 令牌已经不认了的服务端：带令牌的请求一律 401 unauthorized，没带令牌的回 404。
 http.Client _deadTokenServer(List<String> seen) => MockClient((req) async {
   final withToken = req.headers.containsKey('authorization');
@@ -144,23 +138,9 @@ void main() {
     expect(_secureOf(container).data.containsKey(SessionRepo.sessionKey), isFalse);
   });
 
-  testWidgets('启动时令牌已经过期：直接停在登录页并显示提示，不用等第一个请求', (tester) async {
-    final seen = <String>[];
-    final container = await _boot(client: _deadTokenServer(seen), token: _token(exp: 1700000000));
-    await _pumpApp(tester, container);
-
-    expect(container.read(routerProvider).state.uri.path, '/login');
-    expect(find.text(_notice), findsOneWidget);
-    expect(container.read(sessionNoticeProvider), _notice);
-    expect(seen.where((c) => c.endsWith('+token')), isEmpty, reason: '过期的令牌一次都没拿去用');
-    expect(_secureOf(container).data.containsKey(SessionRepo.sessionKey), isFalse);
-    expect(_secureOf(container).data[SessionRepo.baseUrlKey], _server);
-    expect(container.read(sessionRepoProvider).lastNotice, isNull, reason: '搬走就清掉，不会反复冒出来');
-  });
-
-  testWidgets('还没过期的令牌照常进首页', (tester) async {
-    final future = DateTime.now().add(const Duration(days: 30)).millisecondsSinceEpoch ~/ 1000;
-    final container = await _boot(client: _deadTokenServer([]), token: _token(exp: future), mockApi: false);
+  testWidgets('令牌里写着的到期日早过了（1.4.0 以前签的）：照样进首页，算不算数听服务端的', (tester) async {
+    final head = base64Url.encode(utf8.encode(jsonEncode({'sub': 'm1', 'tid': 't1', 'iat': 1690000000, 'exp': 1700000000})));
+    final container = await _boot(client: _deadTokenServer([]), token: '$head.c2ln', mockApi: false);
     await _pumpApp(tester, container);
     expect(container.read(routerProvider).state.uri.path, '/home');
     expect(container.read(sessionNoticeProvider), isNull);
