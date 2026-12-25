@@ -95,6 +95,36 @@ test('归成一家：渠道前缀、门店号、全角、空白都抹平；支�
   assert.equal(m.find('expense', ''), null);
 });
 
+test('只写了渠道、只写了是条什么通知的不是店：记住了，走支付宝的每一笔就都归成同一类', () => {
+  const m = memory(['支付宝', '交易提醒', '微信支付凭证', '财付通', '支付宝（中国）网络技术有限公司']
+    .map((merchant, i) => tx(i + 1, { merchant, category_id: '餐饮', hand: true })));
+  assert.deepEqual(m.items, []);
+  assert.equal(m.find('expense', '交易提醒'), null);
+});
+
+test('两个渠道各推一条、并成一笔，不算人亲手定过；点过「正确」的才算', async (t) => {
+  const h = await household(t);
+  const food = h.categories.find((c) => c.name === '餐饮').id;
+  const at = (s) => new Date(Date.parse('2026-12-20T04:05:00Z') + s * 1000).toISOString();
+  const push = async (sourceApp, s, extra) => (await h.tx({
+    type: 'expense', amountCents: 3500, occurredAt: at(s), source: 'notification', sourceApp, status: 'pending', ...extra,
+  })).json;
+  const first = await push('com.tencent.mm', 0, { merchant: '' });
+  const second = await push('cmb.pb', 20, { merchant: '财付通-巷口面馆', categoryId: food });
+  assert.equal(second.kept.id, first.transaction.id);
+  assert.deepEqual([second.kept.merchant, second.kept.categoryId], ['财付通-巷口面馆', food], '银行那条知道是哪家店');
+
+  const confirm = (extra) => h.a.patch(`/transactions/${first.transaction.id}`, extra, h.auth);
+  const find = async () => (await h.a.get('/transactions/merchants', h.auth)).json.items.find((x) => x.label === '巷口面馆');
+  const db = new DatabaseSync(path.join(h.srv.dataDir, 'famledger.db'));
+  t.after(() => db.close());
+  db.exec('PRAGMA busy_timeout = 3000');
+  db.prepare("UPDATE transactions SET status = 'confirmed' WHERE id = ?").run(first.transaction.id);
+  assert.deepEqual([(await find()).categoryId, (await find()).stable], [food, false], '机器猜的一次，不能当真');
+  await confirm({ status: 'confirmed' });
+  assert.equal((await find()).stable, true);
+});
+
 test('金额：近几次一分不差才给（话费、订阅）；只有一次、对不上、币种不同都空着', () => {
   const amount = (...cents) => memory(cents.map((c, i) => tx(i + 1, { amount_cents: c }))).items[0].amountCents;
   assert.equal(amount(9900), null);

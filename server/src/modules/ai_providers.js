@@ -10,7 +10,7 @@
 //
 //   streamChat(provider, {system, messages, maxTokens, signal, timeoutMs, idleMs}, onDelta)
 //       → {text, usage:{input, output}, stopReason}      边收边喂 onDelta
-//   complete (provider, {system, messages, maxTokens, json})
+//   complete (provider, {system, messages, maxTokens, json, timeoutMs})
 //       → {text, usage, stopReason}                      test / classify 用
 //
 // provider = {kind, baseUrl, model, apiKey, extra}（apiKey 已解密；Ollama 可以是空；extra 是渠道的 extra 对象）。
@@ -473,7 +473,7 @@ async function complete(provider, opts) {
   let res;
   for (;;) {
     try {
-      res = await call(provider, bodyFor(provider, { ...payload, json }, false, altMax), { stream: false, signal: opts.signal });
+      res = await call(provider, bodyFor(provider, { ...payload, json }, false, altMax), { stream: false, signal: opts.signal, timeoutMs: opts.timeoutMs });
       break;
     } catch (e) {
       if (isOpenai && !triedAltMax && needsAltMaxTokens(e)) {

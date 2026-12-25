@@ -306,8 +306,8 @@ test('⑧ GET /settings 默认 currency:CNY；PATCH 深合并生效', async (t) 
       defaultFundId: null,
       defaultAccountId: null,
       autoConfirmThreshold: 0.75,
-      aiTrigger: 'off',
-      aiAutoConfirm: false,
+      aiTrigger: 'auto',
+      aiAutoConfirm: true,
       aiProviderId: null,
     },
     ui: { firstDayOfMonth: 1, displayCurrencies: ['CNY', 'USD'] },
@@ -318,7 +318,7 @@ test('⑧ GET /settings 默认 currency:CNY；PATCH 深合并生效', async (t) 
   assert.equal(p.status, 200, p.text);
   assert.equal(p.json.capture.autoConfirmThreshold, 0.8);
   // one-level deep merge: siblings inside `capture` survive
-  assert.equal(p.json.capture.aiTrigger, 'off');
+  assert.equal(p.json.capture.aiTrigger, 'auto');
   assert.equal(p.json.ui.firstDayOfMonth, 1);
   assert.equal(p.json.currency, 'CNY');
 
@@ -338,12 +338,12 @@ test('⑧ GET /settings 默认 currency:CNY；PATCH 深合并生效', async (t) 
 
   const aiPatch = await a.patch(
     '/settings',
-    { capture: { aiTrigger: 'auto', aiAutoConfirm: true, aiProviderId: 'prov-1' } },
+    { capture: { aiTrigger: 'manual', aiAutoConfirm: false, aiProviderId: 'prov-1' } },
     { token },
   );
   assert.equal(aiPatch.status, 200, aiPatch.text);
-  assert.equal(aiPatch.json.capture.aiTrigger, 'auto');
-  assert.equal(aiPatch.json.capture.aiAutoConfirm, true);
+  assert.equal(aiPatch.json.capture.aiTrigger, 'manual');
+  assert.equal(aiPatch.json.capture.aiAutoConfirm, false);
   assert.equal(aiPatch.json.capture.aiProviderId, 'prov-1');
 
   // aiProviderId 传 null = 清回默认渠道

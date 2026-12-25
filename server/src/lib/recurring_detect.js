@@ -25,7 +25,7 @@
 
 const { CONFIRMED } = require('./stats_sql');
 const { addDays, addPeriod } = require('./perks_schema');
-const { merchantOf } = require('./subscription_detect');
+const { merchantOf, shopOf } = require('./subscription_detect');
 
 const PERIODS = ['week', 'month', 'quarter', 'year'];
 /** 真账和到期日允许差几天。 */
@@ -76,14 +76,13 @@ const nextAfter = (rule, day) => firstOnOrAfter(rule.anchor_on, rule.period, add
 
 /**
  * 银行说钱付给了「支付宝」「财付通」：只说明是绑卡付的，没说是哪家店。CHANNEL 按账户类型认，看的是商户名、通知原文、
- * 哪个应用（哪份账单）说的；CHANNEL_NAME 是商户名里除了渠道什么都没有。
+ * 哪个应用（哪份账单）说的。
  */
 const CHANNEL = { alipay: /支付宝|alipay/i, wechat: /财付通|微信|tencent\.mm/i };
 /** 写明了用的是钱包里自己的钱。 */
 const OWN_MONEY = /零钱|余额/;
 /** 写着一张卡：「您尾号5678的」「建设银行(5678)」。 */
 const BANK_CARD = /尾号|卡号|[(（]\d{4}[)）]|银行|信用卡|储蓄卡/;
-const CHANNEL_NAME = /^(?:支付宝|财付通|微信|京东支付|云闪付|银联|美团支付|抖音支付|快捷支付|网上支付|alipay)(?:支付|付款|扣款|消费|转账|中国|网络技术|科技|有限公司)*$/;
 
 /** 这笔是不是用 `kind` 这种账户绑的卡付的：账上写的是支付宝、微信，银行（或者支付宝的账单）说钱是从卡里走的。 */
 const paidByCard = (kind, tx) => !!CHANNEL[kind]?.test(`${tx.merchant || ''} ${tx.raw_text || ''} ${tx.source_app || ''}`);
@@ -109,12 +108,6 @@ const viaWallet = (kind, tx) => (tx.type === 'expense' || REFUND.test(tx.raw_tex
 
 /** 名字看得出是在还贷的。 */
 const LOAN = /贷|月供|按揭|分期|还款|信用卡|花呗|借呗|白条/;
-
-/** 写的是哪家店（merchantOf 的结果）；没写、或者只写了付款渠道，就是 null。 */
-function shopOf(tx) {
-  const who = merchantOf(tx);
-  return who && !CHANNEL_NAME.test(who.key) ? who : null;
-}
 
 /** 「国家电网」和「国家电网上海市电力公司」是同一家；一个字的不算，太容易撞上。 */
 const related = (a, b) => a === b || (Math.min(a.length, b.length) >= 2 && (a.includes(b) || b.includes(a)));

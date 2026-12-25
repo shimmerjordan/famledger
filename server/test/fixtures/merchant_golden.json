@@ -3,102 +3,206 @@
     {
       "raw": "财付通-中国移动通信集团上海有限公司",
       "key": "中国移动通信集团上海有限公司",
-      "label": "中国移动通信集团上海有限公司"
+      "label": "中国移动通信集团上海有限公司",
+      "shop": true
     },
     {
       "raw": "支付宝 - 淘宝",
       "key": "淘宝",
-      "label": "淘宝"
+      "label": "淘宝",
+      "shop": true
     },
     {
       "raw": "微信支付（爱奇艺）",
       "key": "爱奇艺",
-      "label": "爱奇艺"
+      "label": "爱奇艺",
+      "shop": true
     },
     {
       "raw": "美团支付:支付宝-肯德基",
       "key": "肯德基",
-      "label": "肯德基"
+      "label": "肯德基",
+      "shop": true
     },
     {
       "raw": "云闪付·全家便利店",
       "key": "全家便利店",
-      "label": "全家便利店"
+      "label": "全家便利店",
+      "shop": true
     },
     {
       "raw": "微信读书",
       "key": "微信读书",
-      "label": "微信读书"
+      "label": "微信读书",
+      "shop": true
+    },
+    {
+      "raw": "支付宝",
+      "key": "支付宝",
+      "label": "支付宝",
+      "shop": false
+    },
+    {
+      "raw": "支付宝(中国)网络技术有限公司",
+      "key": "中国网络技术有限公司",
+      "label": "中国)网络技术有限公司",
+      "shop": false
+    },
+    {
+      "raw": "财付通支付科技有限公司",
+      "key": "财付通支付科技有限公司",
+      "label": "财付通支付科技有限公司",
+      "shop": false
+    },
+    {
+      "raw": "快捷支付",
+      "key": "快捷支付",
+      "label": "快捷支付",
+      "shop": false
+    },
+    {
+      "raw": "微信转账",
+      "key": "微信转账",
+      "label": "微信转账",
+      "shop": false
+    },
+    {
+      "raw": "交易提醒",
+      "key": "交易提醒",
+      "label": "交易提醒",
+      "shop": false
+    },
+    {
+      "raw": "微信支付凭证",
+      "key": "微信支付凭证",
+      "label": "微信支付凭证",
+      "shop": false
+    },
+    {
+      "raw": "账户变动通知",
+      "key": "账户变动通知",
+      "label": "账户变动通知",
+      "shop": false
+    },
+    {
+      "raw": "收款助手",
+      "key": "收款助手",
+      "label": "收款助手",
+      "shop": false
+    },
+    {
+      "raw": "京东",
+      "key": "京东",
+      "label": "京东",
+      "shop": true
+    },
+    {
+      "raw": "美团",
+      "key": "美团",
+      "label": "美团",
+      "shop": true
+    },
+    {
+      "raw": "抖音生活服务",
+      "key": "抖音生活服务",
+      "label": "抖音生活服务",
+      "shop": true
+    },
+    {
+      "raw": "中国移动服务中心",
+      "key": "中国移动服务中心",
+      "label": "中国移动服务中心",
+      "shop": true
+    },
+    {
+      "raw": "微信读书会员",
+      "key": "微信读书会员",
+      "label": "微信读书会员",
+      "shop": true
     },
     {
       "raw": "招商银行 房贷 20261205",
       "key": "招商银行房贷",
-      "label": "招商银行 房贷"
+      "label": "招商银行 房贷",
+      "shop": true
     },
     {
       "raw": "爱奇艺 202609051234567",
       "key": "爱奇艺",
-      "label": "爱奇艺"
+      "label": "爱奇艺",
+      "shop": true
     },
     {
       "raw": "7-Eleven 便利店",
       "key": "7eleven便利店",
-      "label": "7-Eleven 便利店"
+      "label": "7-Eleven 便利店",
+      "shop": true
     },
     {
       "raw": "ＡＰＰＬＥ．ＣＯＭ／ＢＩＬＬ",
       "key": "applecombill",
-      "label": "APPLE.COM/BILL"
+      "label": "APPLE.COM/BILL",
+      "shop": true
     },
     {
       "raw": "McDonald's",
       "key": "mcdonalds",
-      "label": "McDonald's"
+      "label": "McDonald's",
+      "shop": true
     },
     {
       "raw": "腾讯视频）",
       "key": "腾讯视频",
-      "label": "腾讯视频"
+      "label": "腾讯视频",
+      "shop": true
     },
     {
       "raw": "「（爱奇艺）」",
       "key": "爱奇艺",
-      "label": "爱奇艺"
+      "label": "爱奇艺",
+      "shop": true
     },
     {
       "raw": "  盒马鲜生　　(浦东店)  ",
       "key": "盒马鲜生浦东店",
-      "label": "盒马鲜生 (浦东店)"
+      "label": "盒马鲜生 (浦东店)",
+      "shop": true
     },
     {
       "raw": "Costco开市客（闵行）",
       "key": "costco开市客闵行",
-      "label": "Costco开市客(闵行)"
+      "label": "Costco开市客(闵行)",
+      "shop": true
     },
     {
       "raw": "",
       "key": null,
-      "label": null
+      "label": null,
+      "shop": false
     },
     {
       "raw": "   ",
       "key": null,
-      "label": null
+      "label": null,
+      "shop": false
     },
     {
       "raw": "。。。",
       "key": null,
-      "label": null
+      "label": null,
+      "shop": false
     },
     {
       "raw": "12345678",
       "key": null,
-      "label": null
+      "label": null,
+      "shop": false
     },
     {
       "raw": "上海市浦东新区世纪大道一百号环球金融中心地下二层美食广场某某餐饮管理有限公司第三分店外卖窗口甲",
       "key": "上海市浦东新区世纪大道一百号环球金融中心地下二层美食广场某某餐饮管理有限公司第三",
-      "label": "上海市浦东新区世纪大道一百号环球金融中心地下二层美食广场某某餐饮管理有限公司第三"
+      "label": "上海市浦东新区世纪大道一百号环球金融中心地下二层美食广场某某餐饮管理有限公司第三",
+      "shop": true
     }
   ]
 }

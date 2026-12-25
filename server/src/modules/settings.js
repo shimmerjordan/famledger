@@ -5,7 +5,7 @@
 // the backup manifest all read them without parsing the blob.
 //
 // PATCH merges one level deep: a nested object is merged key-by-key, anything
-// else replaces. That is what the client needs (`{capture:{aiTrigger:'auto'}}`
+// else replaces. That is what the client needs (`{capture:{aiTrigger:'off'}}`
 // must not wipe `defaultFundId`) and nothing here is deeper than two levels.
 //
 // `currentSettings(db)` is exported so stats.js can read `assets` (whether the
@@ -21,8 +21,9 @@ const DEFAULTS = {
     defaultFundId: null,
     defaultAccountId: null,
     autoConfirmThreshold: 0.75,
-    aiTrigger: 'off',
-    aiAutoConfirm: false,
+    // 花在了什么上，规则和习惯都说不准的交给 AI；没有 AI 渠道就靠手机自己认。以前默认关，见 sql/017_ai_by_default.sql。
+    aiTrigger: 'auto',
+    aiAutoConfirm: true,
     aiProviderId: null,
   },
   ui: {

@@ -436,11 +436,12 @@ module.exports = (ctx) => {
    * 正要新建的这笔（cols：校验过的列，就地改）是不是自动记过的某一期：是就把自动那笔软删，在它上面定好的东西带过来，
    * 返回那一行；不是回 null。
    *   · 通知 / 分享抓来的：名字、类别、板块、成员都是猜的，自动那笔有的就按它的来，直接算确认；
-   *   · 手记、导入的：请求里写了的不动，没写的才补（看请求体，不看 cols —— 默认板块、当前成员已经被填进 cols 了）。
+   *   · 手记、导入的，还有通知里没写金额、人补上了的（`typed`）：请求里写了的不动，没写的才补（看请求体，不看 cols ——
+   *     默认板块、当前成员已经被填进 cols 了）。
    * 一份工资分给几个板块的，留着分好的那几笔，来的这整笔由 splitTwin 标成重复。
    * @param {{guessed?: string | null, byName?: boolean}} opts guessed = cols 哪一边的账户是猜的：当没写，用自动那笔的；byName 见 matchAuto
    */
-  function claim(cols, body, { guessed: vague = null, byName = false } = {}) {
+  function claim(cols, body, { guessed: vague = null, byName = false, typed = false } = {}) {
     if (cols.source === 'recurring') return null;
     const day = dayOf(cols);
     const autos = waiting(
@@ -452,7 +453,7 @@ module.exports = (ctx) => {
     if (!auto) return null;
     auto.learned = nameToLearn(auto.fresh, cols);
 
-    const guessed = cols.source === 'notification' || cols.source === 'share';
+    const guessed = !typed && (cols.source === 'notification' || cols.source === 'share');
     const keep = (name, col, sure = !guessed) => {
       if (v.isMissing(body[name]) || body[name] === '' || (!sure && auto[col])) cols[col] = auto[col];
     };

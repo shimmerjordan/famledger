@@ -676,9 +676,13 @@ test('restore 把数据带回备份时刻，且令牌仍然可用', async (t) =>
   assert.equal(after.status, 201, after.text);
   assert.equal((await a.get('/members', { token })).json.items.length, 3);
 
+  const epoch = async () => (await a.get('/changes', { token })).json.epoch;
+  const was = await epoch();
+  assert.ok(was, '每个库都有个编号');
   const back = await a.post('/backup/restore', { name: run.json.name }, { token });
   assert.equal(back.status, 200, back.text);
   assert.equal(back.json.ok, true);
+  assert.notEqual(await epoch(), was, '换了库就换编号：家里别的手机才知道手上的进度不作数了，要从头再来');
   assert.equal(back.json.restoredFrom, run.json.name);
   assert.match(back.json.preRestoreCopy, /^pre-restore-\d{8}-\d{6}\.db$/);
   assert.ok(fs.existsSync(path.join(srv.dataDir, back.json.preRestoreCopy)), '恢复前必须留下本地副本');

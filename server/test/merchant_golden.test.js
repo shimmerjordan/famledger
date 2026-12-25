@@ -8,14 +8,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { merchantOf } = require('../src/lib/subscription_detect');
+const { merchantOf, shopOf } = require('../src/lib/subscription_detect');
 const golden = require('./fixtures/merchant_golden.json');
 
 test('商户名归一化和黄金样本逐条一致', () => {
   assert.ok(golden.cases.length >= 20, `至少 20 条，实得 ${golden.cases.length}`);
-  for (const { raw, key, label } of golden.cases) {
+  for (const { raw, key, label, shop } of golden.cases) {
     const m = merchantOf({ merchant: raw });
-    assert.deepEqual({ key: m?.key ?? null, label: m?.label ?? null }, { key, label }, JSON.stringify(raw));
+    assert.deepEqual({ key: m?.key ?? null, label: m?.label ?? null, shop: !!shopOf({ merchant: raw }) }, { key, label, shop }, JSON.stringify(raw));
   }
 });
 

@@ -118,6 +118,20 @@ function optDay(v, field, opts) {
   return isMissing(v) || v === '' ? null : day(v, field, opts);
 }
 
+/** `YYYY-MM-DDTHH:MM:SS[.mmm](Z|±HH:MM)` —— 偏移必须写出来，否则「哪一天」没有答案。 */
+const ISO_OFFSET_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * 校验一个带偏移的 ISO 时刻，**原样返回**（不转 UTC）：客户端的本地日期才是
+ * 用户心里的「那天」，换算成 UTC 会让 01:00 的早餐掉到前一天的账上。
+ */
+function isoInstant(v, field) {
+  if (typeof v !== 'string' || !ISO_OFFSET_RE.test(v) || Number.isNaN(Date.parse(v))) {
+    bad(field, `${field} 必须是带时区偏移的 ISO-8601 时间，如 2026-09-05T01:00:00+08:00`);
+  }
+  return v;
+}
+
 /** An ISO-8601 instant, normalised to UTC with milliseconds. */
 function isoTime(v, field) {
   if (typeof v !== 'string') bad(field, `${field} 必须是 ISO-8601 时间字符串`);
@@ -143,5 +157,5 @@ function body(v) {
 }
 
 module.exports = {
-  bad, isObject, isMissing, str, optStr, int, optInt, num, bool, enumOf, color, emoji, month, currency, day, optDay, localDay, isoTime, list, body,
+  bad, isObject, isMissing, str, optStr, int, optInt, num, bool, enumOf, color, emoji, month, currency, day, optDay, localDay, isoInstant, isoTime, list, body,
 };

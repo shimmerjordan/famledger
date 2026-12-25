@@ -567,7 +567,7 @@ test('上游只认 max_completion_tokens（gpt-5/o 系列）→ 换字段重试�
   const tries = up.requests.slice(before);
   assert.equal(tries.length, 2, `classify 应该只多花一次往返，实际 ${tries.length}`);
   assert.equal(tries[0].body.max_completion_tokens, undefined);
-  assert.equal(tries[1].body.max_completion_tokens, 300);
+  assert.equal(tries[1].body.max_completion_tokens, 1000);
   assert.deepEqual(tries[1].body.response_format, { type: 'json_object' }, 'JSON 模式不该被这次退让顺手丢掉');
 
   // ③ 上游正常时不该有任何多余往返

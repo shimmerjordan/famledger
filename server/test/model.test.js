@@ -198,9 +198,10 @@ test('② learn 同时喂 category 与 fund，两个模型各自 +1', async (t) 
 
   // extras 按约定顺序进了 counts
   const counts = json.fund.classes[fundA].counts;
-  for (const e of ['m:物业', 'dir:expense', 'ch:alipay', 'amt:b4', 'h:9', 'wd:3', 'mem:mem-1']) {
+  for (const e of ['m:物业', 'dir:expense', 'amt:b4', 'h:9', 'wd:3', 'mem:mem-1']) {
     assert.equal(counts[e], 1, `缺少特征 ${e}`);
   }
+  assert.ok(!Object.keys(counts).some((k) => k.startsWith('ch:')), '用什么付的不是归类的依据：老版本 App 带着 channel 也不学');
   assert.ok(counts['物业'] >= 1);
 });
 

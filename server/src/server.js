@@ -131,7 +131,8 @@ const server = http.createServer(async (req, res) => {
     }
     sendError(res, 404, 'not_found', '资源不存在');
   } catch (e) {
-    log.error('http', `${req.method} ${req.url} → ${e.stack || e}`);
+    // 收通知的地址里带着令牌（modules/inbox.js），别写进日志。
+    log.error('http', `${req.method} ${req.url.replace(/(\/inbox\/)[^/?]+/, '$1***')} → ${e.stack || e}`);
     if (res.headersSent) res.destroy();
     else sendJson(res, 500, { error: { code: 'internal', message: '服务器内部错误' } });
   }

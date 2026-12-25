@@ -83,7 +83,6 @@ const FORMATS = [
   {
     source: 'alipay',
     label: '支付宝账单',
-    channel: 'alipay',
     accountKind: 'alipay',
     categoryMap: ALIPAY_CATEGORY,
     keys: ['交易时间', '收/支', '交易状态'],
@@ -102,7 +101,6 @@ const FORMATS = [
   {
     source: 'wechat',
     label: '微信账单',
-    channel: 'wechat',
     accountKind: 'wechat',
     keys: ['交易时间', '收/支', '当前状态'],
     cols: {
@@ -396,7 +394,6 @@ module.exports = (ctx) => {
       const tokens = wantCategory || wantFund ? nb.tokenize(item.merchant || item.note, nb.extrasFor({
         merchant: item.merchant,
         direction: item.type,
-        channel: format.channel,
         amountCents: item.amountCents,
         hour: p.when.hour,
         weekday: p.when.weekday,

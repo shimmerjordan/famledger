@@ -53,4 +53,4 @@ function matchRules(rules, inputs) {
   return hits;
 }
 
-module.exports = { REGEX_TIMEOUT_MS, matchRules };
+module.exports = { REGEX_TIMEOUT_MS, matchRules, regexHits };

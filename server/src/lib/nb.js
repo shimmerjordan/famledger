@@ -26,10 +26,14 @@
 //      leave behind (combining marks, variation selectors, ZWJ,控制字符),
 //      which would otherwise become tokens of their own.
 // extrasFor(fields) emits a feature ONLY when the field is present and
-//   non-empty: `m:`/`dir:`/`ch:`/`mem:` are skipped for null/undefined/'' (an
-//   empty string is not a category of its own), while `amt:`/`h:`/`wd:` are
-//   emitted whenever the field is not null/undefined — 0 is a real bucket, a
-//   real hour and a real weekday.
+//   non-empty: `m:`/`dir:`/`mem:` are skipped for null/undefined/'' (an empty
+//   string is not a category of its own), while `amt:`/`h:`/`wd:` are emitted
+//   whenever the field is not null/undefined — 0 is a real bucket, a real hour
+//   and a real weekday. Which wallet or bank paid is deliberately NOT a feature:
+//   it says how the money left, never what it was spent on, and one corrected
+//   Alipay payment used to drag every later Alipay payment into its category.
+//   (Older clients still send `channel`, older models still count `ch:` tokens;
+//   both are inert.)
 // tokenize(text, extras):
 //   every code point of the normalised string as a 1-gram, in order, then every
 //   adjacent code-point pair as a 2-gram, in order, then `extras` verbatim
@@ -103,15 +107,14 @@ function amountBucket(cents) {
 /**
  * The non-text features of one sample, in the fixed order the Dart pipeline
  * also emits. Absent fields contribute nothing.
- * @param {{merchant?:string, direction?:string, channel?:string,
- *          amountCents?:number, hour?:number, weekday?:number, memberId?:string}} f
+ * @param {{merchant?:string, direction?:string, amountCents?:number,
+ *          hour?:number, weekday?:number, memberId?:string}} f
  * @returns {string[]}
  */
 function extrasFor(f = {}) {
   const out = [];
   if (f.merchant) out.push(`m:${f.merchant}`);
   if (f.direction) out.push(`dir:${f.direction}`);
-  if (f.channel) out.push(`ch:${f.channel}`);
   if (f.amountCents !== undefined && f.amountCents !== null) out.push(`amt:b${amountBucket(f.amountCents)}`);
   if (f.hour !== undefined && f.hour !== null) out.push(`h:${f.hour}`);
   if (f.weekday !== undefined && f.weekday !== null) out.push(`wd:${f.weekday}`);

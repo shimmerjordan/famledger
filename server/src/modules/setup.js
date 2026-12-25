@@ -92,6 +92,7 @@ module.exports = (ctx) => {
       );
       db.setMeta('household_name', householdName);
       db.setMeta('currency', currency);
+      db.setMeta('epoch', crypto.randomUUID()); // 见 changes.js
       seedDefaults(db, { adminId: id });
       db.run('INSERT INTO activity(member_id, action, entity, entity_id, at) VALUES(?, ?, ?, ?, ?)',
         id, 'setup', 'household', id, now);

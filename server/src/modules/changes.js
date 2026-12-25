@@ -6,6 +6,9 @@
 //
 // `limit` 是跨表总数，不是每表；`next` 是本页返回的最大 seq。由于每写一行都取
 // 一个新的 seq（没有两行共用一个），按 `since = next` 接着问不会漏行。
+//
+// `epoch` 是这个库的编号，从备份恢复、重新建库就换一个。seq 会跟着倒回去，客户端拿着旧库的
+// 进度接着问会漏掉一截，看到编号变了要自己从 0 再来。
 
 const { sendJson } = require('../lib/router');
 const { rowToJson } = require('../lib/db');
@@ -62,7 +65,7 @@ module.exports = (ctx) => {
       if (item.seq > next) next = item.seq;
     }
 
-    sendJson(res, 200, { since, next, more, ...buckets });
+    sendJson(res, 200, { since, next, more, epoch: db.meta('epoch', ''), ...buckets });
   }
 
   return {

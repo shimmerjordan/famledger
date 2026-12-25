@@ -107,4 +107,9 @@ const eitherWay = (name, one, two, want) => [
   [`${name}（倒过来）`, async (h) => { await two(h); await one(h); }, want],
 ];
 
-module.exports = { TODAY, DAY, TRANSFER, at, home, cases, eitherWay };
+const permute = (xs) => (xs.length < 2 ? [xs] : xs.flatMap((x, i) => permute(xs.toSpliced(i, 1)).map((rest) => [x, ...rest])));
+/** 好几件事，怎么排都一样：每种先后各是一种情形。steps = {名字: 做什么}。 */
+const anyOrder = (name, steps, want) => permute(Object.keys(steps))
+  .map((order) => [`${name}（${order.join(' → ')}）`, async (h) => { for (const k of order) await steps[k](h); }, want]);
+
+module.exports = { TODAY, DAY, TRANSFER, at, home, cases, eitherWay, anyOrder, permute };

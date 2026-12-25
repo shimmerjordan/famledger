@@ -7,6 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { household } = require('./fixtures');
+const { permute } = require('./scenes');
 const { addDays } = require('../src/lib/perks_schema');
 
 const TODAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
@@ -18,12 +19,17 @@ const MONTHS = [...new Set([DAY, TODAY].map((d) => d.slice(0, 7)))];
 const ALIPAY = 'com.eg.android.AlipayGphone';
 const WECHAT = 'com.tencent.mm';
 const BANK = 'com.android.mms';
+const BANK_APP = 'cmb.pb';
 
 /** 这笔钱进账本的每一条路。`m` 是这一种顺序自己的那套：amount、no（序号）、bank / ali / wx / card / invest（账户 id）、post、preview。 */
 const PATHS = {
   支付宝通知: (m) => m.caught({ accountId: m.ali, accountGuessed: true, merchant: '老王家电', sourceApp: ALIPAY }),
   微信通知: (m) => m.caught({ accountId: m.wx, accountGuessed: true, merchant: '老王家电', sourceApp: WECHAT }),
   银行通知: (m) => m.caught({ accountId: m.bank, merchant: '支付宝-老王家电', occurredAt: at('12:05:20'), sourceApp: BANK }),
+  银行App: (m) => m.caught({ accountId: m.bank, occurredAt: at('12:05:40'), sourceApp: BANK_APP, rawText: `您账户支出${m.amount / 100}元` }),
+  // 没写几点，过了十几分钟才到。
+  迟到的短信: (m) => m.caught({ accountId: m.bank, occurredAt: at('12:19:10'), sourceApp: BANK, rawText: `您尾号${m.tail}的账户支出${m.amount / 100}元` }),
+  微信没写金额: (m) => m.caught({ amountCents: 0, status: 'pending', accountId: m.wx, accountGuessed: true, sourceApp: WECHAT, rawText: '微信支付 微信支付凭证' }),
   转出通知: (m) => m.caught({ accountId: m.bank, note: '疑似转账，请确认类型', status: 'pending', sourceApp: BANK }),
   到账通知: (m) => m.caught({ type: 'income', accountId: m.card, occurredAt: at('12:05:40'), sourceApp: BANK }),
   卖货到账: (m) => m.caught({ type: 'income', accountId: m.bank, merchant: '闲鱼', sourceApp: BANK }),
@@ -59,6 +65,8 @@ const PATHS = {
 const SCENES = [
   ['绑卡付款，登记成物品，月底又导账单', ['支付宝通知', '银行通知', '登记物品', '导账单'], { spent: 1, bank: -1 }],
   ['绑卡付款，自己又手记了一遍', ['支付宝通知', '银行通知', '手记'], { spent: 1, bank: -1 }],
+  ['微信付款，银行 App 推一条，短信过一会儿才到', ['微信通知', '银行App', '迟到的短信'], { spent: 1, bank: -1 }],
+  ['微信只说付了、没说多少，银行 App 说了数目', ['微信没写金额', '银行App', '迟到的短信'], { spent: 1, bank: -1 }],
   ['微信付的年卡', ['微信通知', '登记会员'], { spent: 1, wx: -1 }],
   ['随礼发的红包', ['微信通知', '登记随礼'], { spent: 1, wx: -1 }],
   ['还信用卡', ['转出通知', '到账通知', '手记转账'], { bank: -1, card: 1 }],
@@ -67,8 +75,6 @@ const SCENES = [
   ['房贷：设了周期账单，又在债务里记还款', ['周期账单', '债务还款', '银行通知'], { bank: -1 }],
   ['卖旧物', ['卖货到账', '卖掉旧物'], { earned: 1, bank: 1 }],
 ];
-
-const permute = (xs) => (xs.length < 2 ? [xs] : xs.flatMap((x, i) => permute(xs.toSpliced(i, 1)).map((rest) => [x, ...rest])));
 
 for (const [scene, paths, want] of SCENES) {
   test(`${scene}：${paths.join('、')}，谁先谁后都只算一次`, async (t) => {

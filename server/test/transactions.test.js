@@ -361,6 +361,29 @@ test('支出、收入的类别是两套：挂错边的当没填，不报错', as
   assert.deepEqual([await now(lunch), await now(pay)], [other, salary], '混着收支批量改：只改对得上的那几笔');
 });
 
+test('通知记的：类别、账户、板块刚被家人删掉也收下，等人看一眼', async (t) => {
+  const { a, auth, fund, categories } = await household(t);
+  const pet = (await a.post('/funds', { name: '宠物', kind: 'custom' }, auth)).json.fund;
+  const card = (await a.post('/accounts', { name: '旧卡', kind: 'bank' }, auth)).json.account;
+  const cat = (await a.post('/categories', { name: '猫粮', kind: 'expense' }, auth)).json.category;
+  for (const path of [`/funds/${pet.id}`, `/accounts/${card.id}`, `/categories/${cat.id}`]) assert.equal((await a.del(path, auth)).status, 200, path);
+  const body = { type: 'expense', amountCents: 4200, merchant: '宠物店', status: 'confirmed', confidence: 0.9 };
+
+  // 手机的名单几分钟同步一次，断网时更久：付了的钱不能因为这个不收。
+  const gone = await a.post('/transactions', { ...body, clientId: 'c1', source: 'notification', fundId: pet.id, accountId: card.id, categoryId: cat.id }, auth);
+  assert.equal(gone.status, 201, gone.text);
+  const { fundId, accountId, categoryId, status } = gone.json.transaction;
+  assert.deepEqual({ fundId, accountId, categoryId, status }, { fundId: fund.id, accountId: null, categoryId: null, status: 'pending' });
+
+  const food = categories.find((c) => c.name === '餐饮').id;
+  const fine = await a.post('/transactions', { ...body, amountCents: 4300, clientId: 'c2', source: 'notification', fundId: fund.id, categoryId: food }, auth);
+  assert.equal(fine.json.transaction.status, 'confirmed', '都还在的，照常直接入账');
+
+  const typed = await a.post('/transactions', { ...body, amountCents: 4400, clientId: 'c3', categoryId: cat.id }, auth);
+  assert.equal(typed.status, 400, '手动记的当场告诉人，好重选');
+  assert.equal((await a.patch(`/transactions/${gone.json.transaction.id}`, { categoryId: cat.id }, auth)).status, 400, '改的时候也是');
+});
+
 test('POST /:id/confirm 把 pending 变 confirmed；/void 置 void', async (t) => {
   const { a, auth, fund } = await household(t);
   const tx = (await a.post('/transactions', {
@@ -468,6 +491,17 @@ test('查重：notification 两分钟内同金额第二笔 → duplicate；manua
   }, auth);
   assert.equal(third.json.duplicate, true);
   assert.equal(third.json.transaction.duplicateOfId, manual.json.transaction.id, '指向还活着的最早那笔');
+});
+
+test('查重：手机没等到回应、用同一个 clientId 再发一次，照样说得出它是哪一笔的重复', async (t) => {
+  const { a, auth, fund } = await household(t);
+  const body = { type: 'expense', amountCents: 3900, fundId: fund.id, occurredAt: '2026-09-10T12:00:00+08:00', source: 'notification' };
+  const first = (await a.post('/transactions', { ...body, merchant: '瑞幸' }, auth)).json.transaction;
+  const bank = { ...body, occurredAt: '2026-09-10T12:00:20+08:00', sourceApp: 'com.android.mms', clientId: 'cap-2' };
+  await a.post('/transactions', bank, auth);
+  const again = await a.post('/transactions', bank, auth);
+  assert.equal(again.status, 200, again.text);
+  assert.deepEqual([again.json.duplicate, again.json.sameAs, again.json.kept.id], [true, { id: first.id, name: '瑞幸' }, first.id]);
 });
 
 test('流水接口都要登录', async (t) => {

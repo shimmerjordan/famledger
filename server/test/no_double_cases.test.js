@@ -6,7 +6,7 @@
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { TODAY, DAY, TRANSFER, home, cases, eitherWay } = require('./scenes');
+const { TODAY, DAY, TRANSFER, home, cases, eitherWay, anyOrder } = require('./scenes');
 const { addDays, addPeriod } = require('../src/lib/perks_schema');
 
 cases('一次付款，几家各说一遍：算一笔', [
@@ -19,6 +19,310 @@ cases('一次付款，几家各说一遍：算一笔', [
   ...eitherWay('妈妈的支付宝绑着我的卡，两个人的手机都响', (h) => h.支付宝(35, '面馆', { who: '妈妈' }), (h) => h.短信(35, '支付宝-面馆', { time: '12:05:20' }), '花 35，招行 -35'),
   ...eitherWay('亲情卡：妈妈付，我也收到一条', (h) => h.支付宝(35, '面馆', { who: '妈妈' }), (h) => h.支付宝(35, '亲情卡-面馆', { time: '12:05:20' }), '花 35，支付宝 -35'),
   ...eitherWay('银行短信只写了日子，第二天手机开了才收到', (h) => h.支付宝(35, '面馆', { time: '08:01:12' }), (h) => h.短信(35, '', { time: '12:00' }), '花 35，招行 -35'),
+]);
+
+/** 银行说的原话。`left` = 余额。没写几点的，存的是到手机的那一刻。 */
+const spent = (yuan, { left, clock, via = '' } = {}) => ({
+  rawText: `您尾号1234的账户${clock ? `${clock}` : ''}${via}支出${yuan}.00元${left ? `，余额${left}.00元` : ''}`,
+});
+
+cases('微信、银行 App、短信各说一遍，有快有慢：算一笔', [
+  ...anyOrder('三条前后脚', {
+    微信: (h) => h.微信(35, '面馆'), 银行App: (h) => h.招行(35, '财付通-面馆', { time: '12:05:20' }), 短信: (h) => h.短信(35, '', { time: '12:05:40', ...spent(35) }),
+  }, '花 35，招行 -35'),
+  ...anyOrder('短信过了七分钟才到，又没写几点', {
+    微信: (h) => h.微信(35, ''), 银行App: (h) => h.招行(35, '', { time: '12:05:20', ...spent(35) }), 短信: (h) => h.短信(35, '', { time: '12:12', ...spent(35) }),
+  }, '花 35，招行 -35'),
+  ...eitherWay('过了二十分钟，银行写着走的是财付通', (h) => h.微信(35, '面馆'), (h) => h.短信(35, '', { time: '12:25', ...spent(35, { via: '财付通' }) }), '花 35，招行 -35'),
+  ...eitherWay('过了二十分钟，数目不小', (h) => h.微信(350, '面馆'), (h) => h.短信(350, '', { time: '12:25', ...spent(350) }), '花 350，招行 -350'),
+  ...eitherWay('银行写着几点付的，钱包那条手机联网了才到', (h) => h.短信(35, '', spent(35, { clock: '12:05' })), (h) => h.微信(35, '面馆', { time: '12:13' }), '花 35，招行 -35'),
+]);
+
+cases('隔了一会儿又付了一次，碰巧一样：算两笔', [
+  ...anyOrder('同一家店买了两次，前后两分钟：银行两条的余额不一样', {
+    微信一: (h) => h.微信(35, '面馆'), 短信一: (h) => h.短信(35, '', { time: '12:05:10', ...spent(35, { left: 965 }) }),
+    微信二: (h) => h.微信(35, '面馆', { time: '12:07' }), 短信二: (h) => h.短信(35, '', { time: '12:07:10', ...spent(35, { left: 930 }) }),
+  }, '花 70，招行 -70'),
+  ['十分钟里买了两次，短信都晚到、都没写几点：各归各的', async (h) => {
+    await h.微信(35, '面馆');
+    await h.微信(35, '面馆', { time: '12:10' });
+    await h.短信(35, '', { time: '12:12', ...spent(35) });
+    await h.短信(35, '', { time: '12:14', ...spent(35) });
+  }, '花 70，招行 -70'],
+  ...eitherWay('两家店各付了一次，短信晚到了几分钟：照店名对，不照谁近', async (h) => {
+    await h.微信(35, '面馆');
+    await h.微信(35, '便利店', { time: '12:07' });
+  }, async (h) => {
+    await h.短信(35, '财付通-面馆', { time: '12:09', ...spent(35) });
+    await h.短信(35, '财付通-便利店', { time: '12:09:30', ...spent(35) });
+  }, '花 70，招行 -70'),
+  ['银行写着 12:12 付的，微信 12:05 就到了：不会是它', async (h) => {
+    await h.微信(35, '面馆');
+    await h.短信(35, '', { time: '12:12', ...spent(35, { clock: '12:12' }) });
+  }, '花 70，招行 -35，微信 -35'],
+  ['晚到的那条写着另一家店', async (h) => { await h.微信(35, '面馆'); await h.短信(35, '财付通-便利店', { time: '12:12' }); }, '花 70，招行 -35，微信 -35'],
+  ['早上微信坐地铁，二十分钟后刷卡买早饭', async (h) => {
+    await h.微信(4, '', { time: '08:01' });
+    await h.短信(4, '', { time: '08:21', ...spent(4) });
+  }, '花 8，招行 -4，微信 -4'],
+  ['支付宝坐地铁，八分钟后云闪付又坐一次：两个钱包', async (h) => {
+    await h.支付宝(4, '', { time: '08:01' });
+    await h.招行(4, '', { time: '08:09', sourceApp: 'com.unionpay' });
+  }, '花 8，招行 -4，支付宝 -4'],
+]);
+
+/** 手机认得两条是不同的通知：同一个应用又弹了一条，不是前面那条。 */
+const mine = (id, extra = {}) => ({ clientId: id, ...extra });
+cases('同一台手机上，同一个应用弹了两条不同的通知：两次付款', [
+  ['三分钟里连付三次，短信隔了几分钟才陆续到、什么都没写：先到的归最早那笔，一条也不剩', async (h) => {
+    const ids = [];
+    const say = async (who, time, extra) => {
+      const others = ids.filter((id) => id.startsWith(who));
+      ids.push(`${who}${ids.length}`);
+      await h[who](15, '', mine(ids.at(-1), { time, apartFrom: others, ...extra }));
+    };
+    for (const time of ['12:05', '12:07:10', '12:07:40']) await say('微信', time);
+    for (const time of ['12:11', '12:14:40', '12:15:30']) await say('短信', time, spent(15));
+  }, '花 45，招行 -45'],
+  ['给两个人买票，两分钟里各付 2 块', async (h) => {
+    await h.微信(2, '地铁', mine('a1'));
+    await h.微信(2, '地铁', mine('a2', { time: '12:06', apartFrom: ['a1'] }));
+  }, '花 4，微信 -4'],
+  ...anyOrder('银行也各推了一条', {
+    微信一: (h) => h.微信(2, '地铁', mine('a1')), 微信二: (h) => h.微信(2, '地铁', mine('a2', { time: '12:06', apartFrom: ['a1'] })),
+    短信一: (h) => h.短信(2, '', mine('b1', { time: '12:05:10' })), 短信二: (h) => h.短信(2, '', mine('b2', { time: '12:06:10', apartFrom: ['b1'] })),
+  }, '花 4，招行 -4').filter(([name]) => name.indexOf('微信一') < name.indexOf('微信二') && name.indexOf('短信一') < name.indexOf('短信二')),
+  ['没这么说的，照旧当成一笔：两台手机登着同一个微信', async (h) => {
+    await h.微信(2, '地铁', mine('a1'));
+    await h.微信(2, '地铁', mine('z1', { time: '12:05:03' }));
+  }, '花 2，微信 -2'],
+]);
+
+/** 微信只说付了、没说多少。 */
+const untold = (extra) => (h) => h.微信(0, '', { rawText: '微信支付 微信支付凭证', ...extra });
+cases('通知里没写金额：先记下，等银行那条说、等人补，补上才算数', [
+  ...anyOrder('银行 App、短信都说了数目', {
+    微信: untold(), 银行App: (h) => h.招行(35, '财付通-面馆', { time: '12:05:20' }), 短信: (h) => h.短信(35, '', { time: '12:05:40', ...spent(35) }),
+  }, '花 35，招行 -35'),
+  ...eitherWay('银行晚到，写着走的是财付通', untold(), (h) => h.短信(35, '', { time: '12:12', ...spent(35, { via: '财付通' }) }), '花 35，招行 -35'),
+  ...eitherWay('同一刻，银行说的是支付宝那笔：不是它', untold(), (h) => h.短信(35, '支付宝-面馆', { time: '12:05:20' }), '花 35，待确认 1，招行 -35'),
+  ...eitherWay('晚到的那条没说走哪个钱包：说不准，留着问', untold(), (h) => h.短信(35, '', { time: '12:12', ...spent(35) }), '花 35，待确认 1，招行 -35'),
+  ['微信折叠的那条和单独的那条，都没写', async (h) => { await untold()(h); await untold({ time: '12:05:05', rawText: '微信 [2条]微信支付: 微信支付凭证' })(h); }, '待确认 1'],
+  ['微信自己随后又推了一条写了数目的', async (h) => { await untold()(h); await h.微信(35, '面馆', { time: '12:05:05' }); }, '花 35，微信 -35'],
+  ...eitherWay('三分钟里付了两次，微信都没写数目，银行都说了', async (h) => {
+    await untold()(h);
+    await h.短信(16, '', { time: '12:05:10', ...spent(16) });
+  }, async (h) => {
+    await untold({ time: '12:07' })(h);
+    await h.短信(25, '', { time: '12:07:10', ...spent(25) });
+  }, '花 41，招行 -41'),
+  ['微信把两次付款都折叠了：单独的那条没写，折叠的那条写了', async (h) => {
+    await untold(mine('a1'))(h);
+    await h.微信(16, '', mine('s1', { time: '12:05:01' }));
+    await untold(mine('a2', { time: '12:06', rawText: '微信 [2条]微信支付: 微信支付凭证', apartFrom: ['a1'] }))(h);
+    await h.微信(25, '', mine('s2', { time: '12:06:01' }));
+  }, '花 41，微信 -41'],
+  ['…… 折叠的那条先到', async (h) => {
+    await h.微信(16, '', mine('s1'));
+    await untold(mine('a1', { time: '12:05:01' }))(h);
+    await h.微信(25, '', mine('s2', { time: '12:06' }));
+    await untold(mine('a2', { time: '12:06:01', rawText: '微信 [2条]微信支付: 微信支付凭证', apartFrom: ['a1'] }))(h);
+  }, '花 41，微信 -41'],
+  ['没补金额就点「正确」、点 ✓：不收', async (h) => {
+    const { transaction } = await untold()(h);
+    const r = await h.a.post(`/transactions/${transaction.id}/confirm`, {}, h.auth);
+    assert.equal(r.status, 409);
+    assert.equal(r.json.error.code, 'needs_amount');
+    assert.match(r.json.error.message, /没写金额/);
+  }, '待确认 1'],
+  ['手机上当成已入账发过来的，也得等人补', untold({ status: 'confirmed' }), '待确认 1'],
+  ['和别的一起「全部确认」：它留着', async (h) => {
+    const ids = [await untold()(h), await h.支付宝(35, '面馆', { time: '13:00', status: 'pending' })].map((r) => r.transaction.id);
+    await h.post('/transactions/bulk', { ids, patch: { status: 'confirmed' } });
+  }, '花 35，待确认 1，支付宝 -35'],
+  ['只挑了类别：类别记下，还是等金额', async (h) => { await h.改(await untold()(h), { categoryId: h.cat('餐饮'), status: 'confirmed' }); }, '待确认 1'],
+  ['在通知上回了个数', async (h) => { await h.改(await untold()(h), { amountCents: 3500, status: 'confirmed' }); }, '花 35，微信 -35'],
+  ['人补了，银行晚上才传上来', async (h) => {
+    await h.改(await untold()(h), { amountCents: 3500, status: 'confirmed' });
+    await h.短信(35, '财付通-面馆', { time: '12:05:20' });
+  }, '花 35，招行 -35'],
+  ['月底导微信账单，数目从账单上来', async (h) => {
+    await untold()(h);
+    await h.post('/transactions/batch', { items: [{
+      type: 'expense', amountCents: 3500, merchant: '面馆', accountId: h.acc.招行, occurredAt: `${DAY}T12:05:03+08:00`, source: 'import', sourceApp: '微信', clientId: 'imp-1',
+    }] });
+  }, '花 35，招行 -35'],
+]);
+
+/** 银行短信写着一张账本里没有的卡。 */
+const unlistedCard = (yuan) => ({ accountId: null, rawText: `您尾号5678的储蓄卡支出${yuan}.00元` });
+/** 没写金额的那条，人补上了 35 块。 */
+const fill = (h, r, extra) => h.改(r, { amountCents: 3500, status: 'confirmed', ...extra });
+cases('没写金额的，人补上了数目：早就在账上的是同一笔，别又算一遍', [
+  ['短信晚到、没说走哪个钱包，单独记着了', async (h) => {
+    const r = await untold()(h);
+    await h.短信(35, '', { time: '12:12:10', ...spent(35, { left: 900 }) });
+    await fill(h, r);
+  }, '花 35，招行 -35'],
+  ['…… 短信那条还等人确认：补的时候说准了，一起算数', async (h) => {
+    const r = await untold()(h);
+    await h.短信(35, '', { time: '12:12:10', status: 'pending', ...spent(35) });
+    await fill(h, r);
+  }, '花 35，招行 -35'],
+  ['…… 补的时候没顺手确认：短信那条本来算数，不能补没了', async (h) => {
+    const r = await untold()(h);
+    await h.短信(35, '', { time: '12:12:10', ...spent(35) });
+    await h.改(r, { amountCents: 3500 });
+  }, '花 35，招行 -35'],
+  ['…… 短信那条人早就归好类了：留着人改过的那条', async (h) => {
+    const r = await untold()(h);
+    const bank = await h.短信(35, '', { time: '12:12:10', ...spent(35) });
+    await h.改(bank, { categoryId: h.cat('餐饮') });
+    await fill(h, r, { categoryId: h.cat('购物') });
+    const live = (await h.get('/transactions?status=confirmed')).items;
+    assert.deepEqual(live.map((x) => [x.id, x.categoryId]), [[bank.transaction.id, h.cat('餐饮')]]);
+  }, '花 35，招行 -35'],
+  ['…… 店名、类别从短信那条补上来，人这次挑的听人的', async (h) => {
+    const [one, two] = [await untold()(h), await untold({ time: '18:00' })(h)];
+    await h.短信(35, '老王面馆', { time: '12:12:10', categoryId: h.cat('餐饮'), ...spent(35) });
+    await h.短信(35, '老王面馆', { time: '18:07:10', categoryId: h.cat('餐饮'), ...spent(35) });
+    await fill(h, one);
+    await fill(h, two, { categoryId: h.cat('购物') });
+    const live = (await h.get('/transactions?status=confirmed')).items;
+    assert.deepEqual(live.map((x) => [x.id, x.merchant, x.categoryId]),
+      [[two.transaction.id, '老王面馆', h.cat('购物')], [one.transaction.id, '老王面馆', h.cat('餐饮')]]);
+  }, '花 70，招行 -70'],
+  ...eitherWay('自己手记过一笔', untold(), (h) => h.手记(35, '面馆', { account: '微信' }), '花 35，微信 -35')
+    .map(([name, steps, want]) => [name, async (h) => { await steps(h); await fill(h, { transaction: (await h.get('/transactions?status=pending')).items[0] }); }, want]),
+  ['周期账单到日子已经记了：类别照它的，这一期还是它的', async (h) => {
+    const { id } = await h.周期('话费', 199, { categoryId: h.cat('通讯') });
+    const r = await untold()(h);
+    await fill(h, r, { amountCents: 19900 });
+    const { transaction, recurringId } = await h.get(`/transactions/${r.transaction.id}`);
+    assert.deepEqual([transaction.categoryId, transaction.merchant, recurringId], [h.cat('通讯'), '话费', id]);
+  }, '花 199，招行 -199'],
+  ['…… 备注、类别人先写好了：听人的', async (h) => {
+    await h.周期('话费', 199, { categoryId: h.cat('通讯'), note: '套餐' });
+    const r = await untold()(h);
+    await h.改(r, { note: '给妈妈充的', categoryId: h.cat('购物') });
+    await fill(h, r, { amountCents: 19900 });
+    const { transaction } = await h.get(`/transactions/${r.transaction.id}`);
+    assert.deepEqual([transaction.categoryId, transaction.note], [h.cat('购物'), '给妈妈充的']);
+  }, '花 199，招行 -199'],
+  ['登记物品的时候顺带记了', async (h) => { const r = await untold()(h); await h.登记('耳机', 35); await fill(h, r); }, '花 35，招行 -35'],
+  ['微信账单先导进来了，通知后来才传上来', async (h) => {
+    await h.手记(35, '面馆', { source: 'import', sourceApp: '微信', time: '12:05:03' });
+    await fill(h, await untold()(h));
+  }, '花 35，招行 -35'],
+  ['数目不一样的：各是各的', async (h) => {
+    const r = await untold()(h);
+    await h.短信(36, '', { time: '12:12:10', ...spent(36) });
+    await h.手记(34, '面馆', { account: '微信' });
+    await fill(h, r);
+  }, '花 105，招行 -36，微信 -69'],
+  ['合错了：点「都留着」分得开', async (h) => {
+    const r = await untold()(h);
+    const bank = await h.短信(35, '', { time: '12:12:10', ...spent(35) });
+    const done = await fill(h, r);
+    assert.equal(done.replaced.id, bank.transaction.id);
+    await h.都留着(bank);
+  }, '花 70，招行 -70'],
+  ['合到手记的那笔上了：也说一声，也分得开', async (h) => {
+    const r = await untold()(h);
+    const typed = await h.手记(35, '面馆', { account: '微信' });
+    const done = await fill(h, r);
+    assert.deepEqual([done.duplicate, done.sameAs.id], [true, typed.transaction.id]);
+    await h.都留着(r);
+  }, '花 70，微信 -70'],
+  ['补过数目以后再改别的：不再对第二遍', async (h) => {
+    const r = await untold()(h);
+    const bank = await h.短信(35, '', { time: '12:12:10', ...spent(35) });
+    await fill(h, r);
+    await h.都留着(bank);
+    await h.改(r, { note: '面' });
+  }, '花 70，招行 -70'],
+]);
+
+cases('前后脚付了两次，有一次没写金额：各归各的', [
+  ['写了数目的那次银行也说了：归数目对得上的，没写的留着问', async (h) => {
+    await untold(mine('a1'))(h);
+    await h.微信(25, '', mine('a2', { time: '12:06:03', apartFrom: ['a1'] }));
+    await h.短信(25, '', { time: '12:06:08', ...spent(25, { via: '财付通' }) });
+  }, '花 25，待确认 1，招行 -25'],
+  ['写了数目的那次是支付宝付的：微信那条不能跟着没了', async (h) => {
+    await untold()(h);
+    await h.支付宝(25, '', { time: '12:06:03' });
+    await h.短信(25, '', { time: '12:06:08', ...spent(25, { left: 960 }) });
+  }, '花 25，待确认 1，招行 -25'],
+  ['支付宝付的那次早几分钟，短信晚到', async (h) => {
+    await h.支付宝(25, '', { time: '12:01' });
+    await untold()(h);
+    await h.短信(25, '', { time: '12:06:30', ...spent(25) });
+  }, '花 25，待确认 1，招行 -25'],
+  ['人先归了类，银行才说多少：数目补上，类别听人的', async (h) => {
+    const r = await untold()(h);
+    await h.改(r, { categoryId: h.cat('餐饮') });
+    await h.短信(35, '财付通-便利店', { time: '12:05:20', categoryId: h.cat('购物'), ...spent(35, { via: '财付通' }) });
+    const { transaction } = await h.get(`/transactions/${r.transaction.id}`);
+    assert.deepEqual([transaction.amountCents, transaction.categoryId, transaction.status], [3500, h.cat('餐饮'), 'pending']);
+    await h.点正确(r);
+  }, '花 35，招行 -35'],
+]);
+
+cases('留着的那笔删了：顶上来的要是没写金额，还得问', [
+  ['账单里那行删了', async (h) => {
+    await untold()(h);
+    await h.删(await h.手记(35, '面馆', { source: 'import', sourceApp: '微信', time: '12:05:03' }));
+  }, '待确认 1'],
+  ['…… 又放回来：还是一笔', async (h) => {
+    await untold()(h);
+    const bill = await h.手记(35, '面馆', { source: 'import', sourceApp: '微信', time: '12:05:03' });
+    await h.删(bill);
+    await h.都留着(bill);
+  }, '花 35，招行 -35'],
+  ['手记的删了：银行说了数目的那条顶上，不是没写的那条', async (h) => {
+    await h.短信(35, '', unlistedCard(35));
+    await untold({ time: '12:05:10' })(h);
+    await h.删(await h.手记(35, '面馆', { account: '微信' }));
+  }, '花 35'],
+]);
+
+cases('银行 App 和短信都写着余额：付过钱余额一定变，写得一样的就是同一笔', [
+  ['隔五分钟又付了一样的钱，短信都晚了几分钟才到：照余额对，不照谁近', async (h) => {
+    await h.支付宝(36, '');
+    await h.招行(36, '', { time: '12:06', ...spent(36, { left: 964 }) });
+    await h.支付宝(36, '', { time: '12:10' });
+    await h.招行(36, '', { time: '12:10:20', ...spent(36, { left: 928 }) });
+    await h.短信(36, '', { time: '12:11:40', ...spent(36, { left: 964 }) });
+    await h.短信(36, '', { time: '12:17:45', ...spent(36, { left: 928 }) });
+  }, '花 72，招行 -72'],
+  ...eitherWay('手机断了二十分钟网，银行 App 后来才推', (h) => h.短信(35, '', spent(35, { left: 965 })), (h) => h.招行(35, '', { time: '12:25', ...spent(35, { left: 965 }) }), '花 35，招行 -35'),
+  ...eitherWay('有的银行把余额写成「结余」，一样认', ...['短信', '招行'].map((from, i) => (h) => h[from](35, '', {
+    time: i ? '12:25' : '12:05', rawText: '您尾号1234的账户支出35.00元，结余965.00元',
+  })), '花 35，招行 -35'),
+  ...eitherWay('余额都是 0：钱放在理财里、用多少转多少的卡，付几次都是 0，说不准', (h) => h.短信(35, '', spent(35, { left: '0' })), (h) => h.招行(35, '', { time: '12:25', ...spent(35, { left: '0' }) }), '花 70，招行 -70'),
+  ['买了、退了、又买了，余额又回到那个数：是两笔', async (h) => {
+    await h.招行(35, '', spent(35, { left: 965 }));
+    await h.短信(35, '', { time: '12:05:10', ...spent(35, { left: 965 }) });
+    await h.招行(35, '', { time: '12:12', type: 'income', rawText: '您尾号1234的账户收到退款35.00元，余额1000.00元' });
+    await h.招行(35, '', { time: '12:20', ...spent(35, { left: 965 }) });
+    await h.短信(35, '', { time: '12:20:10', ...spent(35, { left: 965 }) });
+  }, '花 70，收 35，招行 -35'],
+]);
+
+cases('手机断了几分钟网：短信先到，微信（单独的没写数目、折叠的写了）后来才一起到', [
+  ...['', '财付通'].flatMap((via) => anyOrder(`付了一次，短信${via ? '写着走的是财付通' : '没说走哪个钱包'}`, {
+    单独的: untold({ time: '12:10' }), 折叠的: (h) => h.微信(35, '', { time: '12:10:02' }), 银行App: (h) => h.招行(35, '', { time: '12:10:01', ...spent(35) }),
+  }, '花 35，招行 -35').map(([name, steps, want]) => [name, async (h) => { await h.短信(35, '', spent(35, { via })); await steps(h); }, want])),
+  ...['', '财付通'].flatMap((via) => anyOrder(`付了两次，短信${via ? '写着走的是财付通' : '没说走哪个钱包'}`, {
+    单独一: untold(mine('a1', { time: '12:10' })), 折叠一: (h) => h.微信(35, '', mine('s1', { time: '12:10:02' })),
+    单独二: untold(mine('a2', { time: '12:10:01', rawText: '微信 [2条]微信支付: 微信支付凭证', apartFrom: ['a1'] })), 折叠二: (h) => h.微信(35, '', mine('s2', { time: '12:10:03', apartFrom: ['s1'] })),
+  }, '花 70，招行 -70').filter(([name]) => name.indexOf('单独一') < name.indexOf('单独二') && name.indexOf('折叠一') < name.indexOf('折叠二'))
+    .map(([name, steps, want]) => [name, async (h) => {
+      await h.短信(35, '', { time: '12:03', ...spent(35, { via, left: 965 }) });
+      await h.短信(35, '', { time: '12:06', ...spent(35, { via, left: 930 }) });
+      await steps(h);
+    }, want])),
 ]);
 
 cases('两次付款，碰巧一样：算两笔', [

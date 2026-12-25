@@ -8,13 +8,14 @@
 // (`app/lib/capture/merchant_memory.dart`) in step: the server builds the merchant memory under
 // these keys, and the app looks a payee up by the key it computes itself. If the two drift apart
 // nothing crashes — the memory just silently stops matching — so both sides replay this file.
+// `shop` is whether it names a shop at all (`shopOf` / `isNoticeLabel`).
 //
 // Zero dependencies, deterministic: same inputs → byte-identical output.
 
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { merchantOf } = require('../src/lib/subscription_detect');
+const { merchantOf, shopOf } = require('../src/lib/subscription_detect');
 
 const OUT = path.join(__dirname, '..', 'test', 'fixtures', 'merchant_golden.json');
 
@@ -26,6 +27,22 @@ const RAW = [
   '美团支付:支付宝-肯德基', // two layers
   '云闪付·全家便利店',
   '微信读书', // starts with 微信 but is not a prefix
+  // ── a payment channel or a kind of notice, not a shop ─────────────────
+  '支付宝',
+  '支付宝(中国)网络技术有限公司',
+  '财付通支付科技有限公司',
+  '快捷支付',
+  '微信转账',
+  '交易提醒',
+  '微信支付凭证',
+  '账户变动通知',
+  '收款助手',
+  // ── … and shops that only look like one ───────────────────────────────
+  '京东',
+  '美团',
+  '抖音生活服务',
+  '中国移动服务中心',
+  '微信读书会员',
   // ── card tails, order numbers ─────────────────────────────────────────
   '招商银行 房贷 20261205',
   '爱奇艺 202609051234567',
@@ -48,7 +65,7 @@ const RAW = [
 
 const cases = RAW.map((raw) => {
   const m = merchantOf({ merchant: raw });
-  return { raw, key: m ? m.key : null, label: m ? m.label : null };
+  return { raw, key: m ? m.key : null, label: m ? m.label : null, shop: !!shopOf({ merchant: raw }) };
 });
 
 fs.writeFileSync(OUT, `${JSON.stringify({ cases }, null, 2)}\n`);

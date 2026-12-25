@@ -6,8 +6,9 @@
 //   findEcho(db, cols, opts)     刚抓来的这条，同一刻是不是已经有一条了：支付宝和银行各推一条
 //   tellsMore(root, cols)        …… 后到的这条是不是知道得更多：哪家店、其实是还花呗
 //   findTwin(db, cols, opts)     …… 是不是早就记着了：转账的一边、登记物品时顺带记的、付完款自己手记的
-//   findRetold(db, cols, opts)   …… 是不是别的应用不在同一刻说过了：退款过几天才入账，银行短信第二天才收到
+//   findRetold(db, cols, opts)   …… 是不是别的应用不在同一刻说过了：短信晚几分钟才到、第二天才收到，退款过几天才入账
 //   findOtherSide(db, cols)      …… 是不是自己的钱换了个账户：一边推了支出，一边推了收入
+//   findUntold(db, cols)         账单里的这一行，是不是微信只说付了、没说多少的那条
 //   findCaught(db, cols, opts)   反过来，手记的这笔是不是已经抓到过、导进来过了
 //   findNoted(db, cols, opts)    …… 是不是登记物品、借还的时候已经顺带记过了
 //   findPaid(db, cols, opts)     「同时记一笔」要记的这笔，是不是已经在账上了
@@ -16,6 +17,8 @@
 // 一笔钱 = 一个正主 + 标成「重复」的几条（同一次付款，几家各说一遍）。比的时候每一条都算数，认下的都是正主。
 // 抓来的有准确时间，同一刻的就是同一笔。手记的、到日子自动记的、登记时顺带记的没有，只能按日子认，所以只认一次：
 // 认过了再来一条，就真是另一笔。谁先到谁后到，结果一样。
+//
+// 微信有时只说付了、没说多少（isUntold，存成 0 元）：等别的渠道、等人把数目说了才算数。它和谁都不比数目，所以只认同一刻的。
 //
 // 账户对不上就不是同一笔。对不对得上、钱最后算在哪个账户，都看 settle：钱包推来的、表单替人填的账户只是猜的，听说得准的；
 // 人亲手选了现金、选了另一个钱包的，就是另一笔。明摆着各付各的也不合（apart）：同一个应用报了两家店，两条都只写了日子。
@@ -32,8 +35,12 @@ const v = require('./validate');
 
 /** 同一刻：通知、账单各说各的，前后差不了 3 分钟。 */
 const MOMENT_MS = 180 * 1000;
-/** 付完款半小时内手记的，小钱也算同一笔；隔得更久的，得是同一家店、或者同一个类别。 */
+/** 付完款半小时内手记的，小钱也算同一笔；隔得更久的，得是同一家店、或者同一个类别。银行的短信最晚也就晚这么久。 */
 const SOON_MS = 30 * 60 * 1000;
+/** 晚这么一会儿的短信，不用别的凭据也认；再晚的，见 isLate。 */
+const LATE_MS = 10 * 60 * 1000;
+/** 微信一次付款弹两条（单独的、折叠的），隔不了这么久；没写数目的，隔得更久又说一遍，就是又付了一次。 */
+const AGAIN_MS = 15 * 1000;
 // occurred_at 存的是带偏移的本地时间，字符串粗筛时它可能比同一瞬间的 UTC 串前后
 // 差一整个时区（-12:00 ~ +14:00）。粗筛放宽 26 小时，精确判定仍在 JS 里按毫秒做。
 const OFFSET_SLACK_MS = 26 * 3600 * 1000;
@@ -46,11 +53,14 @@ const NOTED_DAYS = 2;
 const REFUND_DAYS = 7;
 /** 只写了日子、没写几点的：账单、登记的、补收到的银行短信存成中午 12 点，自动记的存成早上 9 点。 */
 const DAY_ONLY_RE = /T(?:09|12):00:00\+08:00$/;
+const isCaught = (row) => row.source === 'notification' || row.source === 'share';
 const isDayOnly = (row) => DAY_ONLY_RE.test(row.occurred_at) && !(isCaught(row) && row.occurred_at.includes('T09'));
 
 /** App 从通知里看出「转账」「还款」时写的备注（app/lib/capture/pipeline.dart 的 kTransferNote），等人选转到哪。 */
 const TRANSFER_NOTE = '疑似转账，请确认类型';
 const isFlagged = (row) => row.note === TRANSFER_NOTE;
+/** 通知说付了、没说多少（「微信支付凭证」）：App 按 0 元发过来（app/lib/capture/parser.dart 的 needsAmount），补上数目才算数。 */
+const isUntold = (row) => row.amount_cents === 0 && isCaught(row);
 /** 原文说的是哪一种挪法：还款、充值提现、买卖理财，钱都还是自己的。只写了「转账」的，说不准是不是给了别人。 */
 const MOVES = [/还款|花呗|借呗|白条|微粒贷|月付/, /提现|取款|充值/, /理财|基金|赎回|余额宝|余利宝|零钱通/];
 const movesOf = (row) => MOVES.filter((re) => re.test(row.raw_text || ''));
@@ -62,7 +72,6 @@ const LIVE = "t.deleted_at IS NULL AND t.status IN ('confirmed', 'pending')";
 /** 没删、没作废的，标成重复的也算。 */
 const SAID = "t.deleted_at IS NULL AND t.status <> 'void'";
 const CAUGHT = "t.source IN ('notification', 'share')";
-const isCaught = (row) => row.source === 'notification' || row.source === 'share';
 /** 借还、理财那边的账户。 */
 const BOOKED = "EXISTS(SELECT 1 FROM accounts x WHERE x.id IN (t.account_id, t.to_account_id) AND x.kind IN ('debt', 'invest', 'stock'))";
 const isBooked = (db, row) => !!db.get(
@@ -230,10 +239,18 @@ const typedAfter = (typed, paid) => {
     || (mine && (sameShop(a, b) === true || (!!paid.category_id && paid.category_id === typed.category_id)));
 };
 
+/** 原文里写着几点几分、付完还剩多少。 */
+const CLOCK = /(?<!\d)([01]?\d|2[0-3])[:时点](\d{1,2})/;
+const LEFT = /(?:余额|额度|结余|结存)\D{0,8}(\d[\d,.]*)/;
+const writes = (row, re) => (row.raw_text || '').match(re)?.slice(1).map((n) => Number(n.replaceAll(',', ''))).join(':');
+/** 两条都写了，写得不一样。 */
+const differs = (a, b, re) => { const [x, y] = [writes(a, re), writes(b, re)]; return !!x && !!y && x !== y; };
+
 /**
  * 同一刻、同样的钱，却明摆着是两次付款：
  *   · 一次付款只走一个钱包：一条走支付宝、一条走微信（钱包自己推的，或者银行短信里写着的）；
- *   · 同一个应用报了两家店；或者两条都只写了日子，其实不知道是不是同一刻；
+ *   · 同一个应用报了两家店；写着的时刻、余额不一样（银行一笔只说一次）；或者两条都只写了日子，其实不知道是不是同一刻；
+ *     有一条没写数目、又隔了一会儿的（AGAIN_MS）：没有数目可比，只能看它是不是接着说的；
  *   · 两个人的手机，各自的钱包各推各的：一起坐地铁、AA 吃饭。一个人付、两个人都收到的，是亲情卡这种，或者绑的是对方的银行卡 ——
  *     银行那条会写着支付宝、财付通，或者两边说的是同一张卡。都没写的，小钱算两笔；大钱碰巧同时同额的少见，还算一笔。
  */
@@ -241,7 +258,9 @@ function apart(a, b) {
   const [x, y] = [walletOf(a), walletOf(b)];
   if (x && y && x !== y) return true;
   if ([a, b].some((row) => SHARED_CARD.test(`${row.merchant} ${row.raw_text}`))) return false;
-  if (a.source_app && a.source_app === b.source_app && (sameShop(a.merchant, b.merchant) === false || (isDayOnly(a) && isDayOnly(b)))) return true;
+  if (a.source_app && a.source_app === b.source_app && (sameShop(a.merchant, b.merchant) === false
+    || differs(a, b, CLOCK) || differs(a, b, LEFT) || (isDayOnly(a) && isDayOnly(b))
+    || ((isUntold(a) || isUntold(b)) && gapMs(a.occurred_at, b.occurred_at) > AGAIN_MS))) return true;
   // 账单是谁导的，不说明是谁付的。
   if (a.member_id === b.member_id || a.source === 'import' || b.source === 'import') return false;
   if (walletOf(a, true) && walletOf(b, true)) return true;
@@ -250,10 +269,21 @@ function apart(a, b) {
 }
 
 /** 通知原文里写着这个数（余额不算）。 */
-const saysAmount = (row, cents) => ((row.raw_text || '').replace(/(?:余额|额度)\D{0,8}[\d,.]+/g, ' ').match(/\d+(?:,\d{3})*(?:\.\d{1,2})?/g) || [])
+const saysAmount = (row, cents) => ((row.raw_text || '').replace(/(?:余额|额度|结余|结存)\D{0,8}[\d,.]+/g, ' ').match(/\d+(?:,\d{3})*(?:\.\d{1,2})?/g) || [])
   .some((n) => Math.round(Number(n.replaceAll(',', '')) * 100) === cents);
 /** 抓到的时候是这个数，后来人改了：AA 只算自己那份、拆成了两笔。原文里只剩这个数，没有现在这个。 */
 const wasAmount = (row, cents) => saysAmount(row, cents) && !saysAmount(row, row.amount_cents);
+
+/** 微信付一次弹的两条，单独的那条没写数目，折叠的那条写了。 */
+const isPair = (a, b) => a.source_app === b.source_app && a.member_id === b.member_id && isUntold(a) !== isUntold(b)
+  && gapMs(a.occurred_at, b.occurred_at) <= AGAIN_MS;
+
+/** 银行 App、短信写的余额一样：付过钱余额一定变，隔了二十分钟才到也是同一笔。是 0 的不算：用多少转多少的卡，付几次都是 0。 */
+const sameLeft = (a, b) => a.source_app !== b.source_app && a.amount_cents === b.amount_cents && Number(writes(a, LEFT)) > 0
+  && writes(a, LEFT) === writes(b, LEFT) && gapMs(a.occurred_at, b.occurred_at) <= SOON_MS;
+
+/** 没写数目的 t 已经算在 root 那笔 16 块上了，不能再替 25 块的 cols 牵线。 */
+const isTaken = (t, root, cols) => isUntold(t) && !isUntold(cols) && !isUntold(root) && root.amount_cents !== cols.amount_cents;
 
 /** 同向（或者转账的这一边）、同额，时间在前后 3 分钟里的候选。字符串粗筛走 idx_tx_dedupe，真正的判定在 JS 里按毫秒做。 */
 function aroundMoment(db, cols, where) {
@@ -269,12 +299,17 @@ function aroundMoment(db, cols, where) {
 /**
  * 抓来的这一条（cols：校验过的列），同向、同额、前后 3 分钟里已经有一条了，又不是各付各的（apart）：回那一笔的正主。
  * 已经合成一笔的只和一条比时间：抓来的正主就是它自己，正主没有准确时间的看最早抓到的那条 —— 不然隔两分钟一条接一条，会越认越远。
- * 有好几笔都像的：先给还没听这个应用说过的，再给同一个人的，再给最早的。
- * 抓来的收支后来改成了转账、改了数目的（AA），时间还是准的，照样算。登记的、导进来的只写了日子，没有「同一刻」，归 findTwin。
+ * 有两样比时间更准，先认它们：微信的一对（isPair）—— 短信先到，手机断了几分钟网，它俩后来才到，一条认了五分钟前的短信，
+ * 另一条也跟着；银行 App 和短信写的余额一样（sameLeft）。
+ * 有好几笔都像的：先给还没听这个应用说过的，再给数目对得上的（没写数目的往后排：给错了，那笔就再没人问了），再给同一个人的，再给最早的。
+ * 抓来的收支后来改成了转账、改了数目的（AA），时间还是准的，照样算。没写数目的（isUntold），和谁同一刻就是谁。
+ * 登记的、导进来的只写了日子，没有「同一刻」，归 findTwin。
  * 只和手记的那条同一刻的，账户也得对得上：前后脚用两张卡各付了一半。
+ * @param {{guessed?: string | null, apartFrom?: string[]}} opts apartFrom = 手机说「这是另一条通知」的那几条（clientId）：
+ *   同一台手机上，同一个应用一笔钱只弹一次，又弹一条就是又付了一次 —— 给两个人买票，两分钟里各付 2 块
  * @returns {object | null} `fix` 见 fixOf
  */
-function findEcho(db, cols, { guessed = null } = {}) {
+function findEcho(db, cols, { guessed = null, apartFrom = [] } = {}) {
   if (!SIDE[cols.type]) return null;
   // 自动记的不看：它写的是早上 9 点，不是真的那一刻，由 recurring.js 让位。
   const known = `${SAID} AND t.source <> 'recurring'`;
@@ -282,23 +317,30 @@ function findEcho(db, cols, { guessed = null } = {}) {
     ...aroundMoment(db, cols, `${known} AND t.type = '${cols.type}' AND t.amount_cents = ?`),
     ...aroundMoment(db, cols, `${known} AND t.source <> 'manual' AND t.type = 'transfer' AND ${sideAmount(cols.type)} = ?`),
     ...aroundMoment(db, cols, `${known} AND ${CAUGHT} AND t.type = '${cols.type}' AND t.amount_cents <> ?`)
-      .filter((t) => wasAmount(t, cols.amount_cents)),
+      .filter((t) => isUntold(t) || isUntold(cols) || wasAmount(t, cols.amount_cents)),
   ].filter((t) => isCaught(t) || !isDayOnly(t));
   const rank = (row) => (row.source === 'manual' ? 2 : row.status === 'duplicate' ? 1 : 0);
   const payments = new Map();
   for (const row of rows.sort((a, b) => rank(a) - rank(b) || Date.parse(a.occurred_at) - Date.parse(b.occurred_at))) {
     const root = rootOf(db, row);
-    if (!root) continue;
+    if (!root || root.id === cols.id || isTaken(row, root, cols)) continue; // 自己不算：补上了数目的那条，会拿自己再来对一遍
     if (!payments.has(root.id)) payments.set(root.id, { root, at: row.occurred_at, said: [] });
     payments.get(root.id).said.push(row);
   }
   const me = { ...cols, guess: guessed };
-  const same = [...payments.values()].filter((p) => gapMs(p.at, cols.occurred_at) <= MOMENT_MS && !p.said.some((row) => apart(row, me))
-    && p.said.some((row) => row.source !== 'manual' || settle(db, me, row)));
   const mine = (row) => row.member_id === cols.member_id;
   const heard = (p) => !!cols.source_app && p.said.some((row) => row.source_app === cols.source_app && mine(row));
-  const root = best(same, (p) => Date.parse(p.at) + (heard(p) ? 2 : 0) * DAY_MS + (p.said.some(mine) ? 0 : DAY_MS))?.root;
-  return root ? { ...root, fix: fixBy(db, root, me) } : null;
+  const sure = (p) => p.said.some((row) => isPair(row, cols) || (sameLeft(row, cols) && !heard(p)));
+  const same = [...payments.values()].filter((p) => (sure(p) || gapMs(p.at, cols.occurred_at) <= MOMENT_MS)
+    && !p.said.some((row) => apart(row, me) || apartFrom.includes(row.client_id))
+    && p.said.some((row) => row.source !== 'manual' || settle(db, me, row)));
+  const vague = (p) => isUntold(p.root) && !isUntold(cols);
+  const later = (p) => (heard(p) ? 4 : 0) + (vague(p) ? 2 : 0) + (p.said.some(mine) ? 0 : 1);
+  const root = best(same, (p) => (sure(p) ? 0 : Date.parse(p.at) + later(p) * DAY_MS))?.root;
+  if (!root) return null;
+  // 时间近的这笔是另一家店，早几分钟的那笔才是同一家：连着在两家店付了一样的钱，短信都晚到了。归 findRetold。
+  if (clash(root.merchant, cols.merchant) && sameShop(findRetold(db, cols, { guessed })?.merchant, cols.merchant) === true) return null;
+  return { ...root, fix: fixBy(db, root, me) };
 }
 
 /** 抓到的 row 并到 root 那笔上，root 的账户要怎么改，回法同 fixOf。两条都是抓来的、又都是猜的，先到的那条不动。 */
@@ -315,18 +357,23 @@ const fixById = (db, id, row) => fixBy(db, db.get(`${ROW} FROM transactions t WH
  * 人改过的听人的，由调用方先问（点「正确」不算：那只是说数目对）：
  *   · 一条说是自己的钱挪地方（「花呗还款」「零钱充值」）、或者钱包说是转账，另一条只说扣了款：是挪地方，等人确认，不能当成又花了一笔；
  *   · 银行只写了「转账支出」，钱包说得清是付款：是付款；
- *   · 先到的没认出是哪家店，后到的认出来了：照后到的。它有把握的，就不用人再确认一次。
+ *   · 先到的没认出是哪家店，后到的认出来了：照后到的。它有把握的，就不用人再确认一次；
+ *   · 先到的没说多少，后到的说了：数目照后到的。
  */
 function tellsMore(root, cols) {
   if (!isCaught(root) || root.type !== cols.type) return null;
+  const amount = isUntold(root) && !isUntold(cols) ? { amountCents: cols.amount_cents } : null;
   const moved = (row) => isFlagged(row) && (movesOf(row).length > 0 || !!walletOf(row, true));
-  if (!isFlagged(root) && moved(cols)) return { status: 'pending', note: TRANSFER_NOTE, categoryId: null };
-  if (isFlagged(cols) || moved(root)) return null;
+  if (!isFlagged(root) && moved(cols)) return { ...amount, status: 'pending', note: TRANSFER_NOTE, categoryId: null };
+  if (isFlagged(cols) || moved(root)) return amount;
   const knows = shopOf({ merchant: cols.merchant }) && !shopOf({ merchant: root.merchant });
   const surer = root.status === 'pending' && cols.status === 'confirmed';
-  if (!isFlagged(root) && !surer) return knows ? { merchant: cols.merchant, ...(root.status === 'pending' ? { categoryId: cols.category_id } : {}) } : null;
+  if (!isFlagged(root) && !surer) {
+    const shop = knows ? { merchant: cols.merchant, ...(root.status === 'pending' ? { categoryId: cols.category_id } : {}) } : null;
+    return amount || shop ? { ...amount, ...shop } : null;
+  }
   return {
-    status: cols.status, note: isFlagged(root) ? '' : root.note, merchant: knows ? cols.merchant : root.merchant,
+    ...amount, status: cols.status, note: isFlagged(root) ? '' : root.note, merchant: knows ? cols.merchant : root.merchant,
     categoryId: cols.category_id, fundId: cols.fund_id,
   };
 }
@@ -380,36 +427,71 @@ function findTwin(db, cols, { guessed = null, run = null } = {}) {
   return hit && { ...hit.t, fix: fixOf(hit.t, hit.col, hit.seat) };
 }
 
+/** 钱包应用自己推的。一次付款只会有一个钱包说。 */
+const BY_WALLET = /AlipayGphone|tencent\.mm|unionpay|支付宝|微信|云闪付/i;
+/**
+ * 付完款，有一家说得慢：微信当场就推，银行的短信过几分钟才到。a、b 是不是这样的两条（数目一样，各是各的应用，不是 apart）。
+ * 后到的那条得没写几点 —— 没写的存的是到手机的那一刻，只会比付款晚；写着 12:12 的，就不会是 12:05 已经推过的那笔。
+ * 十分钟以内就认。再晚的（半小时以内），得有个凭据：同一家店、银行写着走的就是这个钱包、或者不是小钱。
+ * 有一条没写数目的，对不上数，也得写着是这个钱包。
+ */
+function isLate(a, b) {
+  const gap = gapMs(a.occurred_at, b.occurred_at);
+  const last = Date.parse(a.occurred_at) > Date.parse(b.occurred_at) ? a : b;
+  if (gap > SOON_MS || isDayOnly(last) || writes(last, CLOCK) || [a, b].every((row) => BY_WALLET.test(row.source_app || ''))) return false;
+  const oneWallet = !!walletOf(a) && walletOf(a) === walletOf(b);
+  if (isUntold(a) || isUntold(b)) return gap <= LATE_MS && oneWallet;
+  const shop = sameShop(a.merchant, b.merchant);
+  if (shop === false) return isTelling(a.amount_cents);
+  return gap <= LATE_MS || shop || oneWallet || a.amount_cents >= NOT_SMALL;
+}
+
 /**
  * 同一笔钱，几个应用不在同一刻说。数目一样、每个应用各说一次、又不是各付各的（apart），就是一笔，钱算在银行说的那张卡上：
+ *   · 银行的短信、App 过了几分钟才推（isLate）；
  *   · 退款：钱包当场说退了，过几天到了银行卡，银行又说一遍；
  *   · 银行短信只写了日子，第二天才收到；付款当天，钱包早就推过了。名字对不上的，数目够特别才算。
  * 同一个应用再说一遍的，是另一笔。
+ * 几笔都像的：先给写了数目的，再给同一家店的，再给十分钟以内的，再给最早的 —— 短信是按先后来的，给了最近的，最早那笔就等不到它那条了。
+ * @param {{guessed?: string | null, joining?: object | null}} opts joining = 同一刻的那一笔还没有数目，要跟着一起并过去：它那个应用也不能说过，
+ *   和它也不能是各付各的
  * @returns {object | null} `fix` 见 fixOf
  */
-function findRetold(db, cols, { guessed = null } = {}) {
+function findRetold(db, cols, { guessed = null, joining = null } = {}) {
   if (!SIDE[cols.type] || !cols.source_app) return null;
   const me = { ...cols, guess: guessed };
   const day = dayOf(cols.occurred_at);
   const isRefund = (row) => row.type === 'income' && REFUND.test(row.raw_text || '');
   const sameDay = (row) => (isDayOnly(row) || isDayOnly(cols)) && dayOf(row.occurred_at) === day
     && (sameShop(row.merchant, cols.merchant) !== false || isTelling(cols.amount_cents));
+  const told = (row) => !isUntold(row) && !isUntold(cols) && row.amount_cents === cols.amount_cents;
+  const rank = (row) => (isUntold(row) && !isUntold(cols) ? 4 : 0) + (sameShop(row.merchant, cols.merchant) === true ? 0 : 2)
+    + (gapMs(row.occurred_at, cols.occurred_at) <= LATE_MS ? 0 : 1);
   const hit = best(
     db.all(
-      `${ROW} FROM transactions t WHERE ${SAID} AND ${CAUGHT} AND t.type = ? AND t.amount_cents = ? AND t.currency = ? AND t.occurred_at >= ? AND t.occurred_at < ?`,
-      cols.type, cols.amount_cents, cols.currency, addDays(day, -REFUND_DAYS), addDays(day, REFUND_DAYS + 1),
-    ).filter((t) => (isRefund(t) && isRefund(cols)) || sameDay(t)).map((t) => {
+      `${ROW} FROM transactions t WHERE ${SAID} AND ${CAUGHT} AND t.type = ? AND (t.amount_cents IN (?, 0) OR ? = 0) AND t.currency = ? AND t.occurred_at >= ? AND t.occurred_at < ?`,
+      cols.type, cols.amount_cents, cols.amount_cents, cols.currency, addDays(day, -REFUND_DAYS), addDays(day, REFUND_DAYS + 1),
+    ).filter((t) => (told(t) && ((isRefund(t) && isRefund(cols)) || sameDay(t))) || isLate(t, cols)).map((t) => {
       const root = rootOf(db, t);
-      if (!root) return { t };
+      if (!root || root.id === cols.id || isTaken(t, root, cols)) return { t };
       const col = root.type === 'transfer' ? SIDE[cols.type] : 'account_id';
       const echoes = echoesOf(db, root, col);
-      const told = root.type === 'transfer' ? echoes : [root, ...echoes];
-      return { t, root, fits: told.every((row) => row.source_app !== cols.source_app && !apart(row, me)) && !!settleAny(db, root, me, echoes, col) };
+      const heard = root.type === 'transfer' ? echoes : [root, ...echoes];
+      const isNew = (row) => row.source_app !== cols.source_app && !apart(row, me)
+        && (!joining || (row.source_app !== joining.source_app && !apart(row, joining)));
+      return { t, root, fits: heard.every(isNew) && !!settleAny(db, root, me, echoes, col) };
     }).filter(({ fits }) => fits),
-    ({ t }) => gapMs(t.occurred_at, cols.occurred_at),
+    ({ t }) => rank(t) * 3 * REFUND_DAYS * DAY_MS + Date.parse(t.occurred_at),
   );
   return hit && { ...hit.root, fix: fixBy(db, hit.root, me) };
 }
+
+/** 导进来的这一行（cols），就是微信当时只说付了、没说多少的那条：同一个钱包、同一刻。账单说得最全，让位的是那一条。 */
+const findUntold = (db, cols) => (cols.source !== 'import' || isDayOnly(cols) ? null : best(
+  aroundMoment(db, cols, `${LIVE} AND ${CAUGHT} AND t.type = '${cols.type}' AND t.amount_cents = 0 AND t.amount_cents <> ?`)
+    .filter((t) => gapMs(t.occurred_at, cols.occurred_at) <= MOMENT_MS && walletOf(t, true) === walletOf(cols, true)),
+  (t) => gapMs(t.occurred_at, cols.occurred_at),
+));
 
 /**
  * 自己的钱从一个账户到了另一个账户，两边各推一条：同样的钱，一条支出、一条收入，同一刻、有一条说了是转账；
@@ -701,6 +783,6 @@ function guessedSide(raw, side = 'account_id') {
 }
 
 module.exports = {
-  DAY_ONLY_RE, findEcho, tellsMore, findTwin, findRetold, findOtherSide, findCaught, findNoted, findPaid, matchBill, accountByBill, repays,
-  isFree, isLoose, isFlagged, rootOf, asTransfer, guessedSide, onlyWallet, fixById,
+  DAY_ONLY_RE, findEcho, tellsMore, findTwin, findRetold, findOtherSide, findUntold, findCaught, findNoted, findPaid, matchBill, accountByBill, repays,
+  isFree, isLoose, isFlagged, isUntold, rootOf, asTransfer, guessedSide, onlyWallet, fixById,
 };

@@ -3,6 +3,7 @@
 // 从流水识别订阅（spec §4 `GET /asset-import/candidates?months=13`、§6「从流水」）：纯规则、不花 token、不查库。
 //
 //   detectSubscriptions(txs, {today, months, cards, assets}) → 候选分组（排好序的全部；接口只回前 MAX_GROUPS 组）
+//   shopOf(tx)     → 同上；写的只是付款渠道、「交易提醒」这种通知名，不是店，也回 null
 //   merchantOf(tx) → {key, label, fromNote} | null   归一化商户：商户名（空就用备注，fromNote 为真）去掉支付渠道前缀和长串数字
 //   CANDIDATE_TX_SQL                             候选流水的查询（测试对它跑 EXPLAIN QUERY PLAN，钉住走 idx_tx_occurred）
 //
@@ -78,6 +79,17 @@ const PERIOD_HINTS = [
 /** 支付渠道前缀：「财付通-腾讯视频」「支付宝 - 淘宝」「微信支付（爱奇艺）」只留后面的真商户。后面必须跟分隔符，「微信读书」不动。 */
 const PAY_PREFIX = /^(?:财付通|支付宝|微信支付|京东支付|云闪付|银联|美团支付|抖音支付|快捷支付|网上支付)\s*[-_—–:：·|/（(]\s*/;
 
+/**
+ * 只写了走哪个渠道、或者这是一条什么通知，没说是哪家店：「财付通」「支付宝（中国）网络技术有限公司」「交易提醒」「微信支付凭证」。
+ * 比的是归一化以后的名字（merchantOf 的 key）。App 那边是 app/lib/capture/merchant_memory.dart 的 _notAShop，同一口径、同一份黄金数据。
+ */
+const NOT_A_SHOP = new RegExp(
+  '^(?:(?:支付宝|财付通|微信|京东|云闪付|银联|美团|抖音|快捷|网上|alipay)?(?:支付|付款|收款)(?:科技|有限公司)*'
+  + '|(?:支付宝|财付通|微信|云闪付|银联|alipay)(?:中国|网络技术|科技|有限公司)*|中国网络技术有限公司'
+  + '|交易|扣款|扣费|消费|支出|收入|到账|入账|退款|转账|还款|缴费|账单|账户|资金|余额|动账|变动|订单|生活|服务|系统|安全|新'
+  + '|通知|提醒|消息|动态|信息|助手|凭证|成功|完成|结果|详情|明细|中心|管家)+$',
+);
+
 const dayOf = (tx) => String(tx.occurred_at).slice(0, 10);
 const dayMs = (day) => Date.parse(`${day}T00:00:00Z`);
 const daysBetween = (a, b) => Math.round((dayMs(b) - dayMs(a)) / 86400000);
@@ -123,6 +135,12 @@ function merchantOf(tx) {
   const label = trimEdges(s.replace(/\d{5,}/g, '')).replace(/\s+/g, ' ').slice(0, MAX_LABEL);
   const key = normalizeName(label).slice(0, MAX_LABEL);
   return key ? { key, label, fromNote: !merchant } : null;
+}
+
+/** 写的是哪家店（merchantOf 的结果）；没写、或者写的不是店（NOT_A_SHOP），就是 null。 */
+function shopOf(tx) {
+  const who = merchantOf(tx);
+  return who && !NOT_A_SHOP.test(who.key) ? who : null;
 }
 
 const isLetter = (c) => c !== undefined && c >= 'a' && c <= 'z';
@@ -284,5 +302,5 @@ function detectSubscriptions(txs, { today, months = DEFAULT_MONTHS, cards = [], 
 
 module.exports = {
   MIN_CENTS, MAX_CENTS, DEFAULT_MONTHS, MAX_MONTHS, MAX_GROUPS, CHECK_SCORE, GRACE_DAYS, CANDIDATE_TX_SQL,
-  merchantOf, detectSubscriptions,
+  merchantOf, shopOf, detectSubscriptions,
 };

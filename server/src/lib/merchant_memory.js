@@ -7,7 +7,8 @@
 //
 // 口径：
 //   · 看最近 WINDOW_DAYS 天确认过的支出 / 收入，按「类型 + 归一化商户」分组（subscription_detect.merchantOf：去支付渠道前缀、
-//     长串数字、标点空白）。商户名空着的不算 —— 拿备注顶替，「午饭」「红包」会变成一家店。
+//     长串数字、标点空白）。商户名空着的不算 —— 拿备注顶替，「午饭」「红包」会变成一家店。只写了「支付宝」「交易提醒」的
+//     也不算（shopOf）：那是渠道，不是店，记住了就会把走支付宝的每一笔都归成同一类。
 //   · 类别、板块、账户**跟着最近一次亲手定的走**。亲手 = 手动记的，或者记完以后又改过、确认过的（updated_at ≠ created_at）；
 //     自动记账、导入时猜的不算亲手，否则猜错一次就会拿自己的错当证据。没有亲手定过的，取最近 AUTO_RECENT 笔里最多的那个。
 //   · 一家人在同一家店各花各的：板块、账户先看这个成员自己的记录，没有才看全家的；类别全家共用。
@@ -17,7 +18,7 @@
 
 const { CONFIRMED } = require('./stats_sql');
 const { addDays } = require('./perks_schema');
-const { merchantOf } = require('./subscription_detect');
+const { shopOf } = require('./subscription_detect');
 const v = require('./validate');
 
 const WINDOW_DAYS = 400;
@@ -80,7 +81,7 @@ function fixedAmount(rows) {
 function merchantMemory(rows, live, { memberId = null } = {}) {
   const groups = new Map(); // `类型|key` → {key, type, rows, labels}
   for (const row of rows) {
-    const m = merchantOf({ merchant: row.merchant });
+    const m = shopOf({ merchant: row.merchant });
     if (!m) continue;
     const id = `${row.type}|${m.key}`;
     if (!groups.has(id)) groups.set(id, { key: m.key, type: row.type, rows: [], labels: [] });
@@ -115,7 +116,7 @@ function merchantMemory(rows, live, { memberId = null } = {}) {
     items: [...byKey.values()].sort((a, b) => cmp(b.lastOn, a.lastOn) || b.count - a.count || cmp(a.key, b.key)),
     /** 这家店记得什么；没见过回 null。 */
     find(type, merchant) {
-      const m = merchantOf({ merchant });
+      const m = shopOf({ merchant });
       return (m && byKey.get(`${type}|${m.key}`)) || null;
     },
   };

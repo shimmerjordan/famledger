@@ -65,7 +65,7 @@ module.exports = (ctx) => {
   /**
    * Train the built-in samples against this household's own category ids.
    * Seed documents carry text tokens only: a seed sample has no direction,
-   * channel or hour, so those features start at zero weight and gain it purely
+   * amount or hour, so those features start at zero weight and gain it purely
    * from real corrections. The Dart client seeds itself the same way.
    */
   function buildSeedModel(version) {
@@ -167,7 +167,6 @@ module.exports = (ctx) => {
     const fields = {
       merchant: v.optStr(raw.merchant, 'merchant', { max: 100 }),
       direction: v.isMissing(raw.direction) ? null : v.enumOf(raw.direction, 'direction', DIRECTIONS),
-      channel: v.optStr(raw.channel, 'channel', { max: 32 }),
       amountCents: v.isMissing(raw.amountCents) ? null : v.int(raw.amountCents, 'amountCents', { min: 0 }),
       hour: v.optInt(raw.hour, 'hour', { min: 0, max: 23 }),
       // famledger's Dart client sends DateTime.weekday (1=Mon … 7=Sun); 0 is

@@ -746,6 +746,7 @@ module.exports = (ctx) => {
       }
       throw e;
     }
+    db.setMeta('epoch', crypto.randomUUID()); // 见 changes.js
     reapStaleRuns('中断：数据库已被恢复覆盖');
     return { preRestoreCopy: out.preRestoreCopy, bytes: raw.length };
   }

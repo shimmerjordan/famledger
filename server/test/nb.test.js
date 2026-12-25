@@ -46,8 +46,8 @@ test('① tokenize：单字符文本只有 1-gram；重复字符保留重复（�
 });
 
 test('① tokenize：extras 原样追加在末尾', () => {
-  const t = nb.tokenize('外卖', ['m:美团', 'dir:expense', 'ch:alipay', 'amt:b3', 'h:12', 'wd:5', 'mem:u1']);
-  assert.deepEqual(t, ['外', '卖', '外卖', 'm:美团', 'dir:expense', 'ch:alipay', 'amt:b3', 'h:12', 'wd:5', 'mem:u1']);
+  const t = nb.tokenize('外卖', ['m:美团', 'dir:expense', 'amt:b3', 'h:12', 'wd:5', 'mem:u1']);
+  assert.deepEqual(t, ['外', '卖', '外卖', 'm:美团', 'dir:expense', 'amt:b3', 'h:12', 'wd:5', 'mem:u1']);
   // extras 不走归一化：冒号、大小写、空格一律原样保留。
   assert.deepEqual(nb.tokenize('', ['m:7-ELEVEN 便利店']), ['m:7-ELEVEN 便利店']);
 });
@@ -58,7 +58,8 @@ test('① extrasFor / amountBucket：顺序与分桶边界固定', () => {
       merchant: '美团', direction: 'expense', channel: 'alipay',
       amountCents: 3500, hour: 12, weekday: 5, memberId: 'u1',
     }),
-    ['m:美团', 'dir:expense', 'ch:alipay', 'amt:b1', 'h:12', 'wd:5', 'mem:u1'],
+    ['m:美团', 'dir:expense', 'amt:b1', 'h:12', 'wd:5', 'mem:u1'],
+    '用什么付的（channel）不算：它说不出钱花在了什么上',
   );
   assert.deepEqual(nb.extrasFor({ direction: 'income' }), ['dir:income']);
   assert.deepEqual(nb.extrasFor({}), []);
@@ -189,8 +190,8 @@ test('③ p 相同时按 label 升序，保证跨语言实现输出同序', () =
 // ④ 序列化往返 ------------------------------------------------------------
 test('④ JSON 往返：字段齐全、预测逐位相同', () => {
   const m = nb.emptyModel();
-  nb.learn(m, nb.tokenize('星巴克拿铁', ['ch:alipay', 'amt:b1']), '餐饮');
-  nb.learn(m, nb.tokenize('地铁二号线', ['ch:unionpay']), '交通');
+  nb.learn(m, nb.tokenize('星巴克拿铁', ['h:12', 'amt:b1']), '餐饮');
+  nb.learn(m, nb.tokenize('地铁二号线', ['h:8']), '交通');
 
   const text = JSON.stringify(m);
   const back = nb.parse(text);

@@ -14,7 +14,7 @@
 //   POST   /ai/chat                 SSE：delta* → done | error
 //   POST   /ai/report?month=        SSE 同上，完成后落 ai_reports，done 里带 reportId
 //   GET    /ai/reports?month=       月报列表（新的在前）
-//   POST   /ai/classify             非流式 + JSON 解析，给自动记账兜底
+//   POST   /ai/classify             非流式 + JSON 解析：自动记账抓到的一笔，钱花在了什么上
 //
 // 三条红线：
 //   1. 密钥 AES-GCM 落库，出站响应里只有 hasKey/keyTail，错误消息里也要擦掉；
@@ -28,7 +28,7 @@
 //     名额在 finally 里还，客户端半路跑了也照还。
 //
 // 这几样挂在 ctx.ai 上给别的模块用（AI 导入，modules/asset_import.js）：
-//   ctx.ai = { pickProvider(id, {needVision}), takeToken(reqCtx), toUse(row), friendly(e, apiKey), withStreamSlot(fn) }
+//   ctx.ai = { pickProvider(id, {needVision}), takeToken(reqCtx), toUse(row), friendly(e, apiKey), withStreamSlot(fn), classifyPayment }
 
 const crypto = require('node:crypto');
 
@@ -38,11 +38,16 @@ const { rowToJson } = require('../lib/db');
 const { openSse } = require('../lib/sse');
 const { encrypt, decrypt } = require('../lib/secret');
 const { logActivity } = require('../lib/activity');
+const { redactPii } = require('../lib/redact');
+const { normalizeName } = require('../lib/perks_schema');
+const { shopOf } = require('../lib/subscription_detect');
+const { spendHabits, leansOn } = require('../lib/spend_habits');
 const v = require('../lib/validate');
 const { judgeVisionAnswer } = require('../lib/vision_probe');
 
 const providers = require('./ai_providers');
 const prompts = require('./ai_prompts');
+const { currentSettings } = require('./settings');
 const stats = require('./stats');
 
 const MAX_MESSAGES = 40;
@@ -50,7 +55,13 @@ const MAX_MESSAGE_CHARS = 8000;
 const CHAT_MAX_BODY = 1024 * 1024; // 40 条 × 8000 字，中文 3 字节 —— 默认 64KB 不够
 const CHAT_MAX_TOKENS = 2048;
 const REPORT_MAX_TOKENS = 3000;
-const CLASSIFY_MAX_TOKENS = 300;
+/** 答案不到 100 个 token；给带思考的模型留点余量，不然还没开口就用完了。 */
+const CLASSIFY_MAX_TOKENS = 1000;
+/** 手机上弹着通知、快捷指令也在等：过了这么久就不等了，照本地认出来的记。 */
+const CLASSIFY_TIMEOUT_MS = 12000;
+/** 没有凭据（说不出凭的是哪几个字）的猜测，把握最多这么高：过不了自动入账的门槛。这个钟点几乎总花在这上面的，放宽到第二个数。 */
+const GUESS_CAP = 0.6;
+const HABIT_CAP = 0.8;
 const TEST_MAX_TOKENS = 8;
 /** 看图探测的输出上限：答一个颜色词够了，但给带思考的模型留点余量（8 个 token 常常还没开口就用完了）。 */
 const VISION_TEST_MAX_TOKENS = 64;
@@ -164,11 +175,11 @@ module.exports = (ctx) => {
   }
 
   /** 给用户看的失败原因，顺手把密钥擦掉（上游 401 的正文有时会回显它）。 */
-  function friendly(e, apiKey) {
+  function friendly(e, apiKey, timeoutMs = providers.TIMEOUT_MS) {
     let msg;
     if (e instanceof providers.UpstreamError) msg = e.message;
     else if (e && e.name === 'IdleTimeoutError') msg = e.message;
-    else if (e && e.name === 'TimeoutError') msg = `上游 ${Math.round(providers.TIMEOUT_MS / 1000)} 秒没有响应`;
+    else if (e && e.name === 'TimeoutError') msg = `上游 ${Math.round(timeoutMs / 1000)} 秒没有响应`;
     else if (e && e.name === 'AbortError') msg = '请求已取消';
     else msg = (e && e.message ? String(e.message) : '未知错误').slice(0, 300);
     if (apiKey && apiKey.length >= 6) msg = msg.split(apiKey).join('***');
@@ -567,21 +578,31 @@ module.exports = (ctx) => {
     });
   }
 
-  async function classify(req, res, reqCtx) {
-    takeToken(reqCtx);
-    const b = v.body(reqCtx.body);
-    const input = {
-      text: v.str(b.text, 'text', { max: 2000 }),
-      merchant: v.optStr(b.merchant, 'merchant', { max: 200 }),
-      amountCents: v.optInt(b.amountCents, 'amountCents', { min: 0, max: 1e14 }),
-    };
-    if (!v.isObject(b.candidates)) v.bad('candidates', 'candidates 必须是 {categories, funds}');
-    const candidates = {
-      categories: readCandidates(b.candidates.categories, 'categories'),
-      funds: readCandidates(b.candidates.funds, 'funds'),
-    };
-    const row = pickProvider(b.providerId);
+  /** 余额用不着，也不该给出去。 */
+  const BALANCE = /((?:余额|额度|结余|结存|剩余|可用)\D{0,8})\d[\d,]*(?:\.\d+)?/g;
+  const masked = (text) => redactPii(text).text.replace(BALANCE, '$1***');
+
+  /** 凭的那几个字（quote）真写在店名或原文里，而且不只是个渠道名：「快捷支付」说的是怎么付的，不是买了什么。 */
+  function isCited(quote, input) {
+    const said = normalizeName(quote);
+    return said.length >= 2 && normalizeName(`${input.merchant ?? ''}${input.text}`).includes(said) && !!shopOf({ merchant: quote });
+  }
+
+  /**
+   * 这笔钱花在了什么上：让 AI 挑一个类别、一个板块。手机上抓到的、iPhone 送来的，规则没写、这家店也没一直这么记的，都来问它。
+   * 它说的把握不照单全收：说得出凭哪几个字（isCited）的才作数；凭几点、多少钱猜的，多半要等人确认。
+   * @param {{text: string, type: string, merchant?: string|null, amountCents?: number|null, occurredAt?: string|null}} payment
+   * @param {{categories: {id: string, name: string}[], funds: {id: string, name: string}[]}} candidates 只从这里面挑
+   * @throws {HttpError} 没有能用的渠道、上游出错、答的不是 JSON
+   */
+  async function classifyPayment(payment, candidates, { memberId, providerId = null }) {
+    const row = pickProvider(providerId);
     const use = toUse(row);
+    const merchant = shopOf({ merchant: payment.merchant })?.label ?? null;
+    const input = { ...payment, merchant: merchant && masked(merchant), text: masked(payment.text) };
+    const habits = spendHabits(db, { ...payment, memberId });
+    const defaultFund = currentSettings(db).capture.defaultFundId
+      || db.get('SELECT id FROM funds WHERE is_default = 1 AND deleted_at IS NULL LIMIT 1')?.id;
     // 原始通知文本可能带姓名、卡号 —— info 只记长度（spec §8）。
     log.info('ai', `分类 ${row.kind}/${row.model} 文本 ${input.text.length} 字 候选 ${candidates.categories.length}/${candidates.funds.length}`);
     log.debug('ai', `分类文本=${input.text} 商户=${input.merchant || ''}`);
@@ -590,12 +611,20 @@ module.exports = (ctx) => {
     try {
       out = await providers.complete(use, {
         system: prompts.CLASSIFY_SYSTEM,
-        messages: [{ role: 'user', content: prompts.CLASSIFY_PROMPT(input, candidates) }],
+        messages: [{
+          role: 'user',
+          content: prompts.CLASSIFY_PROMPT(
+            input,
+            { ...candidates, funds: candidates.funds.map((f) => ({ ...f, isDefault: f.id === defaultFund })) },
+            habits,
+          ),
+        }],
         maxTokens: CLASSIFY_MAX_TOKENS,
+        timeoutMs: CLASSIFY_TIMEOUT_MS,
         json: true,
       });
     } catch (e) {
-      throw new HttpError(502, 'ai_upstream', friendly(e, use.apiKey));
+      throw new HttpError(502, 'ai_upstream', friendly(e, use.apiKey, CLASSIFY_TIMEOUT_MS));
     }
 
     const parsed = parseLooseJson(out.text);
@@ -604,21 +633,44 @@ module.exports = (ctx) => {
       throw new HttpError(502, 'ai_bad_output', '模型没有按要求返回 JSON');
     }
     const pick = (value, list) => (list.some((c) => c.id === value) ? value : null);
+    const categoryId = pick(parsed.categoryId, candidates.categories);
+    // 没照要求写 evidence 的模型，写着是哪家店就当它凭的是店名。
+    const cited = isCited(typeof parsed.evidence === 'string' ? parsed.evidence : input.merchant, input);
+    const cap = cited ? 1 : leansOn(habits.moment, categoryId) ? HABIT_CAP : GUESS_CAP;
     const confidence = Number(parsed.confidence);
-    sendJson(res, 200, {
-      categoryId: pick(parsed.categoryId, candidates.categories),
+    return {
+      categoryId,
       fundId: pick(parsed.fundId, candidates.funds),
-      confidence: Number.isFinite(confidence) ? Math.min(1, Math.max(0, confidence)) : 0,
+      confidence: Number.isFinite(confidence) ? Math.min(cap, Math.max(0, confidence)) : 0,
       reason: typeof parsed.reason === 'string' ? parsed.reason.slice(0, 200) : null,
       providerId: row.id,
       model: row.model,
       usage: out.usage,
-    });
+    };
+  }
+
+  async function classify(req, res, reqCtx) {
+    takeToken(reqCtx);
+    const b = v.body(reqCtx.body);
+    const payment = {
+      text: v.str(b.text, 'text', { max: 2000 }),
+      // 老版本的 App 不带收支和时间。
+      type: v.isMissing(b.type) ? 'expense' : v.enumOf(b.type, 'type', ['expense', 'income']),
+      merchant: v.optStr(b.merchant, 'merchant', { max: 200 }),
+      amountCents: v.optInt(b.amountCents, 'amountCents', { min: 0, max: 1e14 }),
+      occurredAt: v.isMissing(b.occurredAt) ? null : v.isoInstant(b.occurredAt, 'occurredAt'),
+    };
+    if (!v.isObject(b.candidates)) v.bad('candidates', 'candidates 必须是 {categories, funds}');
+    const candidates = {
+      categories: readCandidates(b.candidates.categories, 'categories'),
+      funds: readCandidates(b.candidates.funds, 'funds'),
+    };
+    sendJson(res, 200, await classifyPayment(payment, candidates, { memberId: reqCtx.member.id, providerId: b.providerId }));
   }
 
   log.debug('ai', `限流 ${aiPerMin}/min/人，并发流上限 ${maxStreams}`);
 
-  ctx.ai = { pickProvider, takeToken, toUse, friendly, withStreamSlot };
+  ctx.ai = { pickProvider, takeToken, toUse, friendly, withStreamSlot, classifyPayment };
 
   return {
     name: 'ai',
