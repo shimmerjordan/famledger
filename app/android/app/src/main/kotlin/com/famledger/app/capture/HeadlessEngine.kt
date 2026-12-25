@@ -29,17 +29,22 @@ object HeadlessEngine {
     private const val STARTUP_TIMEOUT_MS = 45 * 1000L
     private const val MODEL_SYNC_INTERVAL_MS = 10 * 60 * 1000L
 
+    /** 引擎连着几次起不来就先歇着，下一件事来了再试。 */
+    private const val MAX_FAILURES = 3
+    private const val MAX_WAITING = 100
+
     private val main = Handler(Looper.getMainLooper())
     private var engine: FlutterEngine? = null
     private var plugin: CapturePlugin? = null
     private var ready = false
     private var starting = false
+    private var failures = 0
     private var inFlight = 0
     private var lastActivityAt = 0L
     private val queue = ArrayDeque<(CapturePlugin) -> Unit>()
 
     private val idleTeardown = Runnable { teardownIfIdle() }
-    private val startupTimeout = Runnable { onStartupTimeout() }
+    private var startupTimeout: Runnable? = null
 
     // ------------------------------------------------------------ 对外入口
 
@@ -48,7 +53,11 @@ object HeadlessEngine {
         val app = context.applicationContext
         post(app) { p ->
             p.invoke("onNotification", payload) { result ->
-                ResultNotifier.showOutcome(app, result as? Map<*, *>)
+                val outcome = result as? Map<*, *>
+                // Dart 真看过了才算看过：引擎没起来、处理出错的，下回接上监听时再给一遍。
+                val at = payload["postedAt"] as? Long
+                if (at != null && outcome != null && outcome["decision"] != "error") CapturePrefs.markSeen(app, at)
+                ResultNotifier.showOutcome(app, outcome)
             }
         }
     }
@@ -95,8 +104,11 @@ object HeadlessEngine {
     /** 监听刚连上：把引擎和模型预热好。 */
     fun warmUp(context: Context) = maybeSyncModel(context, force = true)
 
-    /** App 回到前台：最多每 10 分钟拉一次共享模型（spec §6「前台时轮询」）。 */
-    fun onAppForeground(context: Context) = maybeSyncModel(context, force = false)
+    /** App 回到前台：监听断了就接回来；最多每 10 分钟拉一次共享模型（spec §6「前台时轮询」）。 */
+    fun onAppForeground(context: Context) {
+        ListenerLink.check(context)
+        maybeSyncModel(context, force = false)
+    }
 
     private fun maybeSyncModel(context: Context, force: Boolean) {
         val app = context.applicationContext
@@ -111,6 +123,7 @@ object HeadlessEngine {
     private fun post(app: Context, work: (CapturePlugin) -> Unit) {
         main.post {
             queue.addLast(work)
+            if (queue.size > MAX_WAITING) queue.removeFirst()
             ensureEngine(app)
             flush()
         }
@@ -119,7 +132,7 @@ object HeadlessEngine {
     private fun ensureEngine(app: Context) {
         if (engine != null || starting) return
         starting = true
-        main.postDelayed(startupTimeout, STARTUP_TIMEOUT_MS)
+        startupTimeout = Runnable { onStartupTimeout(app) }.also { main.postDelayed(it, STARTUP_TIMEOUT_MS) }
         val loader = FlutterInjector.instance().flutterLoader()
         try {
             if (!loader.initialized()) loader.startInitialization(app)
@@ -127,9 +140,8 @@ object HeadlessEngine {
             loader.ensureInitializationCompleteAsync(app, null, main) { startEngine(app) }
         } catch (e: Exception) {
             Log.e(TAG, "flutter loader init failed", e)
-            starting = false
-            main.removeCallbacks(startupTimeout)
             queue.clear()
+            teardown()
         }
     }
 
@@ -143,7 +155,8 @@ object HeadlessEngine {
                 // Dart 调了 headlessReady
                 main.post {
                     ready = true
-                    main.removeCallbacks(startupTimeout)
+                    failures = 0
+                    startupTimeout?.let(main::removeCallbacks)
                     Log.i(TAG, "headless engine ready")
                     flush()
                 }
@@ -208,16 +221,18 @@ object HeadlessEngine {
         teardown()
     }
 
-    private fun onStartupTimeout() {
+    /** 起不来（刚开机、手机正忙）：排着的付款通知不能丢，拆了重来。 */
+    private fun onStartupTimeout(app: Context) {
         if (ready) return
-        Log.e(TAG, "headless engine did not become ready in ${STARTUP_TIMEOUT_MS / 1000}s, dropping ${queue.size} event(s)")
-        queue.clear()
+        Log.e(TAG, "headless engine did not become ready in ${STARTUP_TIMEOUT_MS / 1000}s, ${queue.size} event(s) waiting")
         teardown()
+        if (queue.isNotEmpty() && ++failures < MAX_FAILURES) ensureEngine(app) else failures = 0
     }
 
     private fun teardown() {
         main.removeCallbacks(idleTeardown)
-        main.removeCallbacks(startupTimeout)
+        startupTimeout?.let(main::removeCallbacks)
+        startupTimeout = null
         plugin?.dispose()
         plugin = null
         try {

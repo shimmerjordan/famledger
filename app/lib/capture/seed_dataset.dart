@@ -34,6 +34,9 @@ const List<String> kSeedCategoryNames = <String>[
   '转账收入',
 ];
 
+/// 其中收入那边的。
+const Set<String> kIncomeSeedCategories = <String>{'工资', '奖金', '理财', '退款', '转账收入'};
+
 /// 320 条中文种子样本。
 const List<SeedSample> kCaptureSeedSamples = <SeedSample>[
   SeedSample('美团外卖', '餐饮'),

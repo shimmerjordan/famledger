@@ -59,7 +59,7 @@ String? resolveDefaultAccountId(LedgerData ledger, CaptureSettings settings) {
 }
 
 /// `CaptureSettings.aiTrigger` 是服务端的字符串；认不出的值一律当
-/// `off`（老数据、拼写错误之类），别让脏数据悄悄打开 AI 兜底。
+/// `off`（老数据、拼写错误之类），别让脏数据悄悄打开 AI。
 AiTrigger aiTriggerOf(String raw) => switch (raw) {
   'manual' => AiTrigger.manual,
   'auto' => AiTrigger.auto,

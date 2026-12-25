@@ -1,7 +1,8 @@
 import 'dart:async';
 
 import '../../capture/classifier.dart';
-import '../../capture/pipeline.dart' show LearnSample;
+import '../../capture/merchant_memory.dart' show isNoticeLabel;
+import '../../capture/pipeline.dart' show LearnSample, kTransferNote;
 import '../../data/models/models.dart';
 import '../../data/repos/transactions_repo.dart';
 
@@ -46,7 +47,7 @@ List<Map<String, dynamic>> learnSamplesOf(
         LearnSample(
           text: _textOf(tx),
           features: CaptureFeatures(
-            merchant: _clip(tx.merchant?.trim() ?? ''),
+            merchant: _clip(_shopOf(tx)),
             direction: tx.type,
             amountCents: tx.amountCents,
             hour: tx.occurredAt.hour,
@@ -59,9 +60,13 @@ List<Map<String, dynamic>> learnSamplesOf(
   ];
 }
 
+/// 「交易提醒」「支付宝」不是哪家店：教了它，以后走支付宝的每一笔都跟着归过去。
+String _shopOf(Transaction tx) => isNoticeLabel(tx.merchant) ? '' : tx.merchant!.trim();
+
 String _textOf(Transaction tx) {
-  final merchant = tx.merchant?.trim() ?? '';
-  return merchant.isNotEmpty ? merchant : (tx.note?.trim() ?? '');
+  final shop = _shopOf(tx);
+  final note = tx.note?.trim() ?? '';
+  return shop.isNotEmpty || note == kTransferNote ? shop : note;
 }
 
 String _clip(String text) =>

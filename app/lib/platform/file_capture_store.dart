@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../capture/capture_types.dart';
 import '../capture/pipeline.dart';
+import '../capture/sightings.dart';
 
 /// 「最近捕获」日志的一条（设置页展示用，与 [CaptureRecord] 分开存：
 /// 忽略/重复的通知没有记录，但也该让用户看见「我看到了，没记」）。
@@ -32,7 +33,7 @@ class CaptureLogEntry {
   final String? transactionId;
   final int? amountCents;
 
-  /// expense | income
+  /// expense | income | transfer
   final String? type;
 
   CaptureLogEntry copyWith({
@@ -41,6 +42,8 @@ class CaptureLogEntry {
     String? decision,
     String? transactionId,
     bool clearTransactionId = false,
+    int? amountCents,
+    String? type,
   }) => CaptureLogEntry(
     at: at,
     package: package,
@@ -49,8 +52,8 @@ class CaptureLogEntry {
     decision: decision ?? this.decision,
     captureId: captureId,
     transactionId: clearTransactionId ? null : (transactionId ?? this.transactionId),
-    amountCents: amountCents,
-    type: type,
+    amountCents: amountCents ?? this.amountCents,
+    type: type ?? this.type,
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -157,9 +160,6 @@ abstract class LocalCaptureStore implements CaptureStore {
   static const int maxOps = 500;
   static const int maxLearnQueue = 200;
 
-  /// 按流水 id 反查捕获记录（撤销的墓碑也算）。
-  Future<String?> captureIdForTransaction(String transactionId);
-
   /// 离线动作队列（入队顺序）。
   Future<List<CaptureOp>> pendingOps();
   Future<void> enqueueOp(CaptureOp op);
@@ -188,16 +188,13 @@ abstract class LocalCaptureStore implements CaptureStore {
 
 /// 全在内存里：测试、设置页的「测试解析」（不落盘）用。
 class MemoryCaptureStore implements LocalCaptureStore {
-  final Map<String, DateTime> seen = {};
+  final List<Sighting> sightings = [];
   final Map<String, CaptureRecord> captures = {};
   final Map<String, Map<String, dynamic>> models = {};
   final List<CaptureLogEntry> log = [];
 
   @override
-  Future<DateTime?> lastSeen(String hash) async => seen[hash];
-
-  @override
-  Future<void> markSeen(String hash, DateTime at) async => seen[hash] = at;
+  Future<T> withSightings<T>(T Function(List<Sighting> seen) visit) async => visit(sightings);
 
   @override
   Future<void> saveCapture(CaptureRecord record) async => captures[record.captureId] = record;
@@ -215,10 +212,8 @@ class MemoryCaptureStore implements LocalCaptureStore {
   Future<void> saveModel(String key, Map<String, dynamic> json) async => models[key] = json;
 
   @override
-  Future<List<CaptureRecord>> pendingUploads() async => captures.values
-      .where((r) => r.needsRetry && r.transactionId == null && r.decision != CaptureDecision.ignored)
-      .toList()
-    ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  Future<List<CaptureRecord>> pendingUploads() async =>
+      captures.values.where((r) => r.needsUpload).toList()..sort((a, b) => a.createdAt.compareTo(b.createdAt));
 
   @override
   Future<List<CaptureLogEntry>> recent() async => List.unmodifiable(log);
@@ -289,7 +284,7 @@ class MemoryCaptureStore implements LocalCaptureStore {
 
 /// [CaptureStore] 的文件实现：`<应用支持目录>/capture/` 下几个 JSON 文件。
 ///
-/// - `seen.json`      去重哈希 → 最后一次见到的毫秒时间（超过一天的自动清掉）
+/// - `seen.json`      看过的付款通知（[Sighting]，旧的在前；过期的由 [recognize] 清）
 /// - `captures.json`  captureId → [CaptureRecord]（最多 [maxCaptures] 条，按时间淘汰）
 /// - `model_<key>.json` 朴素贝叶斯模型（category / fund）
 /// - `recent.json`    最近捕获日志，最多 [maxRecent] 条
@@ -308,7 +303,6 @@ class FileCaptureStore implements LocalCaptureStore {
 
   /// 忽略类日志最多留这么多条，别让微信聊天把真正的记账挤出列表。
   static const int maxIgnoredInRecent = 10;
-  static const Duration seenTtl = Duration(hours: 24);
 
   Future<void> _chain = Future<void>.value();
 
@@ -331,18 +325,11 @@ class FileCaptureStore implements LocalCaptureStore {
   // ------------------------------------------------------------ CaptureStore
 
   @override
-  Future<DateTime?> lastSeen(String hash) => _locked(() async {
-    final ms = (await _readMap(_seenFile))[hash];
-    return ms is num ? DateTime.fromMillisecondsSinceEpoch(ms.toInt()) : null;
-  });
-
-  @override
-  Future<void> markSeen(String hash, DateTime at) => _locked(() async {
-    final seen = await _readMap(_seenFile);
-    final cutoff = DateTime.now().subtract(seenTtl).millisecondsSinceEpoch;
-    seen.removeWhere((_, v) => v is! num || v.toInt() < cutoff);
-    seen[hash] = at.millisecondsSinceEpoch;
-    await _write(_seenFile, seen);
+  Future<T> withSightings<T>(T Function(List<Sighting> seen) visit) => _locked(() async {
+    final seen = (await _readList(_seenFile)).map(Sighting.fromJson).nonNulls.toList();
+    final out = visit(seen);
+    await _write(_seenFile, [for (final s in seen) s.toJson()]);
+    return out;
   });
 
   @override
@@ -398,11 +385,7 @@ class FileCaptureStore implements LocalCaptureStore {
       if (raw is! Map) continue;
       try {
         final record = CaptureRecord.fromJson(raw.cast<String, dynamic>());
-        if (record.needsRetry &&
-            record.transactionId == null &&
-            record.decision != CaptureDecision.ignored) {
-          out.add(record);
-        }
+        if (record.needsUpload) out.add(record);
       } catch (_) {
         // 坏掉的一条不影响别的
       }

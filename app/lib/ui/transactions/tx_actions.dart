@@ -32,6 +32,46 @@ void refreshTxLists(ProviderContainer container) => container
 /// 记、改、删一笔旧账，余额却没动时接在后面说的话（见 [Transaction.balanceHeld]）。
 const String balanceHeldNote = '账户余额是后来填准的，没再动它';
 
+/// 存好之后说的那句话。[done] 是「已记下 ¥35.00」「已确认」；早就记过的不这么说，替下了自动记的也说清楚。
+String savedText(Transaction saved, String done) {
+  String named(TxRef tx, String other) => tx.name.isEmpty ? other : '「${tx.name}」';
+  return [
+    if (saved.sameAs case final old?) '${named(old, '这笔钱')}已经记过了，没有再记' else done,
+    if (saved.replaced case final old?) '替下了自动记的${named(old, '那笔')}',
+    if (saved.balanceHeld) balanceHeldNote,
+  ].join('，');
+}
+
+/// 说一声存好了。替下了自动记的，或者早就记过、没有再记：多半就是同一笔；真是两笔的，这里一下就能都留。
+void showSaved(
+  ProviderContainer container,
+  ScaffoldMessengerState messenger,
+  TransactionsRepo repo,
+  Transaction saved,
+  String text,
+) {
+  if (saved.replaced == null && saved.sameAs == null) {
+    messenger.showSnackBar(SnackBar(content: Text(text)));
+    return;
+  }
+  showActionSnackBar(
+    messenger,
+    SnackBar(
+      content: Text(text),
+      action: SnackBarAction(
+        label: '两笔都留',
+        onPressed: () => undoTx(
+          container,
+          messenger,
+          () => repo.restore(saved.replaced?.id ?? saved.id),
+          done: '两笔都留着了',
+          failed: '没留成',
+        ),
+      ),
+    ),
+  );
+}
+
 /// 删一笔：立刻删，底部留一个「撤销」。删不掉就抛，由页面说明。
 Future<void> deleteTxWithUndo(BuildContext context, WidgetRef ref, Transaction tx) async {
   final container = ProviderScope.containerOf(context, listen: false);
@@ -40,16 +80,16 @@ Future<void> deleteTxWithUndo(BuildContext context, WidgetRef ref, Transaction t
   late final ({Future<void> Function() undo, bool balanceHeld}) deleted;
   final offline = await wentToOutbox(repo, () async => deleted = await repo.deleteWithUndo(tx.id));
   refreshTxViews(container);
-  final money = Money.format(tx.amountCents, currency: tx.currency);
+  final what = tx.needsAmount ? '这笔' : ' ${Money.format(tx.amountCents, currency: tx.currency)}';
   showActionSnackBar(
     messenger,
     SnackBar(
       content: Text(
-        ['已删除 $money', if (offline) '联网后同步' else if (deleted.balanceHeld) balanceHeldNote].join('，'),
+        ['已删除$what', if (offline) '联网后同步' else if (deleted.balanceHeld) balanceHeldNote].join('，'),
       ),
       action: SnackBarAction(
         label: '撤销',
-        onPressed: () => undoTx(container, messenger, deleted.undo, done: '已恢复 $money'),
+        onPressed: () => undoTx(container, messenger, deleted.undo, done: '已恢复$what'),
       ),
     ),
   );

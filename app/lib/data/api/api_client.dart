@@ -116,8 +116,9 @@ class ApiClient {
   Future<Map<String, dynamic>> get(String path, {Map<String, String>? query}) =>
       _send('GET', path, query: query);
 
-  Future<Map<String, dynamic>> post(String path, Object? body) =>
-      _send('POST', path, body: body, hasBody: true);
+  /// [timeout]：这一个请求等多久，不给就是本客户端的。
+  Future<Map<String, dynamic>> post(String path, Object? body, {Duration? timeout}) =>
+      _send('POST', path, body: body, hasBody: true, timeout: timeout);
 
   Future<Map<String, dynamic>> patch(String path, Object? body) =>
       _send('PATCH', path, body: body, hasBody: true);
@@ -199,6 +200,7 @@ class ApiClient {
     Map<String, String>? query,
     Object? body,
     bool hasBody = false,
+    Duration? timeout,
   }) async {
     final request = http.Request(method, uri(path, query));
     request.headers['accept'] = 'application/json';
@@ -217,7 +219,7 @@ class ApiClient {
       response = await _inner
           .send(request)
           .then(http.Response.fromStream)
-          .timeout(timeout);
+          .timeout(timeout ?? this.timeout);
     } catch (e) {
       throw _networkError(e);
     }

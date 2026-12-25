@@ -791,12 +791,10 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('paste-run')));
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('点击修改'), findsNothing);
-      expect(find.textContaining('点击打开处理'), findsNothing);
-      expect(find.textContaining('点这一行修改'), findsNWidgets(2));
-      expect(find.textContaining('美团 · 点这一行修改'), findsOneWidget);
+      expect(find.textContaining('点击'), findsNothing);
+      expect(find.textContaining('没写是哪家店 · 点这一行选类别'), findsOneWidget);
 
-      await tester.tap(find.textContaining('美团 · 点这一行修改'));
+      await tester.tap(find.textContaining('美团 · 点这一行选类别'));
       await tester.pumpAndSettle();
       expect(find.text('流水 tx-1'), findsOneWidget);
     });

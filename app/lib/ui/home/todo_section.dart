@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
 import '../../app/theme.dart';
+import '../../capture/merchant_memory.dart' show shopLabel;
 import '../../capture/pipeline.dart' show kTransferNote;
 import '../../core/dates.dart';
 import '../../core/money.dart';
@@ -13,6 +14,7 @@ import '../../data/models/models.dart';
 import '../../data/repos/backup_repo.dart';
 import '../../data/repos/ledger_repo.dart';
 import '../../data/repos/transactions_repo.dart';
+import '../../platform/capture_channel.dart';
 import '../../platform/capture_providers.dart';
 import '../assets/asset_providers.dart';
 import '../perks/perk_actions.dart';
@@ -21,6 +23,7 @@ import '../perks/perk_providers.dart';
 import '../transactions/tx_actions.dart';
 import '../transactions/tx_providers.dart';
 import '../transactions/tx_source.dart';
+import '../transactions/tx_tile.dart';
 import '../widgets/widgets.dart';
 
 /// 行尾是 48dp 的按钮：右边只留 4，图标的右缘正好落在页边距上。
@@ -72,6 +75,8 @@ class _TodoSectionState extends ConsumerState<TodoSection> {
     final total = math.max((stats?.pendingCount ?? 0) - _sinceCounted, pending.length);
     final shown = pending.take(_maxShown).toList();
     final rest = total - shown.length;
+    // 全是拿不准的（没写金额、没类别……）就不给：点了也确认不了一笔。
+    final canConfirmAll = total > 1 && (total > pending.length || !pending.every(TransactionsRepo.needsLook));
 
     final others = <Widget>[..._budgets(data, stats), ..._perks(data), ?_suggestions()];
     // 只藏一件就不藏了：「还有 1 件」那一行照样占地方。
@@ -113,7 +118,7 @@ class _TodoSectionState extends ConsumerState<TodoSection> {
             children: [
               SectionHeader(
                 '待处理',
-                trailing: total < 2
+                trailing: !canConfirmAll
                     ? null
                     : TextButton(
                         key: const ValueKey('todo-confirm-all'),
@@ -227,17 +232,28 @@ class _TodoSectionState extends ConsumerState<TodoSection> {
     );
   }
 
-  /// 能自动记账的手机上没打开，或者系统更新后被关掉了：不说的话，人会以为都在记着。
+  /// 能自动记账的手机上没打开，或者本来在记、现在停了、随时会停：不说的话，人会以为都在记着。
   Widget? _captureOff() {
-    if (!ref.watch(capturePlatformProvider).isSupported) return null;
-    if (ref.watch(listenerEnabledProvider).valueOrNull != false) return null;
-    const key = 'capture-off';
-    if (ref.watch(perkDismissedProvider).contains(key)) return null;
+    final state = ref.watch(captureStateProvider).valueOrNull;
+    final (key, title, detail) = switch (state) {
+      ListenerState.off => ('capture-off', '自动记账还没开', '打开后，支付通知一到就自己记上'),
+      ListenerState.fragile => ('capture-fragile', '自动记账随时会停', '「自启动」没开，划掉后台就不记了'),
+      // 停了要紧得多：收起来也只管这个月，下个月还停着就再说一次。
+      ListenerState.stopped => ('capture-stopped:${Dates.currentMonth()}', '自动记账停了', '权限被系统收回了，付的钱没记上'),
+      ListenerState.disconnected => (
+        'capture-lost:${Dates.currentMonth()}',
+        '自动记账断开了',
+        ref.watch(capturePlatformProvider).isSupported ? '系统没把通知交过来，付的钱没记上' : '一个礼拜没收到付款通知，看看快捷指令还开着没有',
+      ),
+      ListenerState.on || null => (null, '', ''),
+    };
+    if (key == null || ref.watch(perkDismissedProvider).contains(key)) return null;
     return _TodoRow(
       key: const ValueKey('todo-capture'),
       icon: Icons.notifications_off_outlined,
-      title: '自动记账还没开',
-      detail: '打开后，支付通知一到就自己记上',
+      color: state == ListenerState.off || state == ListenerState.fragile ? null : Theme.of(context).colorScheme.error,
+      title: title,
+      detail: detail,
       onTap: () => context.push('/settings/capture'),
       onDismiss: () => _dismiss(key),
     );
@@ -307,6 +323,7 @@ class _TodoSectionState extends ConsumerState<TodoSection> {
 
 /// 拿不准的是哪一点：说出来，点进去才知道改什么。
 String? _doubtOf(Transaction tx) {
+  if (tx.needsAmount) return '没写金额';
   if (tx.note == kTransferNote) return '疑似转账';
   if (tx.source == 'recurring') return '金额按上次估的';
   if (!tx.isTransfer && tx.categoryId == null) return '没归类';
@@ -314,7 +331,7 @@ String? _doubtOf(Transaction tx) {
 }
 
 /// 待确认的一行。机器记下的每一笔都标出「有多确定、从哪来」；点整行去改，点勾就是「对」。
-/// 「疑似转账」没有勾：点一下就成了花掉的，还信用卡会把消费又算一遍，得点进去选。
+/// 两种没有勾，得点进去：没写金额的要补个数；「疑似转账」点一下就成了花掉的，还信用卡会把消费又算一遍。
 class _PendingRow extends StatelessWidget {
   const _PendingRow({
     required this.tx,
@@ -337,12 +354,12 @@ class _PendingRow extends StatelessWidget {
     final category = ledger?.category(tx.categoryId);
     final fund = ledger?.fund(tx.fundId);
     final index = fund == null ? -1 : ledger!.funds.indexWhere((f) => f.id == fund.id);
-    final merchant = tx.merchant?.trim() ?? '';
+    final merchant = shopLabel(tx.merchant);
     final doubt = _doubtOf(tx);
     void open() => context.push('/transactions/${tx.id}');
     final facts = [
       if (merchant.isNotEmpty && doubt == null && category != null) category.name,
-      if (tx.confidence != null) '${(tx.confidence! * 100).round()}% 可信',
+      if ((tx.confidence ?? 0) > 0) '${(tx.confidence! * 100).round()}% 可信',
       if (tx.source != 'recurring' && tx.source != 'manual') '来自${txSourceName(tx)}',
       '${Dates.shortDay(tx.occurredAt)} ${Dates.timeLabel(tx.occurredAt)}',
     ].join(' · ');
@@ -363,12 +380,7 @@ class _PendingRow extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
             ),
           ),
-          const SizedBox(width: 8),
-          MultiCurrencyAmount(
-            tx.isExpense ? -tx.amountCents : tx.amountCents,
-            currency: tx.currency,
-            signed: tx.isIncome,
-          ),
+          if (!tx.needsAmount) ...[const SizedBox(width: 8), TxAmount(tx)],
         ],
       ),
       subtitle: error != null
@@ -386,8 +398,8 @@ class _PendingRow extends StatelessWidget {
             ),
       // 忙时转圈、再点不做事；不真的置灰：置灰的按钮不接点击，这一下会漏到整行上去打开详情。
       // 箭头也用按钮：和勾一样宽，几行的金额才对得齐。
-      trailing: tx.note == kTransferNote
-          ? IconButton(tooltip: '点开选', icon: const Icon(Icons.chevron_right), onPressed: open)
+      trailing: tx.needsAmount || tx.note == kTransferNote
+          ? IconButton(tooltip: tx.needsAmount ? '补上金额' : '点开选', icon: const Icon(Icons.chevron_right), onPressed: open)
           : IconButton(
               key: ValueKey('todo-confirm-${tx.id}'),
               tooltip: '确认',

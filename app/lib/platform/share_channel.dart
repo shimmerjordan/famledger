@@ -2,7 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 /// `com.famledger/share` —— 与 `ios/Runner/AppDelegate.swift` 里的 `PendingShareStore` 一一对应
-/// （契约见 `docs/ios.md` §2）。只有 iOS 注册了这个通道。
+/// （契约见 `docs/ios.md` §3）。只有 iOS 注册了这个通道。
 const String kShareChannelName = 'com.famledger/share';
 
 /// App Group 里攒着的一条待导入文本。

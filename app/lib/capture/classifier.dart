@@ -44,14 +44,14 @@ class ClassifierCandidate {
 ///
 /// 本地把它展开成 extras 喂给 [NaiveBayes]，同步时把**原始字段**发给
 /// `POST /model/learn`（服务端用 `nb.extrasFor` 自己再展开一遍）。
-/// 两边的取舍规则必须完全一致：`m:`/`dir:`/`ch:`/`mem:` 只在有值时出现，
-/// `amt:` 只在金额非空时出现，`h:`/`wd:` 恒有 —— 与 `server/src/lib/nb.js`
-/// 的 `extrasFor` 逐行对应（空串或 unknown 都不发，服务端就不会造出 `ch:`）。
+/// 两边的取舍规则必须完全一致：`m:`/`dir:`/`mem:` 只在有值时出现，`amt:` 只在
+/// 金额非空时出现，`h:`/`wd:` 恒有 —— 与 `server/src/lib/nb.js` 的 `extrasFor` 逐行对应。
+///
+/// 走哪个钱包、哪家银行付的不算特征：类别说的是花在了什么上，不是怎么付的。
 class CaptureFeatures {
   const CaptureFeatures({
     this.merchant = '',
     this.direction = '',
-    this.channel = '',
     this.amountCents,
     required this.hour,
     required this.weekday,
@@ -61,11 +61,10 @@ class CaptureFeatures {
   factory CaptureFeatures.of(ClassifyInput input) {
     final p = input.payment;
     return CaptureFeatures(
-      merchant: p.merchant,
+      merchant: isNoticeLabel(p.merchant) ? '' : p.merchant,
       // unknown 不是一个特征，发出去只会变成一个谁都有的噪声 token。
       direction:
           p.direction == PayDirection.unknown ? '' : p.direction.name,
-      channel: p.channel == 'unknown' ? '' : p.channel,
       amountCents: p.amountCents,
       hour: p.occurredAt.hour,
       weekday: p.occurredAt.weekday,
@@ -77,7 +76,6 @@ class CaptureFeatures {
 
   /// expense|income|transfer（unknown 与空串一样，不产生特征）
   final String direction;
-  final String channel;
   final int? amountCents;
   final int hour;
 
@@ -88,7 +86,6 @@ class CaptureFeatures {
   List<String> get extras => <String>[
         if (merchant.isNotEmpty) 'm:$merchant',
         if (direction.isNotEmpty) 'dir:$direction',
-        if (channel.isNotEmpty) 'ch:$channel',
         if (amountCents != null) 'amt:${Classifier.amountBucket(amountCents!)}',
         'h:$hour',
         'wd:$weekday',
@@ -98,7 +95,6 @@ class CaptureFeatures {
   Map<String, dynamic> toJson() => <String, dynamic>{
         if (merchant.isNotEmpty) 'merchant': merchant,
         if (direction.isNotEmpty) 'direction': direction,
-        if (channel.isNotEmpty) 'channel': channel,
         if (amountCents != null) 'amountCents': amountCents,
         'hour': hour,
         'weekday': weekday,
@@ -109,7 +105,6 @@ class CaptureFeatures {
       CaptureFeatures(
         merchant: (json['merchant'] as String?) ?? '',
         direction: (json['direction'] as String?) ?? '',
-        channel: (json['channel'] as String?) ?? '',
         amountCents: (json['amountCents'] as num?)?.toInt(),
         hour: (json['hour'] as num?)?.toInt() ?? 0,
         weekday: (json['weekday'] as num?)?.toInt() ?? 1,
@@ -137,6 +132,8 @@ class ClassifyResult {
     this.accountGuessed = false,
     required this.confidence,
     required this.reason,
+    this.settled = false,
+    this.fundSettled = false,
   });
 
   final String? categoryId;
@@ -147,8 +144,14 @@ class ClassifyResult {
   final bool accountGuessed;
   final double confidence;
 
-  /// `rule:<id>` | `nb` | `ai` | `default`
+  /// `rule:<id>` | `memory` | `nb` | `ai` | `default`
   final String reason;
+
+  /// 类别是人定过的：规则写着，或者这家店一直这么记。不用再问 AI。
+  final bool settled;
+
+  /// 板块是人定过的：AI 说的是别的也不改。
+  final bool fundSettled;
 
   ClassifyResult copyWith({
     String? categoryId,
@@ -164,6 +167,8 @@ class ClassifyResult {
         accountGuessed: accountId == null && accountGuessed,
         confidence: confidence ?? this.confidence,
         reason: reason ?? this.reason,
+        settled: settled,
+        fundSettled: fundSettled,
       );
 }
 
@@ -200,7 +205,7 @@ class Classifier {
   /// 同一家店以前记在哪；没有（老服务端、还没拉到）就跳过这一步。
   final MerchantMemory? memory;
 
-  /// NB 特征：商户、方向、渠道、金额桶、小时、星期、成员。
+  /// NB 特征：商户、方向、金额桶、小时、星期、成员。
   static List<String> featureExtras(ClassifyInput input) =>
       CaptureFeatures.of(input).extras;
 
@@ -238,12 +243,18 @@ class Classifier {
       accountId ??= rule.accountId;
     }
 
-    final tokens = NaiveBayes.tokenize(modelText(input), featureExtras(input));
+    final said = modelText(input);
+    // 一个说得清花在哪的字都没有，就不问模型：剩下的几点、多少钱，问出来的只是「平时记得最多的那类」。
+    final tokens = said.isEmpty ? const <String>[] : NaiveBayes.tokenize(said, featureExtras(input));
+    List<Prediction> ask(NaiveBayes model) =>
+        tokens.isNotEmpty && model.isReliable ? model.predict(tokens) : const <Prediction>[];
     // 逐字段置信度：规则给的字段是 1.0（用户自己写的），模型给的字段用后验，
     // 设置里的默认基金不是「猜的」也算 1.0。只有规则钉死了**类别**，
     // 整条才可能满信；规则只指定账户时，低置信的类别照样进待确认。
     var categoryConfidence = categoryId == null ? 0.0 : 1.0;
     var fundConfidence = 1.0;
+    var settled = categoryId != null;
+    var fundSettled = fundId != null;
     var usedModel = false;
     var usedMemory = false;
 
@@ -257,15 +268,16 @@ class Classifier {
       // 疑似转账等人来选转到哪，没有类别可猜。规则写了的照旧。
       categoryConfidence = 1.0;
     } else if (categoryId == null) {
-      final known = _known(habit?.categoryId, categories.where((c) => c.fits(type)));
+      final usable = categories.where((c) => c.fits(type)).toList();
+      final known = _known(habit?.categoryId, usable);
       final preds = [
-        if (categoryModel.isReliable)
-          for (final p in categoryModel.predict(tokens))
-            if (!isWrongSide(p.label, type)) p,
+        for (final p in ask(categoryModel))
+          if (_known(p.label, usable) != null) p,
       ];
       if (known != null && (habit!.stable || preds.isEmpty || preds.first.p <= trust)) {
         categoryId = known;
         categoryConfidence = trust;
+        settled = habit.stable;
         usedMemory = true;
       } else if (preds.isNotEmpty) {
         categoryConfidence = preds.first.p;
@@ -277,10 +289,15 @@ class Classifier {
     }
     if (fundId == null) {
       final known = _known(habit?.fundId, funds);
-      final preds = fundModel.isReliable ? fundModel.predict(tokens) : const <Prediction>[];
+      final best = ask(fundModel).take(1);
+      final preds = [
+        for (final p in best)
+          if (_known(p.label, funds) != null) p, // 学的那个板块没了，就当它没说，用默认的
+      ];
       if (known != null && (habit!.stable || preds.isEmpty || preds.first.p <= trust)) {
         fundId = known;
         fundConfidence = trust;
+        fundSettled = habit.stable;
         usedMemory = true;
       } else if (preds.isNotEmpty) {
         fundId = preds.first.label;
@@ -325,6 +342,8 @@ class Classifier {
       accountGuessed: !accountKnown && accountId != null,
       confidence: (confidence * 1000).round() / 1000,
       reason: reasons.isEmpty ? 'default' : reasons.join('+'),
+      settled: settled,
+      fundSettled: fundSettled,
     );
   }
 
@@ -335,7 +354,7 @@ class Classifier {
     _ => memory?.find('expense', input.payment.merchant),
   };
 
-  /// 缓存里的记忆可能比主数据旧：指向的类别 / 板块已经归档、删掉了就当没有。
+  /// 缓存里的记忆、学过的模型可能比主数据旧：指向的类别 / 板块已经归档、删掉了，或者服务器重建过，就当没有。
   static String? _known(String? id, Iterable<ClassifierCandidate> among) =>
       id != null && among.any((c) => c.id == id) ? id : null;
 
@@ -384,12 +403,30 @@ class Classifier {
   String? _accountOfApp(ClassifyInput input) =>
       accounts.where((a) => a.packages.contains(input.payment.sourceApp)).firstOrNull?.id;
 
-  /// 喂给 NB 的文本：有商户就只用商户。
+  /// 喂给 NB 的文本：哪家店。
   ///
-  /// 种子样本是「商户关键词 → 类别」的短文本，拿整条通知去预测会产生
-  /// train/serve skew（「元」「成功」这类噪声字压过商户词）。
-  static String modelText(ClassifyInput input) =>
-      input.payment.merchant.isNotEmpty ? input.payment.merchant : input.rawText;
+  /// 没写店名的，只挑原文里说得清花在哪的词（「话费充值」「停车费」「工资」）。整条拿去不行：「支付」「成功」「尾号」
+  /// 说的是怎么付的，压得过真正有用的那个词。一个都没有就是空串 —— 不猜，问 AI，再不行等人来挑。
+  static String modelText(ClassifyInput input) {
+    final payment = input.payment;
+    if (!isNoticeLabel(payment.merchant)) return payment.merchant;
+    final text = input.rawText.toLowerCase().replaceAll('交通银行', '');
+    final words = payment.type == 'income' ? _incomeWords : _expenseWords;
+    return words.where(text.contains).join(' ');
+  }
+
+  static final Set<String> _incomeWords = _wordsOf(kIncomeSeedCategories.contains);
+  static final Set<String> _expenseWords = _wordsOf((c) => c != '其他' && !kIncomeSeedCategories.contains(c));
+
+  static Set<String> _wordsOf(bool Function(String category) isMine) {
+    final seeds = kCaptureSeedSamples.where((s) => isMine(s.category)).toList();
+    return {
+      for (final s in seeds) s.text.toLowerCase(),
+      // 类别名也算，得是种子里也只这么用的（「工资」「宠物」）；「医疗险」归在保险，光写着「医疗」就说不准。
+      for (final name in kSeedCategoryNames)
+        if (seeds.any((s) => s.text.contains(name)) && seeds.every((s) => s.category == name || !s.text.contains(name))) name,
+    };
+  }
 
   void learn(ClassifyInput input, {String? categoryId, String? fundId}) =>
       learnRaw(
@@ -406,6 +443,7 @@ class Classifier {
     String? categoryId,
     String? fundId,
   }) {
+    if (rawText.isEmpty) return;
     final tokens = NaiveBayes.tokenize(rawText, extras);
     if (categoryId != null) categoryModel.learn(tokens, categoryId);
     if (fundId != null) fundModel.learn(tokens, fundId);

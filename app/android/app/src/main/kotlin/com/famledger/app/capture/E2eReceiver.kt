@@ -16,7 +16,10 @@ import com.famledger.app.BuildConfig
  *   adb shell am broadcast -a com.famledger.app.E2E_ACTION -n com.famledger.app/.capture.E2eReceiver \
  *       --es captureId cap-… --es action reply --es text 宠物
  *   adb shell am broadcast -a com.famledger.app.E2E_NOTIFY -n com.famledger.app/.capture.E2eReceiver \
- *       --es package com.eg.android.AlipayGphone --es title 支付宝 --es text '你有一笔35.00元的支出，来自美团'
+ *       --es package com.eg.android.AlipayGphone --es title 支付宝 --es text '你有一笔35.00元的支出，来自美团' \
+ *       [--es id 通知编号] [--es more 别处写的字] [--ez summary true] [--ez fresh true]
+ *   adb shell am broadcast -a com.famledger.app.E2E_UNBIND -n com.famledger.app/.capture.E2eReceiver
+ *       （断开监听、杀掉自己，变成「授权开着却收不到通知」的样子）
  *
  * 结果打在 logcat 的 `FamLedgerE2E` 标签下。
  */
@@ -59,18 +62,27 @@ class E2eReceiver : BroadcastReceiver() {
                 HeadlessEngine.dispatchAction(app, captureId, action, intent.getStringExtra("text"), done)
             }
             ACTION_NOTIFY -> {
+                val now = System.currentTimeMillis()
                 HeadlessEngine.dispatchNotification(
                     app,
                     mapOf(
-                        "id" to "e2e-${System.currentTimeMillis()}",
+                        "id" to (intent.getStringExtra("id") ?: "e2e-$now"),
                         "package" to (intent.getStringExtra("package") ?: "com.eg.android.AlipayGphone"),
                         "title" to (intent.getStringExtra("title") ?: ""),
                         "text" to (intent.getStringExtra("text") ?: ""),
                         "bigText" to (intent.getStringExtra("bigText") ?: ""),
-                        "postedAt" to System.currentTimeMillis(),
+                        "more" to listOfNotNull(intent.getStringExtra("more")),
+                        "postedAt" to now,
+                        "when" to now,
+                        "summary" to intent.getBooleanExtra("summary", false),
+                        "fresh" to intent.getBooleanExtra("fresh", false),
                     ),
                 )
                 done(mapOf("queued" to true))
+            }
+            ACTION_UNBIND -> {
+                app.startService(Intent(ACTION_UNBIND).setComponent(CaptureListenerService.componentName(app)))
+                done(mapOf("unbinding" to true))
             }
             else -> done(mapOf("error" to "unknown action"))
         }
@@ -81,5 +93,6 @@ class E2eReceiver : BroadcastReceiver() {
         const val ACTION_LOGIN = "com.famledger.app.E2E_LOGIN"
         const val ACTION_ACTION = "com.famledger.app.E2E_ACTION"
         const val ACTION_NOTIFY = "com.famledger.app.E2E_NOTIFY"
+        const val ACTION_UNBIND = "com.famledger.app.E2E_UNBIND"
     }
 }

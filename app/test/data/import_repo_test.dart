@@ -148,7 +148,7 @@ void main() {
       expect(base64Decode(body['data'] as String), bytes);
 
       expect(preview.source, 'alipay');
-      expect(preview.channel, 'alipay');
+      expect(preview.bill, '支付宝账单');
       expect(preview.sourceLabel, '支付宝账单');
       expect([preview.total, preview.importable, preview.skipped], [2, 1, 1]);
       final first = preview.rows.first;
@@ -213,13 +213,13 @@ void main() {
       expect(ImportRepo.fits('a.csv', ImportRepo.maxFileBytes), isFalse);
     });
 
-    test('模板没有渠道：channel 为空，训练样本不带 ch 特征', () {
+    test('模板不是哪家的账单', () {
       final preview = ImportPreview.fromJson({
         'source': 'template',
         'sourceLabel': '通用模板',
         'rows': [],
       });
-      expect(preview.channel, '');
+      expect(preview.bill, isNull);
     });
   });
 
@@ -247,7 +247,6 @@ void main() {
 
       final result = await repo.submit(
         items,
-        channel: 'alipay',
         memberId: 'm1',
         onProgress: (done, total) {
           expect(total, 450);
@@ -287,7 +286,6 @@ void main() {
 
       final result = await repo.submit(
         items,
-        channel: 'alipay',
         memberId: 'm1',
       );
 
@@ -333,7 +331,6 @@ void main() {
 
       final result = await repo.submit(
         items,
-        channel: 'wechat',
         memberId: 'm1',
       );
 
@@ -346,7 +343,6 @@ void main() {
           'text': '美团',
           'merchant': '美团',
           'direction': 'expense',
-          'channel': 'wechat',
           'amountCents': 100,
           'hour': 21,
           'weekday': 7,
@@ -356,7 +352,6 @@ void main() {
         {
           'text': '超市采购',
           'direction': 'expense',
-          'channel': 'wechat',
           'amountCents': 200,
           'hour': 21,
           'weekday': 7,
@@ -381,7 +376,7 @@ void main() {
 
       final result = await repoWith(
         batchServer(seen),
-      ).submit(items, channel: 'alipay', memberId: 'm1');
+      ).submit(items, memberId: 'm1');
       expect(
         bodiesOf(
           seen,
@@ -418,7 +413,6 @@ void main() {
             categoryChanged: true,
           ),
         ],
-        channel: 'alipay',
         memberId: 'm1',
       );
       expect(result.created, 1);
@@ -432,14 +426,13 @@ void main() {
         row: row(1, merchant: long),
         categoryId: 'c1',
         categoryChanged: true,
-      ).learnSample(channel: '', memberId: '').toJson();
+      ).learnSample(memberId: '').toJson();
       final text = sample['text'] as String;
       final merchant = sample['merchant'] as String;
       expect(text.length, lessThanOrEqualTo(500));
       expect(merchant.length, lessThanOrEqualTo(100));
       expect(text.runes.every((r) => r == 0x1F600), isTrue);
       expect(merchant.runes.every((r) => r == 0x1F600), isTrue);
-      expect(sample.containsKey('channel'), isFalse);
       expect(sample.containsKey('memberId'), isFalse);
     });
   });

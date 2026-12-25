@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
+import '../../capture/merchant_memory.dart' show shopLabel;
 import '../../core/dates.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
@@ -350,12 +351,7 @@ class _Row extends StatelessWidget {
             amount: FittedBox(
               fit: BoxFit.scaleDown,
               alignment: Alignment.centerRight,
-              child: MultiCurrencyAmount(
-                tx.isExpense ? -tx.amountCents : tx.amountCents,
-                currency: tx.currency,
-                signed: tx.isIncome,
-                color: tx.status == 'void' ? muted : null,
-              ),
+              child: TxAmount(tx),
             ),
           ),
         ),
@@ -379,7 +375,7 @@ class _Merchant extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final merchant = tx.merchant ?? '';
+    final merchant = shopLabel(tx.merchant);
     final note = tx.note ?? '';
     final primary = merchant.isNotEmpty ? merchant : note;
     final secondary = merchant.isNotEmpty && note.isNotEmpty ? note : '';

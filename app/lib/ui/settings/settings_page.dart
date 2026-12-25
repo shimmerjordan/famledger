@@ -8,6 +8,7 @@ import '../../app/shell.dart';
 import '../../app/theme.dart';
 import '../../app/theme_mode.dart';
 import '../../core/colors.dart';
+import '../../platform/capture_channel.dart';
 import '../../platform/capture_providers.dart';
 import '../assets/asset_widgets.dart' show DetailPane;
 import '../recurring/recurring_page.dart';
@@ -39,8 +40,7 @@ class SettingsPage extends ConsumerWidget {
     final wide = widthClassOf(context) == WidthClass.expanded;
     final selected = wide ? ref.watch(selectedSettingsProvider) : null;
     // 查不到就当不知道，不说。
-    final captureOff =
-        ref.watch(capturePlatformProvider).isSupported && ref.watch(listenerEnabledProvider).valueOrNull == false;
+    final capture = ref.watch(captureStateProvider).valueOrNull;
 
     final children = <Widget>[
         _Profile(
@@ -68,7 +68,12 @@ class SettingsPage extends ConsumerWidget {
             Icons.auto_awesome_outlined,
             '自动记账',
             '/settings/capture',
-            note: captureOff ? '没开' : null,
+            note: switch (capture) {
+              ListenerState.off => '没开',
+              ListenerState.fragile => '自启动没开',
+              ListenerState.stopped || ListenerState.disconnected => '停了',
+              ListenerState.on || null => null,
+            },
             selected: selected,
           ),
           _Entry(Icons.event_repeat, '周期账单', '/settings/recurring', selected: selected),

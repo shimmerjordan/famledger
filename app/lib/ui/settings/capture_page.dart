@@ -14,15 +14,17 @@ import '../../platform/capture_channel.dart';
 import '../../platform/capture_dry_run.dart';
 import '../../platform/capture_providers.dart';
 import '../../platform/file_capture_store.dart';
+import '../../platform/http_capture_api.dart';
 import '../../platform/share_import.dart';
 import '../ai/ai_controls.dart';
 import '../widgets/widgets.dart';
 import 'capture_apps_sheet.dart';
+import 'capture_iphone.dart';
 import 'capture_widgets.dart';
 
 /// 自动记账：在不在记、看哪些应用、按什么规则记；装好之后不动的参数都在「高级」里，最后是最近捕获。
 ///
-/// Android 之外没有通知可读，只剩规则和「高级」（iOS 另有分享/快捷指令的入口）。
+/// 安卓上 App 自己读通知。iPhone 不让读，由快捷指令送到服务端（[IphoneCapture]），网页上看到的也是这一套；iOS 另有分享、剪贴板的入口。
 class CapturePage extends ConsumerStatefulWidget {
   const CapturePage({super.key});
 
@@ -59,6 +61,9 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
   String? _clipboardTxId;
   bool _importing = false;
 
+  /// 从这页去过系统设置：回来还是没开，多半是被「受限制的设置」拦下了。
+  bool _wentToSettings = false;
+
   /// 拖动滑条时的临时值；松手后 PATCH，成功前一直显示它。
   double? _threshold;
   bool _savingSettings = false;
@@ -84,7 +89,17 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
   }
 
   Future<void> _refreshStatus() async {
-    ref.invalidate(listenerEnabledProvider);
+    if (!ref.read(capturePlatformProvider).isSupported) {
+      ref.invalidate(inboxProvider);
+      try {
+        await ref.read(inboxProvider.future);
+      } catch (_) {
+        // 取不到的原因，页面上会说。
+      }
+      return;
+    }
+    ref.invalidate(listenerStateProvider);
+    ref.invalidate(deviceInfoProvider);
     ref.invalidate(notificationPermissionProvider);
     ref.invalidate(allowedPackagesProvider);
     ref.invalidate(recentCapturesProvider);
@@ -155,6 +170,7 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
         ledger: ledger,
         settings: settings,
         memberId: memberId,
+        ai: HttpCaptureApi(ref.read(apiProvider), aiEnabled: settings.aiTrigger == 'auto', providerId: settings.aiProviderId),
         memory: ref.read(merchantMemoryProvider).valueOrNull,
         modelSource: store,
       );
@@ -212,7 +228,7 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
   Widget build(BuildContext context) {
     final platform = ref.watch(capturePlatformProvider);
     final supported = platform.isSupported;
-    final ios = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+    final isIphone = defaultTargetPlatform == TargetPlatform.iOS;
 
     final list = ReadableListView(
       maxWidth: 720,
@@ -223,44 +239,73 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
           ..._status(platform),
           _allowedRow(),
           _rulesRow(),
-          ?_miuiRow(platform),
+          ?_noAiRow(),
+          ?_autoStartRow(platform),
         ] else ...[
-          CapturePlatformNotice(isWeb: kIsWeb),
-          if (ios) ...[
+          const IphoneCapture(),
+          if (!isIphone)
+            const ListTile(
+              leading: Icon(Icons.android),
+              title: Text('安卓手机不用照上面设'),
+              subtitle: Text('装上家账 App，在 App 的「自动记账」里打开就行'),
+            ),
+          if (isIphone && !kIsWeb) ...[
             const SizedBox(height: LedgerLayout.groupGap),
             _iosImportSection(),
             const SizedBox(height: LedgerLayout.groupGap),
           ],
           _rulesRow(),
+          ?_noAiRow(),
         ],
         _advanced(supported),
         if (supported) ...[
           const SizedBox(height: LedgerLayout.groupGap),
           _recentSection(),
-        ],
+        ] else
+          const IphoneRecent(),
       ],
     );
     return Scaffold(
       appBar: AppBar(title: const Text('自动记账')),
-      body: supported ? RefreshIndicator(onRefresh: _refreshStatus, child: list) : list,
+      body: RefreshIndicator(onRefresh: _refreshStatus, child: list),
     );
+  }
+
+  void _openListenerSettings() {
+    setState(() => _wentToSettings = true);
+    ref.read(capturePlatformProvider).openListenerSettings();
   }
 
   /// 在不在记：正常就一行；哪儿没开就只说哪儿，右边直接给按钮。
   List<Widget> _status(CapturePlatform platform) {
-    final enabled = ref.watch(listenerEnabledProvider);
+    final listener = ref.watch(listenerStateProvider);
+    final state = listener.valueOrNull ?? ListenerState.off;
+    final isGranted = state != ListenerState.off && state != ListenerState.stopped;
+    final device = ref.watch(deviceInfoProvider).valueOrNull ?? const DeviceInfo();
+    // 安卓 13 起，安装包装的应用要先解锁才给开；锁在被拦过一次之后才看得见。
+    final mayBeLocked = _wentToSettings && !isGranted && device.sdkInt >= 33;
     final nothingAllowed = ref.watch(allowedPackagesProvider).valueOrNull?.isEmpty ?? false;
     final permission = ref.watch(notificationPermissionProvider).valueOrNull;
     return [
-      if (enabled.isLoading && !enabled.hasValue)
+      if (listener.isLoading && !listener.hasValue)
         const CaptureStatusTile(title: '自动记账', subtitle: '正在检查…', ok: false, pending: true)
-      else if (!(enabled.valueOrNull ?? false))
+      else if (!isGranted)
         CaptureStatusTile(
-          title: '自动记账还没开',
-          subtitle: '在系统里打开「通知使用权」，家账才读得到支付通知',
+          title: state == ListenerState.stopped ? '自动记账停了' : '自动记账还没开',
+          subtitle: state == ListenerState.stopped
+              ? '系统收回了「通知使用权」，重新打开就接着记'
+              : '在系统里打开「通知使用权」，家账才读得到支付通知',
           ok: false,
           actionLabel: '去开启',
-          onAction: platform.openListenerSettings,
+          onAction: _openListenerSettings,
+        )
+      else if (state == ListenerState.disconnected)
+        CaptureStatusTile(
+          title: '自动记账断开了',
+          subtitle: '权限开着，系统却不把通知交过来。到系统里把「通知使用权」关掉再打开，就接上了',
+          ok: false,
+          actionLabel: '去设置',
+          onAction: _openListenerSettings,
         )
       else if (nothingAllowed)
         CaptureStatusTile(
@@ -276,6 +321,23 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
           subtitle: '支付通知一到就记下来，拿不准的进「待确认」',
           ok: true,
         ),
+      if (state == ListenerState.fragile)
+        CaptureStatusTile(
+          title: '自启动没开',
+          subtitle: '划掉后台、更新家账或者重启手机以后，小米就不让它接着记了，要等你再打开家账。到应用信息里把「自启动」打开',
+          ok: false,
+          actionLabel: '去开启',
+          onAction: platform.openAppDetails,
+        ),
+      if (mayBeLocked)
+        CaptureStatusTile(
+          title: '开关打不开？',
+          subtitle:
+              '系统会拦住不是从应用商店装的应用。拦过一次以后，在应用信息${device.isMiui ? '最下面的「高级设置」' : '右上角 ⋮ '}里点「允许受限制的设置」，再回来开',
+          ok: false,
+          actionLabel: '应用信息',
+          onAction: platform.openAppDetails,
+        ),
       if (permission == NotificationPermission.denied)
         CaptureStatusTile(
           title: '通知权限没开',
@@ -283,6 +345,12 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
           ok: false,
           actionLabel: '允许',
           onAction: platform.requestNotificationPermission,
+        )
+      else if (device.resultsTaken)
+        const CaptureStatusTile(
+          title: '结果通知被别的应用收走了',
+          subtitle: '短信转发器、MacroDroid 这类应用能替你清通知。在它那里把家账排除掉，才看得到记账结果和「正确 / 修改」按钮',
+          ok: false,
         ),
     ];
   }
@@ -311,17 +379,29 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
     );
   }
 
-  Widget? _miuiRow(CapturePlatform platform) {
-    final device = ref.watch(deviceInfoProvider).valueOrNull;
-    if (device == null || !device.isMiui) return null;
+  /// 归类要问 AI，却一个能用的渠道都没有：说一声，不然人会以为它问过了。
+  Widget? _noAiRow() {
+    final trigger = ref.watch(settingsProvider).valueOrNull?.capture.aiTrigger ?? 'off';
+    final isAdmin = ref.watch(sessionProvider)?.me.isAdmin ?? false;
+    if (trigger == 'off' || !isAdmin || !(usableAiProviders(ref)?.isEmpty ?? false)) return null;
     return _EntryRow(
-      icon: Icons.battery_saver_outlined,
-      title: '后台保活（MIUI）',
-      detail: '允许「自启动」，省电策略选「无限制」，否则系统会悄悄停掉监听',
-      onTap: () async {
-        final opened = await platform.openAutoStartSettings();
-        if (opened == 'app_details') _toast('没找到 MIUI 的自启动页，已打开应用详情');
-      },
+      key: const ValueKey('capture-no-ai'),
+      icon: Icons.auto_awesome_outlined,
+      title: '加一个 AI 渠道',
+      detail: '花在了什么上由它来认；没加之前靠本机猜',
+      onTap: () => context.push('/settings/ai'),
+    );
+  }
+
+  /// 小米上查得出「自启动」开没开的，没开时 [_status] 会说；查不出来就一直摆着这一行。
+  Widget? _autoStartRow(CapturePlatform platform) {
+    final device = ref.watch(deviceInfoProvider).valueOrNull;
+    if (device == null || !device.isMiui || device.autoStart != null) return null;
+    return _EntryRow(
+      icon: Icons.restart_alt,
+      title: '打开「自启动」',
+      detail: '在应用信息里。不开的话，划掉后台、重启手机以后就不记了',
+      onTap: platform.openAppDetails,
     );
   }
 
@@ -345,8 +425,8 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
       icon: Icons.tune,
       title: '高级',
       summary: settings.hasValue
-          ? '可信度 ${(threshold * 100).round()}% 以上直接入账、AI 兜底${_aiTriggerLabels[capture.aiTrigger] ?? '关闭'}'
-          : '直接入账的可信度、默认板块和账户、AI 兜底',
+          ? '可信度 ${(threshold * 100).round()}% 以上直接入账，AI 归类：${_aiTriggerLabels[capture.aiTrigger] ?? '关闭'}'
+          : '直接入账的可信度、默认板块和账户、AI 归类',
       children: [
         if (!isAdmin) _note('只有管理员能改识别设置。', theme.textTheme.bodySmall),
         if (error != null)
@@ -386,11 +466,11 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
         ),
         _SelectRow(
           key: const ValueKey('capture-ai-trigger'),
-          title: 'AI 兜底',
+          title: 'AI 归类',
           detail: switch (capture.aiTrigger) {
-            'manual' => '拿不准时只提示；在通知「修改…」里回「AI」或「再想想」才调用',
-            'auto' => '拿不准就问一次 AI；本地识别最近够准时自动跳过',
-            _ => '只用规则和本机的识别，不调用 AI',
+            'manual' => '在通知「修改…」里回「AI」或「再想想」才问',
+            'auto' => '按花在了什么上归类，不看从哪付的；规则定了的、一直这么记的店不问',
+            _ => '只用规则和本机的识别，不问 AI',
           },
           value: capture.aiTrigger,
           options: [for (final e in _aiTriggerLabels.entries) (e.key, e.value)],
@@ -466,7 +546,7 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
       ('本地规则', AccuracySource.rule),
       ('商户记忆', AccuracySource.memory),
       ('本地模型', AccuracySource.nb),
-      ('AI 兜底', AccuracySource.ai),
+      ('AI 归类', AccuracySource.ai),
     ];
     final visible = [
       for (final row in rows)
@@ -591,7 +671,7 @@ class _CapturePageState extends ConsumerState<CapturePage> with WidgetsBindingOb
     );
   }
 
-  /// iOS 没有通知监听，入口是分享扩展 / 快捷指令 / 剪贴板。
+  /// iOS 上通知之外的入口：分享扩展 / 快捷指令 / 剪贴板。
   Widget _iosImportSection() {
     final theme = Theme.of(context);
     final outcome = _clipboardOutcome;

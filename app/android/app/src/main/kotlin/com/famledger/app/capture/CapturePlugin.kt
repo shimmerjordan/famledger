@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.provider.Settings
 import android.util.Log
 import com.famledger.app.BuildConfig
@@ -23,10 +23,9 @@ import java.util.concurrent.Executors
 /**
  * `com.famledger/capture` MethodChannel 的原生端，主引擎与 headless 引擎各挂一个实例。
  *
- * Dart → Native：isListenerEnabled / openListenerSettings / openAutoStartSettings /
- * getAllowedPackages / setAllowedPackages / getInstalledApps / postTestNotification /
- * headlessReady，外加 notificationPermission / requestNotificationPermission / deviceInfo
- * （设置页的通知权限与 MIUI 判断要用，不另加依赖包）。
+ * Dart → Native：listenerState / openListenerSettings / openAppDetails / getAllowedPackages /
+ * setAllowedPackages / getInstalledApps / postTestNotification / sendWaiting / headlessReady / refreshResult，外加
+ * notificationPermission / requestNotificationPermission / deviceInfo（设置页要用，不另加依赖包）。
  *
  * Native → Dart：主引擎 `onOpenCapture(captureId)`；headless 引擎 `onNotification` /
  * `onAction` / `onModelSync`（见 [HeadlessEngine]）。
@@ -109,12 +108,15 @@ class CapturePlugin(
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         try {
             when (call.method) {
-                "isListenerEnabled" -> result.success(CaptureListenerService.isEnabled(context))
+                "listenerState" -> ListenerLink.check(context) { result.success(it) }
                 "openListenerSettings" -> {
                     openListenerSettings()
                     result.success(null)
                 }
-                "openAutoStartSettings" -> result.success(openAutoStartSettings())
+                "openAppDetails" -> {
+                    startIntent(appDetails())
+                    result.success(null)
+                }
                 "getAllowedPackages" -> result.success(CapturePrefs.allowedPackages(context).sorted())
                 "setAllowedPackages" -> {
                     val list = (call.arguments as? List<*>)?.filterIsInstance<String>() ?: emptyList()
@@ -129,6 +131,11 @@ class CapturePlugin(
                         ResultNotifier.postTest(context, title, text)
                     }
                     result.success(BuildConfig.DEBUG)
+                }
+                "sendWaiting" -> HeadlessEngine.dispatchModelSync(context) { result.success(null) }
+                "refreshResult" -> {
+                    call.arguments<Map<*, *>>()?.let { ResultNotifier.refresh(context, it) }
+                    result.success(null)
                 }
                 "headlessReady" -> {
                     onHeadlessReady?.invoke()
@@ -145,6 +152,8 @@ class CapturePlugin(
                         "brand" to (Build.BRAND ?: ""),
                         "sdkInt" to Build.VERSION.SDK_INT,
                         "debug" to BuildConfig.DEBUG,
+                        "autoStart" to AutoStart.isAllowed(context),
+                        "resultsTaken" to CapturePrefs.resultsTaken(context),
                     ),
                 )
                 else -> result.notImplemented()
@@ -185,29 +194,14 @@ class CapturePlugin(
         }
     }
 
-    /** MIUI 自启动页 → MIUI 省电策略页 → 应用详情。返回实际打开了哪一个。 */
-    private fun openAutoStartSettings(): String {
-        val pkg = context.packageName
-        val candidates = listOf(
-            "miui_autostart" to Intent().setComponent(
-                ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
-            ),
-            "miui_autostart_action" to Intent("miui.intent.action.OP_AUTO_START").addCategory(Intent.CATEGORY_DEFAULT),
-            "miui_battery" to Intent().setComponent(
-                ComponentName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"),
-            ).putExtra("package_name", pkg).putExtra("package_label", context.applicationInfo.loadLabel(context.packageManager)),
-        )
-        for ((name, intent) in candidates) {
-            if (startIntent(intent)) return name
-        }
-        startIntent(appDetails())
-        return "app_details"
-    }
-
+    /**
+     * 「应用信息」。「允许受限制的设置」和小米的「自启动」都在这一页。
+     * 「uId」要带上：安卓 13 的系统设置靠它才查得到我们被拦过，右上角才有「允许受限制的设置」。
+     */
     private fun appDetails(): Intent = Intent(
         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
         Uri.parse("package:${context.packageName}"),
-    )
+    ).putExtra("uId", Process.myUid())
 
     /** 可启动的应用（有 LAUNCHER 入口），后台线程查，主线程回。 */
     private fun installedApps(result: MethodChannel.Result) {

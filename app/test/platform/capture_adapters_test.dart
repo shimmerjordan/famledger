@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:famledger/capture/pipeline.dart';
+import 'package:famledger/capture/sightings.dart';
 import 'package:famledger/capture/source_profiles.dart';
 import 'package:famledger/data/models/models.dart';
 import 'package:famledger/data/repos/ledger_repo.dart';
@@ -90,5 +91,11 @@ void main() {
     final block = source.substring(source.indexOf('val DEFAULTS'), source.indexOf('private fun prefs'));
     final kotlin = RegExp(r'"([^"]+)"').allMatches(block).map((m) => m.group(1)!).toSet();
     expect(kotlin, kDefaultAllowedPackages.toSet());
+  });
+
+  test('重新接上监听时往回补多久，两边一样长；看过的记得更久，补回来的才认得出', () {
+    final source = File('android/app/src/main/kotlin/com/famledger/app/capture/Notices.kt').readAsStringSync();
+    expect(source, contains('const val CATCH_UP_MS = ${kLateWindow.inHours} * 60 * 60 * 1000L'));
+    expect(kSightingsTtl, greaterThan(kLateWindow));
   });
 }

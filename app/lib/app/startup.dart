@@ -29,6 +29,7 @@ import 'router.dart';
 ///   冷启动是点通知进来的就跳到会员权益 tab，然后排一次；回到前台 `request()` 重排（防抖 2 秒）；卸掉时收起
 ///   还没到点的防抖。数据变了的重排由 provider 自己听 ledger。
 /// - 离线时记下的账：打开应用、回到前台都自动补发一次，不用等下一次记账或去「服务器与账号」里点。
+///   自动记账攒着的（断网时、登录过期那阵子抓到的付款）归后台那头传，叫它一声，传完了再取下来。
 /// - 离开这段时间里家里别人记的、自动记账和周期账单进来的：回到前台自己取下来，不用下拉。
 /// - 通知使用权：回到前台再查一次。系统更新、清理软件都可能把它关掉，首页和「我的」要说得出来。
 ///
@@ -65,6 +66,7 @@ class _StartupWiringState extends ConsumerState<StartupWiring> with WidgetsBindi
     unawaited(_reminders.start());
     _month = _currentMonth();
     unawaited(_sendQueued());
+    unawaited(_sendCaptured());
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -73,9 +75,11 @@ class _StartupWiringState extends ConsumerState<StartupWiring> with WidgetsBindi
     if (state != AppLifecycleState.resumed) return;
     // 回到前台：可能已经过了一天（窗口要往后挪），也可能别的设备改过数据。
     _reminders.request();
-    ref.invalidate(listenerEnabledProvider);
+    ref.invalidate(listenerStateProvider);
+    ref.invalidate(inboxProvider);
     _followMonth();
     unawaited(_catchUp());
+    unawaited(_sendCaptured());
   }
 
   String _currentMonth() => Dates.monthKey(ref.read(assetClockProvider)());
@@ -101,6 +105,19 @@ class _StartupWiringState extends ConsumerState<StartupWiring> with WidgetsBindi
     if (!mounted) return;
     refreshTxLists(container);
     container.invalidate(backupStatusProvider);
+  }
+
+  Future<void> _sendCaptured() async {
+    try {
+      final platform = ref.read(capturePlatformProvider);
+      if (!platform.isSupported) return;
+      final store = await ref.read(captureStoreProvider.future);
+      if ((await store.pendingUploads()).isEmpty && (await store.pendingOps()).isEmpty) return;
+      await platform.sendWaiting();
+    } catch (_) {
+      return;
+    }
+    if (mounted) await _catchUp();
   }
 
   /// 补发离线时没发出去的操作；发出去了哪怕一条，流水和统计就都要重取。还是连不上就等下次。

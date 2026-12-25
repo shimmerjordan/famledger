@@ -107,7 +107,7 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
   void _bind(Transaction tx) {
     if (_bound == tx.id) return;
     _bound = tx.id;
-    _amount.text = Money.plain(tx.amountCents);
+    _amount.text = tx.needsAmount ? '' : Money.plain(tx.amountCents);
     _merchant.text = tx.merchant ?? '';
     _note.text = _noteOf(tx);
     _toAmount.text = tx.toAmountCents == null ? '' : Money.input(tx.toAmountCents!);
@@ -138,7 +138,7 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
       _kMember: tx.memberId,
     };
     return _repeat != null ||
-        Money.tryParse(_amount.text) != tx.amountCents ||
+        (Money.tryParse(_amount.text) ?? 0) != tx.amountCents ||
         Money.tryParse(_toAmount.text) != tx.toAmountCents ||
         _merchant.text.trim() != (tx.merchant ?? '') ||
         _note.text.trim() != _noteOf(tx) ||
@@ -238,7 +238,7 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
   /// 待确认、疑似重复的一起把状态改成已确认；其余的只存改动。
   Future<void> _submit(Transaction tx) async {
     final settle = tx.isPending || tx.isDuplicate;
-    if (tx.isPending && !_isDirty(tx) && !_maybeTransfer(tx)) {
+    if (tx.isPending && !_isDirty(tx) && !_maybeTransfer(tx) && !tx.needsAmount) {
       final repo = ref.read(transactionsRepoProvider);
       return _run(
         () async => await wentToOutbox(repo, () => repo.confirm(tx.id)) ? '已离线保存，联网后自动上传' : null,
@@ -252,7 +252,7 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
   Future<void> _save(Transaction tx, {required bool confirm}) async {
     final cents = Money.tryParse(_amount.text);
     if (cents == null || cents <= 0) {
-      setState(() => _error = '金额填得不对，例如 35.50');
+      setState(() => _error = _amount.text.trim().isEmpty ? '填一下多少钱，例如 35.50' : '金额填得不对，例如 35.50');
       return;
     }
     final type = _typeOf(tx);
@@ -305,6 +305,8 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
     final categoryId = patch['categoryId'] as String?;
     final done = confirm ? '已确认' : '已保存';
     // 存的工夫里人可能已经退出去了，后面几步要用的先拿在手上。
+    final container = ProviderScope.containerOf(context, listen: false);
+    final messenger = ScaffoldMessenger.of(context);
     final repo = ref.read(transactionsRepoProvider);
     final recurring = ref.read(recurringRepoProvider);
     await _run(
@@ -316,26 +318,28 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
           categoryId: categoryId == tx.categoryId ? null : categoryId,
           fundId: isTransfer || fundId == tx.fundId ? null : fundId,
         );
-        // 断网时 update 不再抛异常，而是先记在本地队列里。
-        if (saved.pendingSync) {
-          return _repeat == null ? '已离线保存，联网后自动上传' : '已离线保存。「重复」要联网后再设一次';
-        }
-        if (_repeat != null) return _startRepeating(recurring, saved.id);
-        return saved.balanceHeld ? '$done，$balanceHeldNote' : null;
+        showSaved(container, messenger, repo, saved, await _afterSave(saved, recurring, done));
+        return null;
       },
-      done: done,
       pop: true,
     );
   }
 
-  /// 照这笔建周期账单。这时改动已经存好了，建不成只说明白，不当成保存失败。
-  Future<String> _startRepeating(RecurringRepo recurring, String id) async {
+  /// 存好之后说的那句话。选了「重复」的在这里顺手建好周期账单；改动已经存好了，建不成只说明白，不当成保存失败。
+  Future<String> _afterSave(Transaction saved, RecurringRepo recurring, String done) async {
+    // 断网时 update 不再抛异常，而是先记在本地队列里。
+    if (saved.pendingSync) {
+      return _repeat == null ? '已离线保存，联网后自动上传' : '已离线保存。「重复」要联网后再设一次';
+    }
+    // 替下的那笔本来就是周期账单记的，不用再建一条。
+    if (_repeat == null || saved.replaced?.recurringId != null) return savedText(saved, done);
+    final text = savedText(saved, '已保存');
     try {
-      final rule = await recurring.createFrom(id, period: _repeat);
+      final rule = await recurring.createFrom(saved.id, period: _repeat);
       _repeat = null;
-      return '已保存，以后${rule.scheduleLabel}自动记一笔';
+      return '$text，以后${rule.scheduleLabel}自动记一笔';
     } catch (error) {
-      return '已保存，但没设成重复：${describeError(error)}';
+      return '$text，但没设成重复：${describeError(error)}';
     }
   }
 
@@ -759,7 +763,7 @@ class _TxDetailPageState extends ConsumerState<TxDetailPage> {
             value: SummaryText(
               [
                 txSourceName(tx),
-                if (tx.confidence case final confidence?) '${(confidence * 100).round()}% 可信',
+                if (tx.confidence case final confidence? when confidence > 0) '${(confidence * 100).round()}% 可信',
               ].join(' · '),
             ),
             child: _Provenance(tx: tx),
@@ -880,10 +884,13 @@ class _Header extends StatelessWidget {
           const SizedBox(height: 4),
           TextField(
             controller: amount,
+            // 通知里没写多少，点开就是来填这个的。
+            autofocus: tx.isPending && tx.needsAmount,
             onChanged: (_) => onChanged(),
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             style: theme.textTheme.headlineMedium,
             decoration: InputDecoration(
+              hintText: tx.needsAmount ? '通知里没写，填多少钱' : null,
               // 这笔记的是什么币就写什么符号（美元户的流水是 $）。
               prefixText: Money.symbolFor(currency),
               prefixStyle: theme.textTheme.headlineMedium,

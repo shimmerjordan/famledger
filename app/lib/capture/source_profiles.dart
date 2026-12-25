@@ -32,6 +32,32 @@ const List<String> kBankAppPackages = <String>[
   'com.pingan.paces.ccms', // 平安口袋银行
 ];
 
+/// 认得名字的应用，包名 → 名字。手机上没装、拿不到系统标签时用它；iPhone 的快捷指令只给得出名字，反过来靠它找包名。
+const Map<String, String> kKnownAppLabels = <String, String>{
+  'com.eg.android.AlipayGphone': '支付宝',
+  'com.tencent.mm': '微信',
+  'com.unionpay': '云闪付',
+  'com.android.mms': '短信',
+  'com.miui.mms': '小米短信',
+  'com.google.android.apps.messaging': 'Google 信息',
+  'com.samsung.android.messaging': '三星短信',
+  'cmb.pb': '招商银行',
+  'com.chinamworld.main': '建设银行',
+  'com.icbc': '工商银行',
+  'com.chinamworld.bocmbci': '中国银行',
+  'com.android.bankabc': '农业银行',
+  'com.bankcomm.Bankcomm': '交通银行',
+  'com.yitong.mbank.psbc': '邮储银行',
+  'cn.com.spdb.mobilebank.per': '浦发银行',
+  'com.chinamworld.bocmbci.cmbc': '民生银行',
+  'com.pingan.paces.ccms': '平安口袋银行',
+  'com.android.shell': 'adb 调试',
+  kIphoneSource: '通知',
+};
+
+/// iPhone 送来的通知，看不出是哪个应用推的（[iphoneNotice]）。
+const String kIphoneSource = 'ios.notification';
+
 /// iOS 的三个导入来源。
 ///
 /// 这些**不是通知包名** —— iOS 没有通知监听，文本来自 ShareExtension、
@@ -217,18 +243,14 @@ class SourceProfile {
     for (final profile in all) {
       if (profile.packages.contains(packageName)) return profile;
     }
-    return generic;
+    // iPhone 上看得出是哪家银行、上面的名单里又没有的，存的就是名字：「光大银行」。
+    return packageName.contains('银行') ? bankApp : generic;
   }
 
-  /// 渠道 → 结果通知里的中文名。
-  static String displayNameOfChannel(String channel) {
-    for (final profile in all) {
-      if (profile.channel == channel) return profile.displayName;
-    }
-    return generic.displayName;
+  /// 来源 → 给人看的名字：是哪家银行就说哪家；存的不是包名、就是名字的，照原样。
+  static String displayNameOfSource(String source) {
+    if (source.isNotEmpty && !source.contains('.')) return source;
+    final profile = forPackage(source);
+    return (profile.id == bankApp.id ? kKnownAppLabels[source] : null) ?? profile.displayName;
   }
-
-  /// 来源 → 结果通知里的中文名（同一渠道的三个 iOS 来源各有各的名字）。
-  static String displayNameOfSource(String packageName) =>
-      forPackage(packageName).displayName;
 }

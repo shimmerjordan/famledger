@@ -194,12 +194,10 @@ void main() {
           sourceApp: 'com.eg.android.AlipayGphone',
           captureId: 'cap-1',
         ),
-        dedupeHash: 'abcdef0123456789',
         learnText: '美团',
         features: const CaptureFeatures(
           merchant: '美团',
           direction: 'expense',
-          channel: 'alipay',
           amountCents: 3500,
           hour: 12,
           weekday: 6,
@@ -216,7 +214,6 @@ void main() {
       expect(back.extras, <String>[
         'm:美团',
         'dir:expense',
-        'ch:alipay',
         'amt:b1',
         'h:12',
         'wd:6',
@@ -242,7 +239,6 @@ void main() {
           sourceApp: '',
           captureId: 'cap-1',
         ),
-        dedupeHash: 'h',
         learnText: '',
         features: const CaptureFeatures(hour: 0, weekday: 1),
         createdAt: DateTime(2026, 9, 12),
@@ -272,7 +268,6 @@ void main() {
           sourceApp: '',
           captureId: 'cap-1',
         ),
-        dedupeHash: 'h',
         learnText: '',
         features: const CaptureFeatures(hour: 0, weekday: 1),
         createdAt: DateTime(2026, 9, 12),
@@ -308,6 +303,46 @@ void main() {
       expect(fromIso.postedAt, DateTime(2026, 9, 12, 12, 30));
     });
 
+    test('短信认它自己的时间；别的应用不一定写对，不看；一天以前的老短信标出来', () {
+      final posted = DateTime(2026, 9, 12, 12, 30);
+      RawNotification of(String package, DateTime own) => RawNotification.fromMap(<dynamic, dynamic>{
+        'package': package,
+        'postedAt': posted.millisecondsSinceEpoch,
+        'when': own.millisecondsSinceEpoch,
+      });
+      final earlier = posted.subtract(const Duration(hours: 5));
+
+      final sms = of('com.android.mms', earlier);
+      expect((sms.postedAt, sms.isOwnTime, sms.isOld), (earlier, true, false));
+      final wechat = of('com.tencent.mm', earlier);
+      expect((wechat.postedAt, wechat.isOwnTime), (posted, false));
+
+      expect(of('com.android.mms', posted.subtract(const Duration(hours: 25))).isOld, isTrue);
+      expect(of('com.tencent.mm', posted.subtract(const Duration(days: 9))).isOld, isFalse);
+
+      // 写在将来的（手机、短信中心的钟不准）、没写的，都用弹出来的时间。
+      for (final own in [posted.add(const Duration(hours: 1)), DateTime.fromMillisecondsSinceEpoch(0)]) {
+        final sms = of('com.android.mms', own);
+        expect((sms.postedAt, sms.isOwnTime), (posted, false));
+      }
+    });
+
+    test('开始自动记账以前就在的短信，后来又弹了出来：是以前的', () {
+      final start = DateTime(2026, 9, 12, 12);
+      bool isOld(Duration own, Duration posted, {String package = 'com.android.mms'}) => RawNotification.fromMap(<dynamic, dynamic>{
+        'package': package,
+        'postedAt': start.add(posted).millisecondsSinceEpoch,
+        'when': start.add(own).millisecondsSinceEpoch,
+        'since': start.millisecondsSinceEpoch,
+      }).isOld;
+
+      expect(isOld(const Duration(hours: -3), const Duration(minutes: 5)), isTrue);
+      expect(isOld(const Duration(minutes: -6), const Duration(seconds: 30)), isTrue);
+      expect(isOld(const Duration(minutes: 5), const Duration(hours: 3)), isFalse, reason: '开始以后收到的，又弹一遍而已');
+      expect(isOld(const Duration(minutes: -1), const Duration(minutes: 1)), isFalse, reason: '短信中心的钟慢一点，不能把刚付的丢了');
+      expect(isOld(const Duration(hours: -3), const Duration(minutes: 5), package: 'com.tencent.mm'), isFalse);
+    });
+
     test('body 在 bigText 更完整时用 bigText，且不重复拼接', () {
       final n = RawNotification(
         packageName: 'p',
@@ -334,27 +369,6 @@ void main() {
     expect(formatYuan(129900), '1,299.00');
     expect(formatYuan(85), '0.85');
     expect(formatYuan(123456789), '1,234,567.89');
-  });
-
-  test('captureHash 稳定且区分包名与文本', () {
-    final a = captureHash('com.a', '文本');
-    expect(a, captureHash('com.a', '文本'));
-    expect(a, isNot(captureHash('com.b', '文本')));
-    expect(a, isNot(captureHash('com.a', '文本2')));
-    // 两轮 32 位 FNV-1a 拼出的 16 位小写十六进制
-    expect(a, matches(RegExp(r'^[0-9a-f]{16}$')));
-  });
-
-  test('captureHash 是 web 安全的：不依赖 64 位整数', () {
-    // 所有中间值都必须 < 2^53，dart2js 才能算出和 VM 一样的结果。
-    // 这里顺带钉住具体取值，换实现时能立刻看出去重会不会全体失效。
-    // 两个向量由独立的 FNV-1a 32 参考实现算出，换实现时能立刻发现不一致
-    expect(captureHash('', ''), 'f90c4a3b05f3b432');
-    expect(captureHash('com.a', '文本'), 'de0320085f7b7b5f');
-    final hashes = <String>{
-      for (var i = 0; i < 500; i++) captureHash('pkg', '文本 $i'),
-    };
-    expect(hashes, hasLength(500), reason: '短窗口去重不该撞车');
   });
 
   test('newCaptureId 每次不同', () {

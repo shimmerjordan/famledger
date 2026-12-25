@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import '../../core/hosts.dart';
 import '../../core/ids.dart';
 import '../api/api_client.dart';
 import '../local/secure_store.dart';
@@ -142,6 +143,9 @@ class SessionRepo {
     if (url.isEmpty) {
       throw const ApiException(0, 'bad_url', '请填服务器地址，例如 https://ledger.example.com');
     }
+    if ((Uri.tryParse(url)?.host ?? '').isEmpty) {
+      throw const ApiException(0, 'bad_url', '这个地址不对，看看是不是多打、漏打了什么。');
+    }
     final health = ApiClient(baseUrl: url, prefix: '', inner: _httpClient);
     try {
       final res = await health.get('/healthz');
@@ -264,30 +268,26 @@ class SessionRepo {
   /// 其余（公网域名，通常走 Cloudflare Tunnel 之类反代到 443）默认 https、
   /// 端口不动。
   static String normalizeUrl(String raw) {
-    var s = raw.trim();
+    var s = _plain(raw).trim();
     if (s.isEmpty) return '';
     if (!s.contains('://')) {
       final slash = s.indexOf('/');
       final authority = slash < 0 ? s : s.substring(0, slash);
       final rest = slash < 0 ? '' : s.substring(slash);
       final host = authority.split(':').first.toLowerCase();
-      final isLocal =
-          host == 'localhost' ||
-          host == '127.0.0.1' ||
-          host.endsWith('.local') ||
-          host.endsWith('.lan') ||
-          host.startsWith('192.168.') ||
-          host.startsWith('10.') ||
-          RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(host) ||
-          // RFC 6598 CGNAT 共享地址空间（100.64.0.0/10）：Tailscale 等
-          // overlay 网络的节点地址都落在这段里，不是公网 IP。
-          RegExp(r'^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.').hasMatch(host);
+      final isLocal = isHomeHost(host) || isOverlayHost(host);
       final hasPort = authority.contains(':');
       final withPort = (isLocal && !hasPort) ? '$authority:$defaultPort' : authority;
       s = '${isLocal ? 'http' : 'https'}://$withPort$rest';
     }
     return ApiClient.normalizeBaseUrl(s);
   }
+
+  /// 开着中文输入法打的地址：「192。168。1。5：48090」「http：、、」。地址里本来就不会有这些字。
+  static String _plain(String s) => String.fromCharCodes([
+    for (final c in s.codeUnits)
+      if (c >= 0xFF01 && c <= 0xFF5E) c - 0xFEE0 else if (c == 0x3002) 0x2E else if (c == 0x3001) 0x2F else c,
+  ]);
 
   static String get platformName {
     if (kIsWeb) return 'web';

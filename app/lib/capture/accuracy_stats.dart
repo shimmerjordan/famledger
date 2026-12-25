@@ -1,6 +1,5 @@
-/// 「最近这个来源准不准」的本地滚动统计，只用来回答两个问题：
-/// 设置页那个只读小面板要显示什么、以及「自动」模式下要不要为了省一次
-/// AI 调用而跳过兜底。刻意不做任何机器学习，只数最近命中了多少次。
+/// 「最近这个来源准不准」的本地滚动统计，给设置页那个只读小面板用。
+/// 刻意不做任何机器学习，只数最近命中了多少次。
 library;
 
 /// 一条分类结果最终是从哪儿来的。
@@ -14,7 +13,7 @@ enum AccuracySource {
   /// 本地朴素贝叶斯给的。
   nb,
 
-  /// AI 兜底给的（含手动触发的复核）。
+  /// AI 给的（含手动触发的复核）。
   ai,
 
   /// 什么都没命中，落到默认基金/不分类。
@@ -51,9 +50,6 @@ class AccuracyStats {
   /// 样本数够这个数，命中率才算数——否则「3 次 3 中」也敢说 100%，没意义。
   static const int minSamples = 20;
 
-  /// 「自动」模式下，本地模型命中率到这个数就不必再叫醒 AI 了。
-  static const double trustedThreshold = 0.85;
-
   final Map<AccuracySource, List<bool>> _windows;
 
   /// 记一次样本：[hit] = 用户没纠正 / 明确说了「正确」。
@@ -73,9 +69,6 @@ class AccuracyStats {
     final hits = list.where((h) => h).length;
     return hits / list.length;
   }
-
-  /// 本地朴素贝叶斯最近够不够可信——够的话「自动」模式可以省一次 AI 调用。
-  bool get nbIsTrusted => (hitRateOf(AccuracySource.nb) ?? 0) >= trustedThreshold;
 
   factory AccuracyStats.fromJson(Map<String, dynamic> json) {
     final windows = <AccuracySource, List<bool>>{

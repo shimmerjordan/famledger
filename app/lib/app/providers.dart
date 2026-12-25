@@ -9,6 +9,7 @@ import '../data/local/local_store.dart';
 import '../data/local/outbox.dart';
 import '../data/local/secure_store.dart';
 import '../data/models/models.dart';
+import '../data/repos/inbox_repo.dart';
 import '../data/repos/ledger_repo.dart';
 import '../data/repos/merchants_repo.dart';
 import '../data/repos/recurring_repo.dart';
@@ -266,6 +267,8 @@ final merchantsRepoProvider = Provider<MerchantsRepo>(
     store: ref.watch(localStoreProvider),
   ),
 );
+
+final inboxRepoProvider = Provider<InboxRepo>((ref) => InboxRepo(ref.watch(apiProvider)));
 
 /// 商户记忆：先给本机缓存，再后台拉新的。拿不到（断网又没缓存、老服务端）就是空的 ——
 /// 少的只是「替你带出来」，不值得在页面上报错。

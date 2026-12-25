@@ -170,13 +170,9 @@ class TransactionsRepo {
   Future<Transaction> create(TransactionDraft draft) async {
     try {
       final res = await _api.post('/transactions', draft.toJson());
-      final tx = _parse(res);
+      final tx = _parseSaved(res);
       await _flushQuietly();
-      return tx.copyWith(
-        sameAs: TxRef.of(res['sameAs']),
-        replaced: TxRef.of(res['replaced']),
-        balanceHeld: jsonBool(res['balanceHeld']),
-      );
+      return tx;
     } on ApiException catch (e) {
       if (!e.isNetwork) rethrow;
       // 超时 = 请求可能已经到服务端了：标成「发过一次」，之后要删得先确认，
@@ -195,6 +191,8 @@ class TransactionsRepo {
   ///
   /// [current] 给了就以它为底打补丁，返回的流水字段才是完整的；没给就只能
   /// 用补丁里的字段拼一条。
+  ///
+  /// 给没写金额的补上了数目，才认出和账上哪笔是同一笔的，也带 [Transaction.sameAs]、[Transaction.replaced]。
   Future<Transaction> update(
     String id,
     Map<String, dynamic> patch, {
@@ -202,9 +200,9 @@ class TransactionsRepo {
   }) async {
     try {
       final res = await _api.patch('/transactions/$id', patch);
-      final tx = _parse(res);
+      final tx = _parseSaved(res);
       await _flushQuietly();
-      return tx.copyWith(balanceHeld: jsonBool(res['balanceHeld']));
+      return tx;
     } on ApiException catch (e) {
       if (!e.isNetwork) rethrow;
       await _enqueue(id, OutboxItem.opPatch, {...patch, 'id': id}, attempted: e.maybeSent);
@@ -286,7 +284,7 @@ class TransactionsRepo {
     return jsonInt(res[delete ? 'deleted' : 'updated']);
   }
 
-  /// 把待确认的一次全确认掉。拿不准的留下来让人看：没类别的、疑似转账的。
+  /// 把待确认的一次全确认掉。拿不准的留下来让人看（[needsLook]）。
   /// 断网直接抛（和 [bulk] 一样不排队）。
   Future<({int confirmed, int left})> confirmAll() async {
     final ids = <String>[];
@@ -308,8 +306,9 @@ class TransactionsRepo {
     return (confirmed: ids.length, left: left);
   }
 
-  /// 不能闭着眼确认的：收支没有类别、识别成了「疑似转账」、或者是周期账单按上一期估的金额。
+  /// 不能闭着眼确认的：没写金额、收支没有类别、识别成了「疑似转账」、或者是周期账单按上一期估的金额。
   static bool needsLook(Transaction tx) =>
+      tx.needsAmount ||
       tx.note == kTransferNote ||
       tx.source == 'recurring' ||
       (!tx.isTransfer && tx.categoryId == null);
@@ -495,6 +494,13 @@ class TransactionsRepo {
   /// 服务端把单条流水包在 `{transaction: {...}}` 里。
   Transaction _parse(Map<String, dynamic> res) =>
       Transaction.fromJson(unwrap(res, 'transaction'));
+
+  /// 刚存下的那笔，连同服务端这一次顺带说的几句。
+  Transaction _parseSaved(Map<String, dynamic> res) => _parse(res).copyWith(
+    sameAs: TxRef.of(res['sameAs']),
+    replaced: TxRef.of(res['replaced']),
+    balanceHeld: jsonBool(res['balanceHeld']),
+  );
 
   Transaction _optimisticPatch(
     String id,

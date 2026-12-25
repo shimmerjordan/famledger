@@ -45,6 +45,12 @@ void main() {
       expect(Money.parse('￥12'), 1200);
     });
 
+    test('开着中文输入法敲出来的句号也是小数点', () {
+      expect(Money.parse('64。5'), 6450);
+      expect(Money.parse('1，234．56'), 123456);
+      expect(() => Money.parse('1。2。3'), throwsFormatException);
+    });
+
     test('整数视为元', () {
       expect(Money.parse('12'), 1200);
     });

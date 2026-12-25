@@ -75,7 +75,7 @@ class CaptureSettings {
   /// AI 给出的结果能不能像本地模型一样直接自动入账。
   final bool aiAutoConfirm;
 
-  /// 记账兜底专用的 AI 渠道；null = 跟聊天/月报一样用默认渠道。
+  /// 归类专用的 AI 渠道；null = 跟聊天/月报一样用默认渠道。
   final String? aiProviderId;
 
   final List<String> allowedApps;

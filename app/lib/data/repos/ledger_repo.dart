@@ -215,6 +215,9 @@ class LedgerRepo {
   List<Recurring> recurring = [];
   int seq = 0;
 
+  /// [seq] 是哪个库的进度。服务端从备份恢复、重新建过库就换一个编号。
+  String epoch = '';
+
   /// 任何一次本地数据变化都会打一下（UI 重新取 [snapshot]）。
   Stream<void> get changes => _changes.stream;
 
@@ -266,6 +269,7 @@ class LedgerRepo {
     // 老版本不认识的表，服务端早就把它们的行发过、游标也走过去了，接着拉永远补不回来。
     final missesTables = _tablesAddedLater.any((key) => !cached.containsKey(key));
     seq = missesTables ? 0 : jsonInt(cached['seq']);
+    epoch = jsonString(cached['epoch']);
     _notify();
   }
 
@@ -283,32 +287,28 @@ class LedgerRepo {
 
   /// 增量同步：`GET /changes?since=`，按 id 合并，软删的直接删掉。
   ///
-  /// [full] 为真时从 0 开始重来（换服务器/数据对不上时用）。
+  /// [full] 为真、或者服务端换过库（[epoch] 变了）时从 0 开始重来。
   Future<void> sync({bool full = false}) async {
-    if (full) {
-      seq = 0;
-      members = [];
-      accounts = [];
-      funds = [];
-      categories = [];
-      rules = [];
-      budgets = [];
-      assets = [];
-      holdings = [];
-      platforms = [];
-      memberships = [];
-      benefits = [];
-      benefitEvents = [];
-      debts = [];
-      recurring = [];
-    }
+    var since = full ? 0 : seq;
+    var restart = full;
     var more = true;
     var guard = 0;
     while (more && guard++ < 100) {
       final res = await _api.get(
         '/changes',
-        query: {'since': '$seq', 'limit': '$pageLimit'},
+        query: {'since': '$since', 'limit': '$pageLimit'},
       );
+      final served = jsonString(res['epoch']);
+      if (served != epoch) {
+        restart = true;
+        if (since > 0) {
+          since = 0; // 手上的进度是旧库的
+          continue;
+        }
+        epoch = served;
+      }
+      if (restart) _clear(); // 拿到第一页再清、再认新编号：断了网，手上的还在，下回照样重来
+      restart = false;
       members = _merge(members, res['members'], Member.fromJson, (e) => e.id);
       accounts = _merge(accounts, res['accounts'], Account.fromJson, (e) => e.id);
       funds = _merge(funds, res['funds'], Fund.fromJson, (e) => e.id);
@@ -323,12 +323,29 @@ class LedgerRepo {
       benefitEvents = _merge(benefitEvents, res['benefit_events'], BenefitEvent.fromJson, (e) => e.id);
       debts = _merge(debts, res['debts'], Debt.fromJson, (e) => e.id);
       recurring = _merge(recurring, res['recurring'], Recurring.fromJson, (e) => e.id);
-      seq = jsonInt(res['next'], seq);
+      since = seq = jsonInt(res['next'], since);
       more = jsonBool(res['more']);
     }
     _sort();
     await _persist();
     _notify();
+  }
+
+  void _clear() {
+    members = [];
+    accounts = [];
+    funds = [];
+    categories = [];
+    rules = [];
+    budgets = [];
+    assets = [];
+    holdings = [];
+    platforms = [];
+    memberships = [];
+    benefits = [];
+    benefitEvents = [];
+    debts = [];
+    recurring = [];
   }
 
   // —— 基金 ——
@@ -678,6 +695,7 @@ class LedgerRepo {
       'debts': debts.map((e) => e.toJson()).toList(),
       'recurring': recurring.map((e) => e.toJson()).toList(),
       'seq': seq,
+      'epoch': epoch,
     });
   }
 

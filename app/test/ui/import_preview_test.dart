@@ -321,7 +321,7 @@ void main() {
     expect(samples.map((s) => s['text']), ['美团', '滴滴', '老王转账']);
     expect(samples.map((s) => s['categoryId']), ['c1', 'c1', null]);
     expect(samples.map((s) => s['fundId']), ['f2', 'f2', 'f2']);
-    expect(samples.first['channel'], 'alipay');
+    expect(samples.first.containsKey('channel'), isFalse, reason: '从哪付的和花在什么上没关系');
     expect(samples.first['memberId'], 'm1');
 
     expect(find.byKey(const ValueKey('import-result-title')), findsOneWidget);

@@ -146,6 +146,46 @@ void main() {
       expect(server.seen.last.url.queryParameters['since'], '0');
       expect(repo.funds.map((f) => f.id), ['f9']);
     });
+
+    test('服务端换过库（从备份恢复、重新建的）：自己从头再来，旧库的行不留', () async {
+      final store = MemoryLocalStore();
+      final server = FakeServer({
+        'GET /api/v1/changes': [
+          {'since': 0, 'next': 90, 'more': false, 'epoch': 'a', 'funds': [fundRow('f1', '甲'), fundRow('f2', '恢复以后没有了')]},
+          {'since': 90, 'next': 90, 'more': false, 'epoch': 'b'},
+          {'since': 0, 'next': 60, 'more': false, 'epoch': 'b', 'funds': [fundRow('f1', '甲')]},
+          {'since': 60, 'next': 61, 'more': false, 'epoch': 'b', 'funds': [fundRow('f3', '丙')]},
+        ],
+      });
+      await repoWith(server, store).sync();
+      final repo = repoWith(server, store);
+      await repo.load();
+      await repo.sync();
+      expect(repo.funds.map((f) => f.id), ['f1']);
+      await repo.sync();
+      expect(repo.funds.map((f) => f.id), ['f1', 'f3'], reason: '之后照常只拿新的');
+      expect(server.seen.map((r) => r.url.queryParameters['since']), ['0', '90', '0', '60']);
+    });
+
+    test('从头再来的时候断网：手上的还在，下回接着从头来', () async {
+      var epoch = 'a';
+      var isDown = false;
+      final client = MockClient((req) async {
+        final isFirst = req.url.queryParameters['since'] == '0';
+        if (isDown && isFirst) throw http.ClientException('断网了');
+        final funds = isFirst ? [fundRow('f$epoch', '甲')] : const <Object>[];
+        return http.Response.bytes(utf8.encode(jsonEncode({'since': 0, 'next': 4, 'more': false, 'epoch': epoch, 'funds': funds})), 200);
+      });
+      final repo = LedgerRepo(api: ApiClient(baseUrl: 'https://x.dev', token: 't', inner: client), store: MemoryLocalStore());
+      await repo.sync();
+      epoch = 'b';
+      isDown = true;
+      await expectLater(repo.sync(), throwsA(anything));
+      expect(repo.funds.map((f) => f.id), ['fa']);
+      isDown = false;
+      await repo.sync();
+      expect(repo.funds.map((f) => f.id), ['fb']);
+    });
   });
 
   group('单实体信封', () {

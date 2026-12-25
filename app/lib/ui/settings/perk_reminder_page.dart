@@ -14,7 +14,7 @@ import '../perks/perk_providers.dart';
 import 'capture_widgets.dart';
 
 /// 会员提醒（资产 › 会员权益右上角「更多」里进；spec §5「Android 通知」）：本机的每日摘要开关和时间、通知权限（复用自动记账那套申请与状态）、
-/// MIUI 自启动引导（手机重启后要靠它把提醒排回去）、接下来几条的预览。不能推送时照实说一句为什么：网页版、iOS 版
+/// 小米的自启动引导（手机重启后要靠它把提醒排回去）、接下来几条的预览。不能推送时照实说一句为什么：网页版、iOS 版
 /// 本期不推送，Android 上通知组件没起来是另一回事（perkPushBlockOf）。
 class PerkReminderPage extends ConsumerStatefulWidget {
   const PerkReminderPage({super.key});
@@ -39,7 +39,9 @@ class _PerkReminderPageState extends ConsumerState<PerkReminderPage> with Widget
   /// 从系统设置页（通知权限、自启动）回来要重新查一遍。
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) ref.invalidate(notificationPermissionProvider);
+    if (state != AppLifecycleState.resumed) return;
+    ref.invalidate(notificationPermissionProvider);
+    ref.invalidate(deviceInfoProvider);
   }
 
   Future<void> _pickTime(PerkReminderPrefs prefs) async {
@@ -142,12 +144,12 @@ class _PerkReminderPageState extends ConsumerState<PerkReminderPage> with Widget
           actionLabel: '允许',
           onAction: platform.requestNotificationPermission,
         ),
-      if (device != null && device.isMiui)
+      if (device != null && device.isMiui && device.autoStart != true)
         ListTile(
           leading: const Icon(Icons.restart_alt),
-          title: const Text('允许自启动（MIUI）'),
-          subtitle: const Text('手机重启后，家账要靠它把排好的提醒重新交给系统'),
-          trailing: FilledButton.tonal(onPressed: platform.openAutoStartSettings, child: const Text('去设置')),
+          title: const Text('打开「自启动」'),
+          subtitle: const Text('在应用信息里。手机重启后，家账要靠它把排好的提醒重新交给系统'),
+          trailing: FilledButton.tonal(onPressed: platform.openAppDetails, child: const Text('去开启')),
         ),
       Padding(
         padding: const EdgeInsets.fromLTRB(LedgerLayout.pagePadding, 16, LedgerLayout.pagePadding, 8),

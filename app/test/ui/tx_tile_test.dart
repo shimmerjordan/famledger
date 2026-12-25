@@ -85,6 +85,21 @@ void main() {
     expect(text.style?.color, LedgerColors.light.income);
   });
 
+  testWidgets('通知里没写多少钱：直说「没写金额」，不写成 −¥0.00；真的 0 元照写', (tester) async {
+    await tester.pumpWidget(
+      wrap(
+        Column(
+          children: [
+            TxTile(tx: tx(amountCents: 0, status: 'pending'), ledger: ledger),
+            TxTile(tx: tx(amountCents: 0), ledger: ledger),
+          ],
+        ),
+      ),
+    );
+    expect(find.text('没写金额'), findsOneWidget);
+    expect(find.textContaining('¥0.00'), findsOneWidget);
+  });
+
   testWidgets('转账不带正负号', (tester) async {
     await tester.pumpWidget(
       wrap(
@@ -151,6 +166,12 @@ void main() {
     await tester.pumpWidget(wrap(TxTile(tx: tx(source: 'notification'), ledger: ledger)));
     expect(find.textContaining('家庭公共 · 微信 · 12:30'), findsOneWidget);
     expect(find.textContaining('通知'), findsNothing);
+  });
+
+  testWidgets('银行写的「财付通-巷口面馆」：列表里就写巷口面馆', (tester) async {
+    await tester.pumpWidget(wrap(TxTile(tx: tx(merchant: '财付通-巷口面馆'), ledger: ledger)));
+    expect(find.text('巷口面馆'), findsOneWidget);
+    expect(find.textContaining('财付通'), findsNothing);
   });
 
   testWidgets('没有商户时退回类别名', (tester) async {
@@ -451,8 +472,12 @@ class DetailRepo extends TransactionsRepo {
   }) async {
     lastPatch = patch;
     if (offline) queued++;
-    return tx().copyWith(pendingSync: offline, balanceHeld: held);
+    return tx().copyWith(pendingSync: offline, balanceHeld: held, sameAs: sameAs, replaced: replaced);
   }
+
+  /// 服务端说和账上哪笔是同一笔。
+  TxRef? sameAs;
+  TxRef? replaced;
 
   @override
   Future<void> confirm(String id) async {
@@ -635,6 +660,48 @@ void detailPageTests() {
       await chooseType(tester, '转账・拨款');
       expect(label('不是重复，照记'), findsOneWidget);
     });
+  });
+
+  testWidgets('没写金额的待确认：点开光标就在金额上；没填不能确认，填了一起存', (tester) async {
+    final repo = DetailRepo();
+    await pumpDetail(tester, tx(status: 'pending', amountCents: 0), repo);
+    final field = find.widgetWithText(TextField, '通知里没写，填多少钱');
+    expect(tester.widget<TextField>(field).controller!.text, '');
+    expect(tester.testTextInput.hasAnyClients, isTrue, reason: '一打开就能打字');
+
+    final submit = find.byKey(const ValueKey('tx-submit'));
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(find.text('填一下多少钱，例如 35.50'), findsOneWidget);
+    expect(repo.confirmed, isEmpty);
+    expect(repo.lastPatch, isNull);
+
+    await tester.enterText(field, '16');
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect((repo.lastPatch!['amountCents'], repo.lastPatch!['status']), (1600, 'confirmed'));
+    expect(find.text('已确认'), findsOneWidget);
+  });
+
+  testWidgets('补上金额才认出账上早有这笔：说一声没有再记；真是两笔的点「两笔都留」', (tester) async {
+    for (final (sameAs, replaced, said, kept) in [
+      (const TxRef(id: 'bank', name: '招商银行'), null, '「招商银行」已经记过了，没有再记', 't1'),
+      (null, const TxRef(id: 'rent', name: '房贷', recurringId: 'r1'), '已确认，替下了自动记的「房贷」', 'rent'),
+    ]) {
+      final repo = DetailRepo()
+        ..sameAs = sameAs
+        ..replaced = replaced;
+      await pumpDetail(tester, tx(status: 'pending', amountCents: 0), repo);
+      await tester.enterText(find.widgetWithText(TextField, '通知里没写，填多少钱'), '16');
+      await tester.tap(find.byKey(const ValueKey('tx-submit')));
+      await tester.pumpAndSettle();
+      expect(find.text(said), findsOneWidget);
+      await tester.tap(find.text('两笔都留'));
+      await tester.pumpAndSettle();
+      expect(repo.restored, [kept]);
+      expect(find.text('两笔都留着了'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    }
   });
 
   testWidgets('离线确认：详情页也说「已离线保存」', (tester) async {

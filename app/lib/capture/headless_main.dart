@@ -13,7 +13,7 @@ import '../platform/file_capture_store.dart';
 ///
 /// 没有界面：只在 `com.famledger/capture` 上应答原生的
 /// `onNotification` / `onAction` / `onModelSync`（调试构建另有 `onE2eLogin`），
-/// 准备好后调一次 `headlessReady`，原生那头排队的事件才会放进来。
+/// 准备好后调一次 `headlessReady`，原生那头排队的事件才会放进来；补传以后叫 `refreshResult` 改通知。
 @pragma('vm:entry-point')
 Future<void> captureMain() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -26,6 +26,7 @@ Future<void> captureMain() async {
       secure: await SecureStore.open(),
       cache: await LocalStore.open(),
       store: await FileCaptureStore.open(),
+      onUpdated: (notice) => unawaited(channel.invokeMethod<void>('refreshResult', notice)),
     );
   } catch (e, st) {
     bootError = e;

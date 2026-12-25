@@ -833,6 +833,16 @@ void main() {
       });
     }
 
+    testWidgets('列出来的全是拿不准的：没有「全部确认」，点了也确认不了一笔', (tester) async {
+      final repo = TableRepo();
+      repo.items = [for (final tx in repo.items) tx.copyWith(status: 'pending', source: 'recurring')];
+      await pumpPage(tester, repo: repo, width: 390);
+      await onlyPending(tester);
+      expect(find.byKey(const ValueKey('tx-filter-bar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('tx-confirm-all')), findsNothing);
+      expect(find.text('拿不准的会留下来给你看'), findsNothing);
+    });
+
     testWidgets('没确认成就在列表上面说清楚，能重试', (tester) async {
       final repo = TableRepo()..failWith = const ApiException(0, 'network', '连不上服务器');
       await pumpPage(tester, repo: repo, width: 390);

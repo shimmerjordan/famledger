@@ -477,27 +477,7 @@ class _AddTxPageState extends ConsumerState<AddTxPage> {
       teachModel(repo, [saved], categoryId: _picked[_kCategory], fundId: _picked[_kFund]);
       final message = await _afterSave(saved, recurring);
       refreshTxViews(container);
-      if (saved.replaced != null || saved.sameAs != null) {
-        // 替下了自动记的，或者早就记过、没有再记：多半就是同一笔。真是两笔的，这里一下就能都留。
-        showActionSnackBar(
-          messenger,
-          SnackBar(
-            content: Text(message),
-            action: SnackBarAction(
-              label: '两笔都留',
-              onPressed: () => undoTx(
-                container,
-                messenger,
-                () => repo.restore(saved.replaced?.id ?? saved.id),
-                done: '两笔都留着了',
-                failed: '没留成',
-              ),
-            ),
-          ),
-        );
-      } else {
-        messenger.showSnackBar(SnackBar(content: Text(message)));
-      }
+      showSaved(container, messenger, repo, saved, message);
       if (!mounted) return;
       if (context.canPop()) {
         context.pop();
@@ -523,15 +503,7 @@ class _AddTxPageState extends ConsumerState<AddTxPage> {
     if (saved.pendingSync) {
       return period == null ? '已离线保存，联网后自动上传' : '已离线保存。「重复」要联网后再设一次';
     }
-    String named(TxRef tx, String other) => tx.name.isEmpty ? other : '「${tx.name}」';
-    final done = [
-      if (saved.sameAs case final old?)
-        '${named(old, '这笔钱')}已经记过了，没有再记'
-      else
-        '已记下 ${Money.format(saved.amountCents, currency: saved.currency)}',
-      if (saved.replaced case final old?) '替下了自动记的${named(old, '那笔')}',
-      if (saved.balanceHeld) balanceHeldNote,
-    ].join('，');
+    final done = savedText(saved, '已记下 ${Money.format(saved.amountCents, currency: saved.currency)}');
     // 替下的那笔本来就是周期账单记的，不用再建一条。
     if (period == null || saved.replaced?.recurringId != null) return done;
     try {

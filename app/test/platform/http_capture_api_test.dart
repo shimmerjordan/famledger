@@ -108,7 +108,7 @@ void main() {
     await api.learn(const [
       LearnSample(
         text: '美团',
-        features: CaptureFeatures(merchant: '美团', direction: 'expense', channel: 'alipay', amountCents: 3500, hour: 12, weekday: 5, memberId: 'm1'),
+        features: CaptureFeatures(merchant: '美团', direction: 'expense', amountCents: 3500, hour: 12, weekday: 5, memberId: 'm1'),
         categoryId: 'c1',
       ),
     ]);
@@ -118,7 +118,6 @@ void main() {
       'text': '美团',
       'merchant': '美团',
       'direction': 'expense',
-      'channel': 'alipay',
       'amountCents': 3500,
       'hour': 12,
       'weekday': 5,
@@ -132,28 +131,37 @@ void main() {
     expect(server.seen.length, before, reason: '没有标签的样本不该发');
   });
 
-  test('aiClassify：改成服务端要的 {text, merchant, amountCents, candidates:{categories, funds}}', () async {
+  test('aiClassify：改成服务端要的形状，没有的不带；「和上一笔是同一笔」的回应把留下的那笔也带回来', () async {
     server.respond = (_) => {'categoryId': 'c2', 'fundId': 'f1', 'confidence': 0.83};
     final out = await api.aiClassify({
       'text': '滴滴出行 −¥23.00',
-      'merchant': '滴滴出行',
+      'type': 'expense',
+      'merchant': '',
       'amountCents': 2300,
-      'direction': 'expense',
-      'channel': 'alipay',
+      'occurredAt': '2026-09-12T12:30:00.000+08:00',
       'categories': [{'id': 'c1', 'name': '餐饮'}, {'id': 'c2', 'name': '交通'}],
       'funds': [{'id': 'f1', 'name': '家庭公共'}],
     });
     expect(server.last.url.path, '/api/v1/ai/classify');
     expect(server.lastBody, {
       'text': '滴滴出行 −¥23.00',
-      'merchant': '滴滴出行',
+      'type': 'expense',
       'amountCents': 2300,
+      'occurredAt': '2026-09-12T12:30:00.000+08:00',
       'candidates': {
         'categories': [{'id': 'c1', 'name': '餐饮'}, {'id': 'c2', 'name': '交通'}],
         'funds': [{'id': 'f1', 'name': '家庭公共'}],
       },
     });
     expect(out, {'categoryId': 'c2', 'fundId': 'f1', 'confidence': 0.83});
+
+    server.respond = (_) => {
+      'duplicate': true,
+      'transaction': {'id': 't2', 'status': 'duplicate'},
+      'kept': {'id': 't1', 'type': 'expense', 'amountCents': 2300, 'status': 'confirmed', 'merchant': '滴滴出行', 'note': '', 'categoryId': 'c2', 'fundId': 'f1'},
+    };
+    final res = await api.createTransaction({});
+    expect((res.id, res.duplicate, res.kept!.id, res.kept!.merchant, res.kept!.categoryId), ('t2', true, 't1', '滴滴出行', 'c2'));
   });
 
   test('aiClassify：设置关着就返回 null 且不打网络', () async {

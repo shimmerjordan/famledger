@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
+import '../../capture/merchant_memory.dart' show shopLabel;
 import '../../core/dates.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
@@ -91,13 +92,7 @@ class TxTile extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.end,
         mainAxisSize: MainAxisSize.min,
         children: [
-          // 按这笔自己的币种显示（美元户的就是 $）；「换算」时折过去。
-          MultiCurrencyAmount(
-            tx.isExpense ? -tx.amountCents : tx.amountCents,
-            currency: tx.currency,
-            signed: tx.isIncome,
-            color: tx.status == 'void' ? theme.colorScheme.onSurfaceVariant : null,
-          ),
+          TxAmount(tx),
           // 状态小标挂在金额下面，不挤副标题：副标题里「基金 · 账户 · 时间」本来就只有一行的地方，
           // 再塞一个标签，时间就被截成「15:…」。
           if (trailingBelow != null) ...[
@@ -122,8 +117,8 @@ class TxTile extends StatelessWidget {
 
   /// 标题优先说「谁收了钱」，没有商户就退回类别名，再退回类型。
   String _title(TxCategory? category, Fund? toFund, Account? toAccount) {
-    final merchant = tx.merchant;
-    if (merchant != null && merchant.isNotEmpty) return merchant;
+    final merchant = shopLabel(tx.merchant);
+    if (merchant.isNotEmpty) return merchant;
     if (tx.isTransfer) {
       final to = toFund?.name ?? toAccount?.name;
       return to == null ? '转账' : '转入 $to';
@@ -132,6 +127,26 @@ class TxTile extends StatelessWidget {
     final note = tx.note;
     if (note != null && note.isNotEmpty) return note;
     return tx.typeLabel;
+  }
+}
+
+/// 这笔多少钱：按它自己的币种显示（美元户的就是 $），「换算」时折过去。通知里没写多少的直说，不写成 ¥0.00。
+class TxAmount extends StatelessWidget {
+  const TxAmount(this.tx, {super.key});
+
+  final Transaction tx;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurfaceVariant;
+    if (tx.needsAmount) return Text('没写金额', style: theme.textTheme.bodyMedium?.copyWith(color: muted));
+    return MultiCurrencyAmount(
+      tx.isExpense ? -tx.amountCents : tx.amountCents,
+      currency: tx.currency,
+      signed: tx.isIncome,
+      color: tx.status == 'void' ? muted : null,
+    );
   }
 }
 

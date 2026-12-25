@@ -17,6 +17,7 @@ import 'package:famledger/ui/settings/capture_page.dart';
 import 'package:famledger/ui/settings/settings_page.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -24,18 +25,18 @@ import 'package:http/testing.dart';
 
 class FakeCapturePlatform implements CapturePlatform {
   FakeCapturePlatform({
-    this.listenerEnabled = false,
+    this.listener = ListenerState.off,
     this.permission = NotificationPermission.denied,
     this.allowed = const ['com.eg.android.AlipayGphone', 'com.tencent.mm'],
     this.device = const DeviceInfo(manufacturer: 'Xiaomi', brand: 'Redmi', sdkInt: 33, debug: true),
   });
 
-  bool listenerEnabled;
+  ListenerState listener;
   NotificationPermission permission;
   List<String> allowed;
   DeviceInfo device;
   int openedListenerSettings = 0;
-  int openedAutoStart = 0;
+  int openedAppDetails = 0;
   int requestedPermission = 0;
   int testNotifications = 0;
 
@@ -46,16 +47,13 @@ class FakeCapturePlatform implements CapturePlatform {
   Stream<String> get openCapture => const Stream.empty();
 
   @override
-  Future<bool> isListenerEnabled() async => listenerEnabled;
+  Future<ListenerState> listenerState() async => listener;
 
   @override
   Future<void> openListenerSettings() async => openedListenerSettings++;
 
   @override
-  Future<String> openAutoStartSettings() async {
-    openedAutoStart++;
-    return 'miui_autostart';
-  }
+  Future<void> openAppDetails() async => openedAppDetails++;
 
   @override
   Future<List<String>> getAllowedPackages() async => allowed;
@@ -84,6 +82,9 @@ class FakeCapturePlatform implements CapturePlatform {
 
   @override
   Future<DeviceInfo> deviceInfo() async => device;
+
+  @override
+  Future<void> sendWaiting() async {}
 }
 
 /// 假的分享导入服务：剪贴板里有什么由测试决定。
@@ -131,9 +132,12 @@ MockClient api({
   double threshold = 0.75,
   String aiTrigger = 'off',
   List<Map<String, dynamic>> providers = const [],
+  String? aiSays,
+  http.Response Function(http.Request request)? inbox,
 }) => MockClient((request) async {
   seen?.add(request);
   final path = request.url.path;
+  if (path.contains('/inbox')) return inbox?.call(request) ?? jsonOk(const {'token': 'tok-1', 'usedAt': null, 'items': []});
   if (path.endsWith('/changes')) return jsonOk(changesBody);
   if (path.endsWith('/settings')) {
     final patch = request.method == 'PATCH' ? jsonDecode(request.body) as Map<String, dynamic> : const {};
@@ -149,6 +153,7 @@ MockClient api({
     return jsonOk({'name': '测试家庭', 'currency': 'CNY', 'capture': capture, 'ui': {'firstDayOfMonth': 1}});
   }
   if (path.endsWith('/ai/providers')) return jsonOk({'items': providers});
+  if (path.endsWith('/ai/classify')) return jsonOk({'categoryId': aiSays, 'fundId': null, 'confidence': 0.8});
   return jsonOk(const {});
 });
 
@@ -158,6 +163,7 @@ Future<ProviderContainer> boot({
   MockClient? client,
   String role = 'admin',
   ShareImportService? shareImport,
+  String baseUrl = 'https://x.dev',
 }) async {
   final secure = MemorySecureStore();
   secure.data[SessionRepo.baseUrlKey] = 'https://x.dev';
@@ -174,7 +180,7 @@ Future<ProviderContainer> boot({
       localStoreProvider.overrideWithValue(MemoryLocalStore()),
       secureStoreProvider.overrideWithValue(secure),
       sessionRepoProvider.overrideWithValue(repo),
-      apiProvider.overrideWithValue(ApiClient(baseUrl: 'https://x.dev', token: 'tok', inner: client ?? api())),
+      apiProvider.overrideWithValue(ApiClient(baseUrl: baseUrl, token: 'tok', inner: client ?? api())),
       capturePlatformProvider.overrideWithValue(platform),
       captureStoreProvider.overrideWith((ref) async => store),
       if (shareImport != null) shareImportProvider.overrideWithValue(shareImport),
@@ -203,7 +209,7 @@ Future<void> pumpPage(
   }
 }
 
-/// 阈值、默认值、AI 兜底、试一条通知都折在「高级」里。
+/// 阈值、默认值、AI 归类、试一条通知都折在「高级」里。
 Future<void> openAdvanced(WidgetTester tester) async {
   await tester.tap(find.text('高级'));
   await tester.pumpAndSettle();
@@ -221,7 +227,7 @@ void main() {
 
   setUp(() => store = MemoryCaptureStore());
 
-  testWidgets('没开：说清没开什么，按钮直接去开；MIUI 多一行保活', (tester) async {
+  testWidgets('没开：说清没开什么，按钮直接去开；小米上查不出自启动开没开的，多一行提醒', (tester) async {
     final platform = FakeCapturePlatform();
     await pumpPage(tester, await boot(platform: platform, store: store));
 
@@ -235,15 +241,124 @@ void main() {
     await tester.pump();
     expect(platform.requestedPermission, 1);
 
-    await tester.tap(find.text('后台保活（MIUI）'));
+    await tester.tap(find.text('打开「自启动」'));
     await tester.pump();
-    expect(platform.openedAutoStart, 1);
+    expect(platform.openedAppDetails, 1);
   });
 
-  testWidgets('「我的」里那一行：没开就写着「没开」，开了、或者这台设备不支持都不写', (tester) async {
-    final row = find.descendant(
+  testWidgets('小米没给自启动：照样在记，另说一句什么时候会停，按钮去应用信息；开了两行都没有', (tester) async {
+    const xiaomi = 'Xiaomi';
+    final platform = FakeCapturePlatform(
+      listener: ListenerState.fragile,
+      permission: NotificationPermission.granted,
+      device: const DeviceInfo(manufacturer: xiaomi, brand: 'Redmi', sdkInt: 33, autoStart: false),
+    );
+    await pumpPage(tester, await boot(platform: platform, store: store));
+    expect(find.text('正在自动记账'), findsOneWidget);
+    expect(find.text('自启动没开'), findsOneWidget);
+    expect(find.text('打开「自启动」'), findsNothing, reason: '同一件事不说两遍');
+    await tester.tap(find.text('去开启'));
+    expect(platform.openedAppDetails, 1);
+    expect(platform.openedListenerSettings, 0);
+
+    platform
+      ..listener = ListenerState.on
+      ..device = const DeviceInfo(manufacturer: xiaomi, brand: 'Redmi', sdkInt: 33, autoStart: true);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('正在自动记账'), findsOneWidget);
+    expect(find.text('自启动没开'), findsNothing);
+    expect(find.text('打开「自启动」'), findsNothing);
+  });
+
+  testWidgets('结果通知被别的应用收走了：说是谁干的、怎么办；好了就不说', (tester) async {
+    final platform = FakeCapturePlatform(
+      listener: ListenerState.on,
+      permission: NotificationPermission.granted,
+      device: const DeviceInfo(manufacturer: 'Google', brand: 'google', sdkInt: 35, resultsTaken: true),
+    );
+    await pumpPage(tester, await boot(platform: platform, store: store));
+    expect(find.text('结果通知被别的应用收走了'), findsOneWidget);
+
+    platform.device = const DeviceInfo(manufacturer: 'Google', brand: 'google', sdkInt: 35);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('结果通知被别的应用收走了'), findsNothing);
+  });
+
+  testWidgets('先看过一次这页，离开以后结果通知才被收走：再进来就说', (tester) async {
+    const android = DeviceInfo(manufacturer: 'Google', brand: 'google', sdkInt: 35);
+    final platform = FakeCapturePlatform(listener: ListenerState.on, permission: NotificationPermission.granted, device: android);
+    final container = await boot(platform: platform, store: store);
+    await pumpPage(tester, container);
+    expect(find.text('结果通知被别的应用收走了'), findsNothing);
+
+    await pumpPage(tester, container, page: const SizedBox());
+    platform.device = const DeviceInfo(manufacturer: 'Google', brand: 'google', sdkInt: 35, resultsTaken: true);
+    await pumpPage(tester, container);
+    expect(find.text('结果通知被别的应用收走了'), findsOneWidget);
+  });
+
+  testWidgets('停了、断开了：说的不是「还没开」，按钮都是去系统里那个开关', (tester) async {
+    final platform = FakeCapturePlatform(listener: ListenerState.stopped, permission: NotificationPermission.granted);
+    await pumpPage(tester, await boot(platform: platform, store: store));
+    expect(find.text('自动记账停了'), findsOneWidget);
+    expect(find.text('系统收回了「通知使用权」，重新打开就接着记'), findsOneWidget);
+    await tester.tap(find.text('去开启'));
+
+    platform.listener = ListenerState.disconnected;
+    await tester.drag(find.text('自动记账停了'), const Offset(0, 400));
+    await tester.pumpAndSettle();
+    expect(find.text('自动记账断开了'), findsOneWidget);
+    expect(find.text('正在自动记账'), findsNothing);
+    await tester.tap(find.text('去设置'));
+    expect(platform.openedListenerSettings, 2);
+  });
+
+  testWidgets('安卓 13 起安装包装的会被锁：去过一趟回来还没开，才说怎么解锁；开了就不说了', (tester) async {
+    final platform = FakeCapturePlatform(permission: NotificationPermission.granted);
+    await pumpPage(tester, await boot(platform: platform, store: store));
+    expect(find.text('开关打不开？'), findsNothing, reason: '还没去试过');
+
+    await tester.tap(find.text('去开启'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('最下面的「高级设置」里点「允许受限制的设置」'), findsOneWidget, reason: '小米把它挪到了这儿');
+    await tester.tap(find.text('应用信息'));
+    expect(platform.openedAppDetails, 1);
+
+    platform.listener = ListenerState.on;
+    await tester.drag(find.text('开关打不开？'), const Offset(0, 400));
+    await tester.pumpAndSettle();
+    expect(find.text('正在自动记账'), findsOneWidget);
+    expect(find.text('开关打不开？'), findsNothing);
+  });
+
+  testWidgets('别的手机上，解锁在应用信息右上角', (tester) async {
+    final platform = FakeCapturePlatform(
+      permission: NotificationPermission.granted,
+      device: const DeviceInfo(manufacturer: 'Google', brand: 'google', sdkInt: 35),
+    );
+    await pumpPage(tester, await boot(platform: platform, store: store));
+    await tester.tap(find.text('去开启'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('右上角 ⋮ 里点「允许受限制的设置」'), findsOneWidget);
+  });
+
+  testWidgets('安卓 12 没有这道锁：不说', (tester) async {
+    final platform = FakeCapturePlatform(
+      permission: NotificationPermission.granted,
+      device: const DeviceInfo(manufacturer: 'Google', brand: 'google', sdkInt: 32),
+    );
+    await pumpPage(tester, await boot(platform: platform, store: store));
+    await tester.tap(find.text('去开启'));
+    await tester.pumpAndSettle();
+    expect(find.text('开关打不开？'), findsNothing);
+  });
+
+  testWidgets('「我的」里那一行：没开写「没开」，停了写「停了」，会停的写「自启动没开」；开着、或者这台设备不支持都不写', (tester) async {
+    Finder note(String text) => find.descendant(
       of: rowOf('settings-entry-/settings/capture'),
-      matching: find.text('没开'),
+      matching: find.text(text),
     );
     Future<void> open(CapturePlatform platform) async {
       await tester.pumpWidget(const SizedBox());
@@ -251,17 +366,31 @@ void main() {
     }
 
     await open(FakeCapturePlatform());
-    expect(row, findsOneWidget);
-    await open(FakeCapturePlatform(listenerEnabled: true));
-    expect(row, findsNothing);
+    expect(note('没开'), findsOneWidget);
+    for (final state in [ListenerState.stopped, ListenerState.disconnected]) {
+      await open(FakeCapturePlatform(listener: state));
+      expect(note('停了'), findsOneWidget);
+    }
+    await open(FakeCapturePlatform(listener: ListenerState.fragile));
+    expect(note('自启动没开'), findsOneWidget);
+    await open(FakeCapturePlatform(listener: ListenerState.on));
+    expect(note('没开'), findsNothing);
+    expect(note('停了'), findsNothing);
+    expect(note('自启动没开'), findsNothing);
     await open(const UnsupportedCapturePlatform());
     expect(rowOf('settings-entry-/settings/capture'), findsOneWidget);
-    expect(row, findsNothing);
+    expect(note('没开'), findsNothing);
+
+    // iPhone 上看快捷指令连上了没有。
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    await open(const UnsupportedCapturePlatform());
+    expect(note('没开'), findsOneWidget);
+    debugDefaultTargetPlatformOverride = null;
   });
 
   testWidgets('一切正常只剩一行「正在自动记账」；看哪些应用用名字说', (tester) async {
     final platform = FakeCapturePlatform(
-      listenerEnabled: true,
+      listener: ListenerState.on,
       permission: NotificationPermission.granted,
       device: const DeviceInfo(manufacturer: 'Google', brand: 'google', sdkInt: 35, debug: false),
     );
@@ -272,12 +401,12 @@ void main() {
     expect(find.text('去开启'), findsNothing);
     expect(find.text('通知权限没开'), findsNothing);
     expect(find.text('只看支付宝、微信的通知'), findsOneWidget);
-    expect(find.text('后台保活（MIUI）'), findsNothing);
+    expect(find.text('打开「自启动」'), findsNothing, reason: '不是小米');
   });
 
   testWidgets('开了监听却一个应用都没选：等于没开，直接给「去选」', (tester) async {
     final platform = FakeCapturePlatform(
-      listenerEnabled: true,
+      listener: ListenerState.on,
       permission: NotificationPermission.granted,
       allowed: const [],
     );
@@ -295,7 +424,7 @@ void main() {
     await pumpPage(tester, await boot(platform: platform, store: store));
     expect(find.text('自动记账还没开'), findsOneWidget);
 
-    platform.listenerEnabled = true;
+    platform.listener = ListenerState.on;
     await tester.drag(find.text('自动记账还没开'), const Offset(0, 400));
     await tester.pumpAndSettle();
     expect(find.text('正在自动记账'), findsOneWidget);
@@ -306,7 +435,7 @@ void main() {
 
     expect(find.byType(Slider), findsNothing);
     expect(find.text('通知正文'), findsNothing);
-    expect(find.text('可信度 75% 以上直接入账、AI 兜底关闭'), findsOneWidget);
+    expect(find.text('可信度 75% 以上直接入账，AI 归类：关闭'), findsOneWidget);
     expect(rowOf('capture-rules'), findsOneWidget);
 
     await openAdvanced(tester);
@@ -344,8 +473,9 @@ void main() {
     expect(triggerOf(tester).onChanged, isNull);
   });
 
-  testWidgets('AI 兜底默认关闭：没有自动入账开关和渠道', (tester) async {
+  testWidgets('AI 归类关着：没有自动入账开关和渠道，也不催着去加', (tester) async {
     await pumpPage(tester, await boot(platform: FakeCapturePlatform(), store: store));
+    expect(rowOf('capture-no-ai'), findsNothing);
     await openAdvanced(tester);
     expect(triggerOf(tester).value, 'off');
     expect(find.text('AI 结果可以自动入账'), findsNothing);
@@ -406,6 +536,41 @@ void main() {
     expect(find.text('渠道 p1'), findsOneWidget);
   });
 
+  testWidgets('归类要问 AI、却一个渠道都没有：页面上说一声；配了就不说，不是管理员的加不了也不说', (tester) async {
+    const provider = {'id': 'p1', 'name': '渠道', 'kind': 'openai', 'baseUrl': 'https://ai.dev', 'model': 'm', 'enabled': true};
+    for (final (providers, role, shown) in [
+      (const <Map<String, dynamic>>[], 'admin', true),
+      (const [provider], 'admin', false),
+      (const <Map<String, dynamic>>[], 'member', false),
+    ]) {
+      await tester.pumpWidget(const SizedBox());
+      await pumpPage(
+        tester,
+        await boot(platform: FakeCapturePlatform(), store: store, client: api(aiTrigger: 'auto', providers: providers), role: role),
+      );
+      expect(rowOf('capture-no-ai'), shown ? findsOneWidget : findsNothing, reason: '${providers.length} 个渠道，$role');
+    }
+  });
+
+  testWidgets('试一条：真去问 AI，写明类别是谁定的；不记账', (tester) async {
+    final seen = <http.Request>[];
+    await pumpPage(
+      tester,
+      await boot(platform: FakeCapturePlatform(), store: store, client: api(seen: seen, aiTrigger: 'auto', aiSays: 'c2')),
+    );
+    await openAdvanced(tester);
+    await tester.enterText(find.widgetWithText(TextField, '通知正文'), '你有一笔23.00元的支出');
+    await tester.tap(find.text('看看会怎么记'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('支付宝 −¥23.00 · 交通 → 家庭公共'), findsOneWidget);
+    expect(find.text('AI 分析'), findsOneWidget);
+    expect(find.text('渠道'), findsNothing);
+    final asked = seen.where((r) => r.method == 'POST').toList();
+    expect(asked.map((r) => r.url.path), ['/api/v1/ai/classify']);
+    expect((jsonDecode(asked.single.body) as Map)['type'], 'expense');
+  });
+
   testWidgets('最近识别情况：有样本才显示，样本不够写「样本还不够」', (tester) async {
     await store.saveModel(kAccuracyModelKey, {
       'nb': [for (var i = 0; i < 25; i++) i >= 5], // 5 次未命中 + 20 次命中 = 80%
@@ -459,18 +624,125 @@ void main() {
     expect(find.text('餐饮'), findsWidgets);
   });
 
-  testWidgets('iOS / Web：只给说明、规则和「高级」，没有权限状态', (tester) async {
-    await pumpPage(
+  group('网页、iPhone：由快捷指令送过来', () {
+    final now = DateTime.now().toUtc();
+    Map<String, dynamic> box({DateTime? usedAt, List<Map<String, dynamic>> items = const []}) =>
+        {'token': 'tok-1', 'usedAt': usedAt?.toIso8601String(), 'items': items};
+    Map<String, dynamic> got(String app, String decision, String title, [String? tx]) => {
+      'id': title, 'receivedAt': now.toIso8601String(), 'app': app, 'decision': decision, 'title': title, 'transactionId': tx, //
+    };
+    Future<void> open(WidgetTester tester, MockClient client, {String baseUrl = 'https://x.dev'}) async => pumpPage(
       tester,
-      await boot(platform: const UnsupportedCapturePlatform(), store: store),
+      await boot(platform: const UnsupportedCapturePlatform(), store: store, client: client, baseUrl: baseUrl),
     );
-    expect(find.text('iOS 不能读取其他应用的通知'), findsOneWidget);
-    expect(find.textContaining('自动记账还没开'), findsNothing);
-    expect(rowOf('capture-apps'), findsNothing);
-    expect(rowOf('capture-rules'), findsOneWidget);
-    expect(find.text('最近捕获'), findsNothing);
-    await openAdvanced(tester);
-    expect(find.byType(Slider), findsOneWidget);
+
+    testWidgets('没连上：给地址，步骤摊着；复制的就是要粘贴的那一串', (tester) async {
+      final copied = <Object?>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') copied.add((call.arguments as Map)['text']);
+        return null;
+      });
+      await open(tester, api());
+      expect(find.text('iPhone 还没连上'), findsOneWidget);
+      expect(find.text('https://x.dev/api/v1/inbox/tok-1'), findsOneWidget);
+      expect(find.textContaining('家里的地址'), findsNothing);
+      expect(find.textContaining('我收到通知时'), findsWidgets);
+      await tester.tap(find.text('复制'));
+      await tester.pump();
+      expect(copied, ['https://x.dev/api/v1/inbox/tok-1']);
+
+      // 安卓那边的东西一样都没有；规则、「高级」照样有。
+      expect(find.text('安卓手机不用照上面设'), findsOneWidget);
+      expect(find.textContaining('通知使用权'), findsNothing);
+      expect(rowOf('capture-apps'), findsNothing);
+      expect(rowOf('capture-rules'), findsOneWidget);
+      expect(find.text('最近收到'), findsNothing);
+      await openAdvanced(tester);
+      expect(find.byType(Slider), findsOneWidget);
+    });
+
+    testWidgets('手机上一运行，开着的这一页自己变成「连上了」；来了第一条就不再问了', (tester) async {
+      final seen = <http.Request>[];
+      var now_ = box();
+      await open(tester, api(seen: seen, inbox: (_) => jsonOk(now_)));
+      Future<void> wait() async {
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump();
+        await tester.pump();
+      }
+
+      now_ = box(usedAt: now);
+      await wait();
+      expect(find.text('连上了'), findsOneWidget);
+      now_ = box(usedAt: now, items: [got('com.tencent.mm', 'recorded', '微信 −¥35.00 · 餐饮 → 家庭公共', 't1')]);
+      await wait();
+      expect(find.text('iPhone 正在自动记账'), findsOneWidget);
+      final asked = seen.where((r) => r.url.path.endsWith('/inbox')).length;
+      await wait();
+      expect(seen.where((r) => r.url.path.endsWith('/inbox')).length, asked);
+    });
+
+    testWidgets('连上了：步骤收着，最近收到的每条写着记成了什么', (tester) async {
+      await open(tester, api(inbox: (_) => jsonOk(box(usedAt: now, items: [
+        got('com.android.mms', 'duplicate', '银行短信 −¥35.00 · 同一笔', 't1'),
+        got('光大银行', 'pending', '光大银行 −¥12.00 · 未分类 → 家庭公共', 't2'),
+        got('com.tencent.mm', 'ignored', '不是付款通知'),
+        got('ios.notification', 'error', '还没有板块'),
+      ]))));
+      expect(find.textContaining('「快捷指令 › 自动化」'), findsNothing);
+      expect(find.text('最近收到'), findsOneWidget);
+      for (final (title, chip, app, opens) in [
+        ('银行短信 −¥35.00 · 同一笔', '重复', '短信', true),
+        ('光大银行 −¥12.00 · 未分类 → 家庭公共', '待确认', '光大银行', true),
+        ('不是付款通知', '已忽略', '微信', false),
+        ('还没有板块', '出错', '通知', false),
+      ]) {
+        final row = find.ancestor(of: find.text(title), matching: find.byType(ListTile));
+        expect(find.descendant(of: row, matching: find.text(chip)), findsOneWidget, reason: title);
+        expect(find.descendant(of: row, matching: find.textContaining(' · $app')), findsOneWidget, reason: title);
+        expect(tester.widget<ListTile>(row).onTap != null, opens, reason: title);
+      }
+    });
+
+    testWidgets('一个礼拜没动静：说一声去哪看', (tester) async {
+      await open(tester, api(inbox: (_) => jsonOk(box(usedAt: now.subtract(const Duration(days: 8))))));
+      expect(find.text('一个礼拜没动静了'), findsOneWidget);
+    });
+
+    testWidgets('家里的地址出了门送不到：写明；组网的地址不说', (tester) async {
+      for (final (host, warns) in [('192.168.1.8', true), ('nas.lan', true), ('100.80.1.2', false)]) {
+        await tester.pumpWidget(const SizedBox());
+        await open(tester, api(), baseUrl: 'http://$host:48090');
+        expect(find.textContaining('家里的地址'), warns ? findsOneWidget : findsNothing, reason: host);
+      }
+    });
+
+    testWidgets('换地址先问一声；换好了显示新的', (tester) async {
+      var token = 'tok-1';
+      await open(tester, api(inbox: (request) {
+        if (request.method == 'POST') token = 'tok-2';
+        return jsonOk({...box(), 'token': token});
+      }));
+      Future<void> rotate(String answer) async {
+        await tester.tap(find.text('换一个收件地址'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(answer));
+        await tester.pumpAndSettle();
+      }
+
+      await rotate('取消');
+      expect(find.textContaining('tok-1'), findsOneWidget);
+      await rotate('换一个');
+      expect(find.textContaining('tok-2'), findsOneWidget);
+      expect(find.textContaining('tok-1'), findsNothing);
+    });
+
+    testWidgets('服务器还是旧版：说要升级，规则和「高级」照样能用', (tester) async {
+      await open(tester, api(inbox: (_) => http.Response(jsonEncode({'error': {'code': 'not_found', 'message': '资源不存在'}}), 404,
+          headers: {'content-type': 'application/json; charset=utf-8'})));
+      expect(find.textContaining('服务器还是旧版'), findsOneWidget);
+      expect(rowOf('capture-rules'), findsOneWidget);
+    });
   });
 
   group('iOS 剪贴板导入', () {
@@ -482,7 +754,8 @@ void main() {
         tester,
         await boot(platform: const UnsupportedCapturePlatform(), store: store, shareImport: share),
       );
-      expect(find.text('iOS 不能读取其他应用的通知'), findsOneWidget);
+      expect(find.text('iPhone 还没连上'), findsOneWidget);
+      expect(find.text('安卓手机不用照上面设'), findsNothing);
       expect(find.text('从剪贴板导入'), findsOneWidget);
       expect(find.textContaining('docs/ios.md'), findsOneWidget);
 
@@ -514,7 +787,6 @@ void main() {
             sourceApp: 'ios.clipboard',
             captureId: 'cap-1',
           ),
-          dedupeHash: 'h',
           learnText: '美团',
           features: const CaptureFeatures(hour: 12, weekday: 5),
           createdAt: DateTime(2026, 9, 12, 12, 30),

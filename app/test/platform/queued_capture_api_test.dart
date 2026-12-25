@@ -156,7 +156,6 @@ CaptureRecord _record(String captureId, String txId) => CaptureRecord(
     sourceApp: 'com.eg.android.AlipayGphone',
     captureId: captureId,
   ),
-  dedupeHash: 'h',
   learnText: '美团',
   features: const CaptureFeatures(hour: 12, weekday: 5),
   createdAt: DateTime(2026, 9, 12, 12, 30),

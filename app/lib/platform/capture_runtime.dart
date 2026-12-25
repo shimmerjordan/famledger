@@ -35,6 +35,7 @@ class CaptureRuntime {
     this.apiTimeout = const Duration(seconds: 10),
     this.syncInterval = const Duration(minutes: 5),
     this.autoReplay = true,
+    this.onUpdated,
     DateTime Function()? now,
   }) : _secure = secure,
        _cache = cache,
@@ -57,14 +58,25 @@ class CaptureRuntime {
   /// 每次成功的接口调用之后自动重放离线队列（测试里关掉，改为显式调 [replayPending]）。
   final bool autoReplay;
 
+  /// 补传以后，这条捕获现在该怎么说（形状同 [handleNotification] 的回应）：它的结果通知还挂着就照着改。
+  final void Function(Map<String, dynamic> notice)? onUpdated;
+
+  /// 补传时几笔一起问 AI：一笔一笔等太慢，攒了几十笔一股脑问会被限流。
+  static const int askAtOnce = 5;
+
   /// 一次 `POST /model/learn` 最多带多少条（服务端上限 500）。
   static const int learnBatchSize = 50;
 
-  bool _replaying = false;
+  /// 在途的那次补传；同一时刻只跑一份，别的调用者等它。
+  Future<Map<String, dynamic>>? _replaying;
 
   /// 装配好的一整套（会话 / 客户端 / 主数据 / 设置 / 管线）。要么全有、要么没有 ——
   /// 中间状态从不发布，并发到达的事件不会撞见「客户端有了、主数据还没有」。
   _Assembly? _assembly;
+
+  /// 登录过期了（令牌到点、被服务端打回）：账先记在本地，重新登录以后补传。
+  bool _isSignedOut = false;
+  static const String _signedOutHint = '登录过期了 · 打开家账重新登录，这笔会自动补上';
 
   /// 在途的装配 / 备管线：同一时刻只做一份，其他调用者等同一个 Future。
   Future<_Assembly?>? _assembling;
@@ -77,10 +89,10 @@ class CaptureRuntime {
   ///
   /// 刚记下时一律「正确 / 修改… / 撤销」（自动入账的那笔点「正确」= 显式认可，也要学）；
   /// 用户操作过一次之后只剩「修改… / 撤销」，撤销掉的什么都不剩。
-  /// 「疑似转账」（[draft] 的备注是 [kTransferNote]）没有「正确」：说不清对的是「转账」还是「花掉了」。
+  /// 光说一句「正确」不算数的没有「正确」：「疑似转账」说不清对的是「转账」还是「花掉了」，没写金额的得补个数。
   static List<String> actionsFor(CaptureDecision? decision, {CaptureDraft? draft, bool afterAction = false}) =>
       switch (decision) {
-        CaptureDecision.pending when draft?.note == kTransferNote => const ['edit', 'undo'],
+        CaptureDecision.pending when draft != null && (draft.note == kTransferNote || draft.needsAmount) => const ['edit', 'undo'],
         CaptureDecision.pending => const ['confirm', 'edit', 'undo'],
         CaptureDecision.recorded => afterAction ? const ['edit', 'undo'] : const ['confirm', 'edit', 'undo'],
         _ => const <String>[],
@@ -96,7 +108,9 @@ class CaptureRuntime {
 
   // ------------------------------------------------------------ Native → Dart
 
-  /// `onNotification({id, package, title, text, bigText, postedAt})`
+  /// `onNotification({id, package, title, text, bigText, ticker, postedAt, when, since, summary, fresh, more})`
+  ///
+  /// 和先来的那条说的是同一笔时，回应里多一个 `update`：先来的那条现在该怎么说，它的通知还挂着就照着改。
   Future<Map<String, dynamic>> handleNotification(Object? args) async {
     RawNotification raw;
     try {
@@ -105,42 +119,77 @@ class CaptureRuntime {
       return errorResponse('通知格式不对', '$e');
     }
     try {
-      final pipeline = await _ensurePipeline();
+      var pipeline = await _ensurePipeline();
+      if (pipeline == null && (raw.isOld || !const NotificationParser().parse(raw).isPayment)) {
+        return _notice(const CaptureOutcome(decision: CaptureDecision.ignored, title: '已忽略', body: '不是支付通知'));
+      }
+      pipeline ??= await _signedOutPipeline();
       if (pipeline == null) {
         await _log(raw.packageName, '家账还没登录', '打开家账登录后才能自动记账', 'error');
         return errorResponse('家账还没登录', '打开家账登录后，才能自动记账');
       }
       final outcome = await pipeline.handle(raw);
-      final record = outcome.captureId == null ? null : await _store.loadCapture(outcome.captureId!);
-      await _store.appendLog(
-        CaptureLogEntry(
-          at: _now(),
-          package: raw.packageName,
-          title: outcome.title,
-          body: outcome.body,
-          decision: outcome.decision.name,
-          captureId: outcome.captureId,
-          transactionId: record?.transactionId,
-          amountCents: outcome.draft?.amountCents,
-          type: outcome.draft?.type,
-        ),
-      );
-      return {
-        'decision': outcome.decision.name,
-        'title': outcome.title,
-        'body': outcome.body,
-        if (outcome.captureId != null) 'captureId': outcome.captureId,
-        if (record?.transactionId != null) 'transactionId': record!.transactionId,
-        'actions': outcome.captureId == null
-            ? const <String>[]
-            : actionsFor(record?.decision ?? outcome.decision, draft: record?.draft ?? outcome.draft),
-      };
+      final hint = outcome.offline && _isSignedOut ? _signedOutHint : null;
+      if (!outcome.isQuiet) {
+        await _store.appendLog(
+          CaptureLogEntry(
+            at: _now(),
+            package: raw.packageName,
+            title: outcome.title,
+            body: hint ?? outcome.body,
+            decision: outcome.decision.name,
+            captureId: outcome.captureId,
+            transactionId: outcome.transactionId,
+            amountCents: outcome.draft?.amountCents,
+            type: outcome.draft?.type,
+          ),
+        );
+      }
+      final first = outcome.first;
+      if (first != null) await _relog(first);
+      return {..._notice(outcome), 'body': ?hint, if (first != null) 'update': _notice(first)};
     } catch (e, st) {
       debugPrint('handleNotification failed: $e\n$st');
       await _log(raw.packageName, '自动记账出错', _short(e), 'error');
       return errorResponse('自动记账出错', _short(e));
     }
   }
+
+  static Map<String, dynamic> _notice(CaptureOutcome outcome) => {
+    'decision': outcome.decision.name,
+    'title': outcome.title,
+    'body': outcome.body,
+    if (outcome.captureId != null) 'captureId': outcome.captureId,
+    if (outcome.transactionId != null) 'transactionId': outcome.transactionId,
+    'actions': outcome.captureId == null
+        ? const <String>[]
+        : actionsFor(outcome.decision, draft: outcome.draft, afterAction: outcome.isActed),
+  };
+
+  /// 补传有了结果：还挂着的通知、「最近捕获」里的那一行跟着改。先改通知：人这会儿点了按钮的话，他点的在后面，不会被盖掉。
+  Future<void> _tell(CaptureOutcome outcome, String captureId) async {
+    if (outcome.decision == CaptureDecision.ignored) return _say(captureId, '已撤销', '这笔自动记账已删除', const []);
+    onUpdated?.call({..._notice(outcome), 'captureId': captureId});
+    await _relog(outcome, captureId: captureId);
+  }
+
+  Future<void> _say(String captureId, String title, String body, List<String> actions) async {
+    onUpdated?.call({'captureId': captureId, 'title': title, 'body': body, 'actions': actions});
+    await _store.updateLog(captureId, (e) => e.copyWith(title: title, body: body));
+  }
+
+  /// 「最近捕获」里的那一行跟着结论改。
+  Future<void> _relog(CaptureOutcome outcome, {String? captureId}) => _store.updateLog(
+    captureId ?? outcome.captureId!,
+    (e) => e.copyWith(
+      title: outcome.title,
+      body: outcome.body,
+      decision: outcome.decision.name,
+      transactionId: outcome.transactionId,
+      amountCents: outcome.draft?.amountCents,
+      type: outcome.draft?.type,
+    ),
+  );
 
   /// `onAction({captureId, action: confirm|undo|reply, text?})`
   Future<Map<String, dynamic>> handleAction(Object? args) async {
@@ -150,7 +199,7 @@ class CaptureRuntime {
     final text = map['text']?.toString() ?? '';
     if (captureId.isEmpty) return _actionResponse('缺少 captureId', '', const <String>[]);
     try {
-      final pipeline = await _ensurePipeline();
+      final pipeline = await _ensurePipeline() ?? await _signedOutPipeline();
       if (pipeline == null) {
         return _actionResponse('家账还没登录', '打开家账登录后再试', const ['confirm', 'edit', 'undo']);
       }
@@ -171,16 +220,17 @@ class CaptureRuntime {
       final after = await _store.loadCapture(captureId);
       final decision = after?.decision;
       final actions = after == null ? const <String>[] : actionsFor(decision, draft: after.draft, afterAction: true);
+      final body = _isSignedOut && after != null && after.needsRetry ? _signedOutHint : result.body;
       await _store.updateLog(
         captureId,
         (e) => e.copyWith(
           title: result.title,
-          body: result.body,
+          body: body,
           decision: action == 'undo' ? 'undone' : (decision?.name ?? e.decision),
           transactionId: after?.transactionId,
         ),
       );
-      return _actionResponse(result.title, result.body, actions, transactionId: after?.transactionId);
+      return _actionResponse(result.title, body, actions, transactionId: after?.transactionId);
     } catch (e, st) {
       debugPrint('handleAction failed: $e\n$st');
       return _actionResponse('操作失败', _short(e), const ['confirm', 'edit', 'undo']);
@@ -244,7 +294,7 @@ class CaptureRuntime {
 
   /// 网络回来了（某次接口调用成功）：下一轮事件循环里重放一次积压队列。
   void _scheduleReplay() {
-    if (!autoReplay || _replaying) return;
+    if (!autoReplay || _replaying != null) return;
     unawaited(Future<void>(() async {
       await replayPending();
     }));
@@ -252,15 +302,17 @@ class CaptureRuntime {
 
   /// 重放所有离线积压：
   ///
-  /// 1. 建流水没送到的记录 → 用最新草稿 + clientId 幂等重发（[retryPending]）；
+  /// 1. 建流水没送到的记录 → 没问到 AI 的先问，再用最新草稿 + clientId 幂等重发（[retryPending]）；
   /// 2. `ops.json` 里的 patch / confirm / delete → 按入队顺序逐条推；
   /// 3. `learn_queue.json` → 分批 `POST /model/learn`。
   ///
-  /// 策略与管线一致：4xx（429 除外）是定论 —— 丢掉这条、给记录记 `syncError`；
-  /// 断网 / 5xx / 429 是临时故障 —— 停在这条，下次再来。同一时刻只跑一份。
-  Future<Map<String, dynamic>> replayPending() async {
-    if (_replaying) return {'ok': false, 'reason': 'busy'};
-    _replaying = true;
+  /// 策略与管线一致：4xx 是定论 —— 丢掉这条、给记录记 `syncError`；
+  /// 断网 / 5xx / 429 / 登录过期是临时故障 —— 停在这条，下次再来。同一时刻只跑一份，
+  /// 每一条都和人正在点的按钮排同一条队（[CapturePipeline.inTurn]）。
+  Future<Map<String, dynamic>> replayPending() =>
+      _replaying ??= _replay().whenComplete(() => _replaying = null);
+
+  Future<Map<String, dynamic>> _replay() async {
     try {
       final assembly = await _ensureAssembly();
       if (assembly == null) return {'ok': false, 'reason': 'no_session'};
@@ -272,33 +324,17 @@ class CaptureRuntime {
       var opsDropped = 0;
       var stopped = false;
       for (final op in await _store.pendingOps()) {
-        try {
-          await QueuedCaptureApi.sendQueuedOp(api, op);
-          await _store.removeOp(op.id);
-          opsDone++;
-          await _markSynced(op);
-        } on UnsupportedError {
-          // 不认识的类型：老版本留下的，丢掉就好，别把记录标成已同步
-          debugPrint('replayPending: dropping unknown op type ${op.type}');
-          await _store.removeOp(op.id);
-          opsDropped++;
-        } on CaptureApiException catch (e) {
-          if (!e.isClientError) {
-            stopped = true;
+        switch (await CapturePipeline.inTurn(() => _replayOp(api, op))) {
+          case _Replay.done:
+            opsDone++;
+          case _Replay.dropped:
+            opsDropped++;
+          case _Replay.gone:
             break;
-          }
-          // 定论：这条不会再成功。删除撞上 404 说明早就删掉了，算成功。
-          await _store.removeOp(op.id);
-          opsDropped++;
-          if (op.type == 'delete' && e.status == 404) {
-            await _markSynced(op);
-          } else {
-            await _markSyncError(op, e.message);
-          }
-        } catch (_) {
-          stopped = true;
-          break;
+          case _Replay.stopped:
+            stopped = true;
         }
+        if (stopped) break;
       }
 
       var learned = 0;
@@ -321,8 +357,30 @@ class CaptureRuntime {
     } catch (e) {
       debugPrint('replayPending failed: $e');
       return {'ok': false, 'reason': _short(e)};
-    } finally {
-      _replaying = false;
+    }
+  }
+
+  Future<_Replay> _replayOp(HttpCaptureApi api, CaptureOp op) async {
+    // 排队的这会儿，人又点了一次：旧的已经替它先推掉了（[QueuedCaptureApi]）。
+    if (!(await _store.pendingOps()).any((o) => o.id == op.id)) return _Replay.gone;
+    try {
+      await QueuedCaptureApi.sendQueuedOp(api, op);
+      await _store.removeOp(op.id);
+      await _markSynced(op);
+      return _Replay.done;
+    } on UnsupportedError {
+      // 不认识的类型：老版本留下的，丢掉就好，别把记录标成已同步
+      debugPrint('replayPending: dropping unknown op type ${op.type}');
+      await _store.removeOp(op.id);
+      return _Replay.dropped;
+    } on CaptureApiException catch (e) {
+      if (!e.isClientError) return _Replay.stopped;
+      // 定论：这条不会再成功。删除撞上 404 说明早就删掉了，算成功。
+      await _store.removeOp(op.id);
+      op.type == 'delete' && e.status == 404 ? await _markSynced(op) : await _markSyncError(op, e.message);
+      return _Replay.dropped;
+    } catch (_) {
+      return _Replay.stopped;
     }
   }
 
@@ -383,42 +441,37 @@ class CaptureRuntime {
     if (record == null) return;
     final remaining = await _store.pendingOps();
     if (remaining.any((o) => o.transactionId == op.transactionId)) return;
-    await _store.saveCapture(record.copyWith(synced: true, clearSyncError: true));
+    final synced = record.copyWith(synced: true, clearSyncError: true);
+    await _store.saveCapture(synced);
+    final outcome = (await _ensurePipeline())?.outcomeOf(synced, acted: op.payload ?? const {});
+    if (outcome != null) await _tell(outcome, record.captureId);
   }
 
   Future<void> _markSyncError(CaptureOp op, String message) async {
     final record = await _recordOf(op);
     if (record == null) return;
     await _store.saveCapture(record.copyWith(synced: false, syncError: message));
+    await _say(record.captureId, '改动未同步', '$message · 点击打开处理', const ['edit', 'undo']);
   }
 
   /// 把「建流水时没送到」的记录重发一遍（clientId 幂等）。返回补上的条数。
+  /// 分几批：一批里没问到 AI 的一起问，再按先后一笔一笔送；送不出去就到此为止。
   Future<int> retryPending() async {
-    final client = _assembly?.client;
-    if (client == null) return 0;
-    final api = HttpCaptureApi(client);
+    final waiting = await _store.pendingUploads();
+    final pipeline = waiting.isEmpty ? null : await _ensurePipeline();
+    if (pipeline == null) return 0;
     var n = 0;
-    for (final record in await _store.pendingUploads()) {
-      try {
-        final res = await api.createTransaction(record.draft.toJson());
-        await _store.saveCapture(
-          record.copyWith(
-            transactionId: res.id,
-            synced: true,
-            clearSyncError: true,
-            decision: res.duplicate ? CaptureDecision.duplicate : null,
-          ),
-        );
-        await _store.updateLog(record.captureId, (e) => e.copyWith(transactionId: res.id));
-        n++;
-      } on CaptureApiException catch (e) {
-        if (e.isClientError) {
-          await _store.saveCapture(record.copyWith(syncError: e.message));
-        } else {
-          break; // 服务端暂时不行，下次再来
-        }
-      } catch (_) {
-        break; // 断网
+    for (var i = 0; i < waiting.length; i += askAtOnce) {
+      final batch = [for (final r in waiting.skip(i).take(askAtOnce)) r.captureId];
+      await Future.wait(batch.map(pipeline.askLate));
+      for (final captureId in batch) {
+        if (CapturePipeline.isDeciding(captureId)) continue;
+        final outcome = await pipeline.resendWaiting(captureId);
+        if (outcome == null) continue;
+        if (outcome.offline) return n; // 断网、服务端暂时不行，下次再来
+        await _tell(outcome, captureId);
+        if (outcome.first case final first?) await _tell(first, first.captureId!);
+        if (outcome.transactionId != null || outcome.decision == CaptureDecision.duplicate) n++;
       }
     }
     return n;
@@ -440,6 +493,7 @@ class CaptureRuntime {
   Future<_Assembly?> _assemble() async {
     final sessionRepo = SessionRepo(secure: _secure, httpClient: _httpClient);
     final session = await sessionRepo.restore();
+    _isSignedOut = session == null;
     if (session == null) {
       _reset();
       return null;
@@ -462,7 +516,10 @@ class CaptureRuntime {
     // 令牌被服务端打回（过期 / 吊销）：这里是独立的后台引擎，拿不到主应用的 Riverpod 容器，
     // 只把安全存储里的会话删掉 —— 下一个事件来时 restore() 读不到会话，这套装配自然拆掉，
     // 不再拿这个令牌发请求；主应用下次请求撞上 401、或下次启动 restore() 时自然回登录页。
-    client.onUnauthorized = () => unawaited(_dropSession(sessionRepo));
+    client.onUnauthorized = () {
+      _isSignedOut = true;
+      unawaited(_dropSession(session.token));
+    };
     LedgerRepo? ledger;
     try {
       final overlay = _OverlayLocalStore(_cache);
@@ -531,6 +588,7 @@ class CaptureRuntime {
     final fingerprint = [
       a.session.token.hashCode,
       a.session.me.id,
+      a.ledger.epoch,
       snapshot.seq,
       jsonEncode(a.settings.capture.toJson()),
       a.memory.fingerprint,
@@ -560,6 +618,31 @@ class CaptureRuntime {
     return a.pipeline;
   }
 
+  /// 登录过期了：拿手机里存着的主数据照样归类，记在本地，重新登录以后和断网时记的一起补传。
+  /// 一个月不登就到期，这期间付的钱不能就这么没了。自己退出登录的，主数据跟着清掉了，回 null：不记。
+  Future<CapturePipeline?> _signedOutPipeline() async {
+    final cache = _OverlayLocalStore(_cache);
+    final offline = ApiClient(baseUrl: ''); // 只读缓存，用不上
+    final ledger = LedgerRepo(api: offline, store: cache);
+    try {
+      await ledger.load();
+      if (ledger.snapshot.isEmpty) return null;
+      final settings = await SettingsRepo(api: offline, store: cache).cached() ?? const Settings();
+      return await buildPipeline(
+        store: _store,
+        api: QueuedCaptureApi(HttpCaptureApi(null), _store, now: _now),
+        ledger: ledger.snapshot,
+        settings: settings.capture,
+        memberId: '', // 谁登回来就算谁的，服务端填
+        memory: await MerchantsRepo(api: offline, store: cache).cached(),
+        now: _now,
+      );
+    } finally {
+      ledger.dispose();
+      offline.close();
+    }
+  }
+
   void _reset() {
     final old = _assembly;
     _assembly = null;
@@ -569,9 +652,11 @@ class CaptureRuntime {
   }
 
   /// 删安全存储里的会话；删不掉也不能让后台管线崩 —— 下次启动 restore() 还会再判一次。
-  Future<void> _dropSession(SessionRepo repo) async {
+  /// 这当口人已经重新登录了（存着的换成了别的令牌），就不能把新的也踢掉。
+  Future<void> _dropSession(String token) async {
     try {
-      await repo.dropSession();
+      final repo = SessionRepo(secure: _secure, httpClient: _httpClient);
+      if ((await repo.restore())?.token == token) await repo.dropSession();
     } catch (e) {
       debugPrint('capture: 删过期会话失败 $e');
     }
@@ -611,6 +696,9 @@ class CaptureRuntime {
     return s.length > 120 ? '${s.substring(0, 120)}…' : s;
   }
 }
+
+/// 离线队列里的一条推得怎么样：推成了、丢掉了、轮到时已经没了、断网先停下。
+enum _Replay { done, dropped, gone, stopped }
 
 /// 一次登录对应的一整套运行时对象。字段可变，但整个对象只在全部就位后才挂到运行时上。
 class _Assembly {

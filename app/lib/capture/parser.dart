@@ -1,4 +1,6 @@
+import 'merchant_memory.dart' show isNoticeLabel;
 import 'normalizer.dart';
+import 'sightings.dart' show kLateWindow;
 import 'source_profiles.dart';
 
 /// 交易方向。transfer = 自己的钱换个地方放，或者转给了谁、说不准：通知只看得见一边，一律等人确认。
@@ -13,6 +15,13 @@ class RawNotification {
     this.bigText = '',
     required this.postedAt,
     this.transactionSource = 'notification',
+    this.key = '',
+    this.isSummary = false,
+    this.isFresh = false,
+    this.isOld = false,
+    this.isOwnTime = false,
+    this.ticker = '',
+    this.more = const <String>[],
   });
 
   final String packageName;
@@ -25,21 +34,78 @@ class RawNotification {
   /// 粘贴导入一次进来好几段、没写日期的都落在同一刻，得换成不查重的 `import`。
   final String transactionSource;
 
-  /// MethodChannel 传来的 map（`{package,title,text,bigText,postedAt}`）。
+  /// 系统给这条通知的编号：同一条刷新了还是它。粘贴、分享进来的没有。
+  final String key;
+
+  /// 几条折叠成的那一条。微信常常只在这里写金额。
+  final bool isSummary;
+
+  /// 同一个编号上一回弹的已经收走了，这是新弹的。
+  final bool isFresh;
+
+  /// 短信 App 又弹出来的老短信：一天以前的，或者开始自动记账以前就在的。记没记都是那时候的事，不管它。
+  final bool isOld;
+
+  /// [postedAt] 是短信自己写的时间，不是弹出来的时间：再弹几遍也不变。
+  final bool isOwnTime;
+
+  /// 状态栏上滚过的那句。短信靠它认出新来的是哪一条，别的应用不用单看，[more] 里有。
+  final String ticker;
+
+  /// 通知上别处的字：展开以后的几行、横幅上滚过的那句。正文没写多少钱时才看。
+  final List<String> more;
+
+  /// MethodChannel 传来的 map（`{id,package,title,text,bigText,ticker,postedAt,when,since,summary,fresh,more}`）。
+  ///
+  /// `postedAt` 是什么时候弹出来的，`when` 是通知自己写的时间，`since` 是从哪一刻开始自动记账的。
+  /// 没读的短信会被重新弹出来（手机重启、升级，读掉了别的短信，又来了一条新的），弹出来的时间是新的，短信自己的没变：
+  /// 短信认它自己的，才知道是看过的那条。别的应用不一定写对，不看。
   factory RawNotification.fromMap(Map<dynamic, dynamic> map) {
-    final posted = map['postedAt'];
+    final package = (map['package'] ?? map['packageName'] ?? '') as String;
+    final raw = map['postedAt'];
+    final posted = raw is int
+        ? DateTime.fromMillisecondsSinceEpoch(raw)
+        : raw is String
+            ? DateTime.parse(raw)
+            : DateTime.now();
+    final written = map['when'];
+    final own = kSmsPackages.contains(package) && written is int && written > 0 && written <= posted.millisecondsSinceEpoch
+        ? DateTime.fromMillisecondsSinceEpoch(written)
+        : null;
+    final since = map['since'];
+    final isBefore = own != null && since is int && own.millisecondsSinceEpoch < since - _clockSlack.inMilliseconds;
     return RawNotification(
-      packageName: (map['package'] ?? map['packageName'] ?? '') as String,
+      packageName: package,
       title: (map['title'] ?? '') as String,
       text: (map['text'] ?? '') as String,
       bigText: (map['bigText'] ?? '') as String,
-      postedAt: posted is int
-          ? DateTime.fromMillisecondsSinceEpoch(posted)
-          : posted is String
-              ? DateTime.parse(posted)
-              : DateTime.now(),
+      postedAt: own ?? posted,
+      transactionSource: (map['source'] ?? 'notification') as String,
+      key: '${map['id'] ?? ''}',
+      isSummary: map['summary'] == true,
+      isFresh: map['fresh'] == true,
+      isOld: isBefore || (own != null && posted.difference(own) > kLateWindow),
+      isOwnTime: own != null,
+      ticker: (map['ticker'] ?? '') as String,
+      more: [for (final line in (map['more'] as List?) ?? const <Object>[]) '$line'],
     );
   }
+
+  /// 存下来以后照样能 [fromMap] 回来再看一遍。[key]、[isFresh] 这些只管查重，存的时候已经查过了。
+  Map<String, dynamic> toMap() => <String, dynamic>{
+        'package': packageName,
+        'title': title,
+        'text': text,
+        'bigText': bigText,
+        'postedAt': postedAt.millisecondsSinceEpoch,
+        'source': transactionSource,
+        'summary': isSummary,
+        'ticker': ticker,
+        'more': more,
+      };
+
+  /// 短信上写的时间可能是短信中心的，和手机差一点：刚开始记就付的那笔，不能当成以前的丢了。
+  static const Duration _clockSlack = Duration(minutes: 2);
 
   /// 正文：bigText 更完整时优先，且不重复拼接。
   String get body {
@@ -73,6 +139,7 @@ class ParsedPayment {
     this.fromBank = false,
   });
 
+  /// 是一笔付款、但通知里没说多少，就是 null（[needsAmount]）。
   final int? amountCents;
   final PayDirection direction;
 
@@ -89,6 +156,9 @@ class ParsedPayment {
     PayDirection.transfer when moneyIn => 'income',
     _ => 'expense',
   };
+
+  /// 付是付了，没写多少：先记下来，等人补上，或者等银行那条来说。
+  bool get needsAmount => isPayment && amountCents == null;
 
   /// alipay|wechat|unionpay|bank_sms|unknown
   final String channel;
@@ -132,9 +202,33 @@ class NotificationParser {
   const NotificationParser();
 
   ParsedPayment parse(RawNotification n) {
+    if (kSmsPackages.contains(n.packageName)) return _parseSms(n);
+    final said = _parse(n, n.body);
+    if (n.more.isEmpty || !(said.needsAmount || n.body.isEmpty)) return said;
+    // 正文说付了、没说多少，或者是空的：别处写着的也算，得说的是同一个数 —— 折叠的那条里会带着前几笔。
+    final told = [for (final line in n.more) _parse(n, line)].where((p) => p.isPayment && p.amountCents != null).toList();
+    final isOne = {for (final p in told) (p.amountCents, p.direction)}.length == 1;
+    return isOne ? told.firstWhere((p) => p.merchant.isNotEmpty, orElse: () => told.first) : said;
+  }
+
+  /// 一条短信通知里常常不止一条短信：同一个号码没读的几条，短信 App 全写进展开的那段，老的在前。
+  /// 要的只是新来的那条，不然刚付的 35 会记成没读的那条 66。正文多半就是它；正文写的是「2 条新信息」「95588、95555」的，
+  /// 看状态栏上滚过的那句；再没有，看展开那段的最后一行。
+  ParsedPayment _parseSms(RawNotification n) {
+    final text = n.text.trim();
+    final big = n.bigText.trim();
+    final said = _parse(n, text);
+    if (said.isPayment) return said;
+    final isNewest = text.isNotEmpty && big.contains(text);
+    return [n.ticker, if (!isNewest) big.split('\n').last]
+        .map((s) => _parse(n, s))
+        .firstWhere((p) => p.isPayment, orElse: () => said);
+  }
+
+  ParsedPayment _parse(RawNotification n, String rawBody) {
     final profile = SourceProfile.forPackage(n.packageName);
     final title = TextNormalizer.normalize(n.title);
-    final body = TextNormalizer.normalize(n.body);
+    final body = TextNormalizer.normalize(rawBody);
     // 分别归一化再拼，位置才和标题长度对得上（方向判断要跳过标题）。
     final combined =
         <String>[title, body].where((s) => s.isNotEmpty).join(' ');
@@ -181,7 +275,21 @@ class NotificationParser {
         !(amount != null && _paymentVerbRe.hasMatch(text))) {
       return noise();
     }
-    if (amount == null) return noise();
+    if (amount == null) {
+      if (!_paidUntold(title, body, profile)) return noise();
+      return ParsedPayment(
+        amountCents: null,
+        direction: PayDirection.expense,
+        merchant: _merchant(combined, title, profile),
+        channel: profile.channel,
+        cardTail: _cardTail(combined, moneyIn: false),
+        occurredAt: n.postedAt,
+        parseConfidence: 0.5,
+        isPayment: true,
+        sourceApp: n.packageName,
+        normalizedText: combined,
+      );
+    }
     // 通用兜底来源噪声多，必须带货币符号才认。
     if (profile.id == 'generic' && !amount.isStrong) return noise();
 
@@ -284,6 +392,25 @@ class NotificationParser {
     r'消费|支付|付款|收款|到账|支出|收入|转账|退款|交易|还款|取款|提现|缴费|扣款|扣费|代扣|收益|入账',
   );
 
+  /// 钱包只说付了、没说多少：「微信支付凭证」「支付成功」。微信把几条折成一条、或者关了「通知显示消息详情」就是这样。
+  static final RegExp _saysPaidRe = RegExp(
+    r'(?:支付|付款|扣款|扣费|缴费)成功(?![后率页时即才就可再领])|已(?:支付|付款|扣款|扣费)(?!后)|成功(?:支付|付款)(?!后)'
+    r'|支付凭证|一笔(?:新的?)?(?:支出|消费|付款)',
+  );
+  static final RegExp _speakerRe = RegExp(r'^(?:\[\d+条\])?\s*([^:]{1,20}):');
+
+  /// 短的才是通知。得是应用自己说的：标题是个人名、群名，或者写着「张三: …」，就是聊天。退款、还款没写金额的不记。
+  static bool _paidUntold(String title, String body, SourceProfile profile) {
+    if (!profile.isWallet || body.runes.length > 60) return false;
+    bool byApp(String who) => isNoticeLabel(_withoutAppName(who, profile));
+    final speaker = _speakerRe.firstMatch(body)?[1] ?? '';
+    return byApp(title) &&
+        (byApp(speaker) || _saysPaidRe.hasMatch(speaker)) &&
+        _saysPaidRe.hasMatch(body) &&
+        !_refundRe.hasMatch(body) &&
+        !_ownMoveRe.hasMatch(body);
+  }
+
   // ---------------------------------------------------------------- 金额
 
   /// spec §6 的金额正则：可选货币前缀 + 可选负号 + 千分位 + 两位小数 + 可选「元」。
@@ -295,7 +422,7 @@ class NotificationParser {
 
   /// 紧挨在数字前面时说明这不是交易金额。
   static const List<String> _excludeBefore = <String>[
-    '余额', '可用', '额度', '积分', '验证码', '尾号', '卡号', '单号', '订单',
+    '余额', '结余', '结存', '可用', '额度', '积分', '验证码', '尾号', '卡号', '单号', '订单',
     '编号', '优惠', '立减', '满减', '剩余', '折扣', '返现', '共计笔', '第',
     '领取', '赠送', '奖励', '券', '满', '减', '省', '抵扣', '最高', '价值',
     '限额', '原价', '低至', '每期',
@@ -315,8 +442,8 @@ class NotificationParser {
   /// 农业银行：「完成支付宝交易人民币-35.00」是出，没带负号的是进。
   static final RegExp _abcRe = RegExp(r'完成[^,;。!¥]{0,16}交易人民币\s*$');
 
-  /// 紧跟在数字后面时说明这是日期/时间/比例。
-  static const String _excludeAfter = '月日号时分秒年%折期次件位岁笔';
+  /// 紧跟在数字后面时说明这是日期、时间、比例，或者在数东西：「[2条]微信支付凭证」「2张电影票」。
+  static const String _excludeAfter = '月日号时分秒年天%折期次件位岁笔条张份杯人';
 
   /// 紧跟在「金额 + 元」后面时说明这是张券/个红包，不是交易金额。
   static const String _excludeAfterUnit = '券包卡礼红';
@@ -576,7 +703,7 @@ class NotificationParser {
     RegExp(r'收款人[:：]?\s*([^，,。；;\s]+)'),
     RegExp(r'向\s*(?![您你]|尾号|账户)(.+?)\s*(?:付款|转账|支付)'),
     RegExp(r'(?:付款|支付|转账)[^给]{0,12}给\s*([^，,。；;\s]+)'),
-    RegExp(r'在\s*(.+?)\s*(?:快捷支付|网上支付|消费|付款|支付)'),
+    RegExp(r'在\s*(.+?)\s*(?:成功|已)?(?:快捷支付|网上支付|消费|付款|支付)'),
     RegExp(r'来自\s*([^，,。；;\s]+)'),
   ];
 
@@ -594,12 +721,13 @@ class NotificationParser {
       if (cleaned.isNotEmpty) return cleaned;
     }
     if (!profile.titleFallbackMerchant) return '';
-    var fallback = title;
-    for (final name in profile.appTitleNames) {
-      fallback = fallback.replaceAll(name, '');
-    }
-    return _cleanMerchant(fallback);
+    // 「交易提醒」「支付凭证」说的是这是一条什么通知，不是哪家店：当成店名，改过一次类别，以后每一笔都会跟着归过去。
+    final fallback = _withoutAppName(title, profile);
+    return isNoticeLabel(fallback) ? '' : _cleanMerchant(fallback);
   }
+
+  static String _withoutAppName(String s, SourceProfile profile) =>
+      profile.appTitleNames.fold(s, (rest, name) => rest.replaceAll(name, ''));
 
   /// 「(特约)美团」：开头括号里的是标注。
   static final RegExp _merchantTagRe = RegExp(r'^\([^)]*\)');

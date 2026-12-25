@@ -133,11 +133,8 @@ class ImportPreview {
   final int skipped;
   final List<ImportRow> rows;
 
-  /// 与服务端预览猜分类时用的 `ch:` 特征一致：模板没有渠道。
-  String get channel => source == 'alipay' || source == 'wechat' ? source : '';
-
   /// 「支付宝账单」「微信账单」，模板没有：记在导入的流水上，看得出从哪来的。
-  String? get bill => channel.isEmpty ? null : sourceLabel;
+  String? get bill => source == 'alipay' || source == 'wechat' ? sourceLabel : null;
 
   factory ImportPreview.fromJson(Map<String, dynamic> json) {
     final rows = jsonList(json['rows'], ImportRow.fromJson);
@@ -199,7 +196,7 @@ class ImportItem {
 
   /// 文本与特征照服务端预览猜分类时的算法拼（商户优先，没有才用备注），
   /// 下次导入同一家店才猜得中。长度按 JS 的 UTF-16 计，超了服务端整批 400。
-  LearnSample learnSample({required String channel, required String memberId}) {
+  LearnSample learnSample({required String memberId}) {
     final when = row.wallTime ?? DateTime(2000);
     final merchant = _clip(row.merchant, 100);
     return LearnSample(
@@ -210,7 +207,6 @@ class ImportItem {
       features: CaptureFeatures(
         merchant: merchant,
         direction: row.type,
-        channel: channel,
         amountCents: row.amountCents,
         hour: when.hour,
         weekday: when.weekday,
@@ -330,7 +326,6 @@ class ImportRepo {
   Future<ImportResult> submit(
     List<ImportItem> items, {
     Map<String, String> accountFixes = const {},
-    required String channel,
     required String memberId,
     String? bill,
     void Function(int done, int total)? onProgress,
@@ -415,7 +410,7 @@ class ImportRepo {
     final samples = [
       for (final item in landed)
         if (item.teaches)
-          item.learnSample(channel: channel, memberId: memberId).toJson(),
+          item.learnSample(memberId: memberId).toJson(),
     ];
     try {
       for (var i = 0; i < samples.length; i += learnChunk) {

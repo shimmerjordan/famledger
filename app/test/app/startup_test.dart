@@ -20,6 +20,7 @@ import 'package:famledger/platform/share_import.dart';
 import 'package:famledger/ui/assets/asset_providers.dart';
 import 'package:famledger/ui/home/home_page.dart';
 import 'package:famledger/ui/perks/perk_alert_tile.dart';
+import 'package:famledger/ui/transactions/transactions_page.dart';
 import 'package:famledger/ui/transactions/tx_detail_page.dart';
 import 'package:famledger/ui/widgets/widgets.dart';
 import 'package:flutter/material.dart';
@@ -52,13 +53,23 @@ class FakeShareImport extends ShareImportService {
 
 /// 能自动记账的手机：通知使用权开没开由测试拨。
 class _Android extends UnsupportedCapturePlatform {
-  bool on = true;
+  ListenerState state = ListenerState.on;
 
   @override
   bool get isSupported => true;
 
   @override
-  Future<bool> isListenerEnabled() async => on;
+  Future<ListenerState> listenerState() async => state;
+
+  /// 叫后台去补传时，它干些什么。
+  Future<void> Function()? onSend;
+  int sends = 0;
+
+  @override
+  Future<void> sendWaiting() async {
+    sends++;
+    await onSend?.call();
+  }
 }
 
 CaptureRecord record(String captureId, {String? transactionId}) => CaptureRecord(
@@ -77,7 +88,6 @@ CaptureRecord record(String captureId, {String? transactionId}) => CaptureRecord
     sourceApp: 'ios.share',
     captureId: captureId,
   ),
-  dedupeHash: 'hash-$captureId',
   learnText: '美团',
   features: const CaptureFeatures(hour: 12, weekday: 5),
   createdAt: DateTime(2026, 9, 12, 12, 30),
@@ -172,6 +182,7 @@ boot({
   List<String>? log,
   http.Client? client,
   CapturePlatform platform = const UnsupportedCapturePlatform(),
+  void Function(Ref ref)? onPlatform,
 }) {
   final secure = MemorySecureStore();
   secure.data[SessionRepo.baseUrlKey] = 'https://x.dev';
@@ -196,6 +207,7 @@ boot({
       ),
       capturePlatformProvider.overrideWith((ref) {
         platformReads++;
+        onPlatform?.call(ref);
         return platform;
       }),
       shareImportProvider.overrideWithValue(share),
@@ -380,6 +392,34 @@ void main() {
     expect(log.where((c) => c.startsWith('POST')), isEmpty);
   });
 
+  testWidgets('自动记账攒着的：打开 app、回到前台都叫后台去补传，传完了流水跟着重取；没有攒着的不叫', (tester) async {
+    final store = MemoryCaptureStore();
+    await store.saveCapture(record('cap1')); // 断网时、登录过期那阵子记的
+    final family = _Family();
+    final platform = _Android();
+    platform.onSend = () async {
+      for (final r in await store.pendingUploads()) {
+        await store.saveCapture(r.copyWith(transactionId: 't-${r.captureId}', synced: true));
+        family.add('t-${r.captureId}', '补传的${r.captureId}');
+      }
+    };
+    final ctx = boot(loggedIn: true, store: store, platform: platform, client: family.client);
+    addTearDown(ctx.share.feed.close);
+    await pumpApp(tester, ctx.container);
+    expect(platform.sends, 1);
+    expect(find.text('补传的cap1'), findsOneWidget, reason: '补上了就看得到，不用下拉');
+
+    await comeBack(tester);
+    expect(platform.sends, 1, reason: '没有攒着的，不把后台叫起来');
+
+    await store.saveCapture(record('cap2'));
+    await comeBack(tester);
+    expect(platform.sends, 2);
+    expect(find.text('补传的cap2'), findsOneWidget);
+    // 会员提醒的防抖（2 秒）走完，别留着计时器。
+    await tester.pump(const Duration(seconds: 2));
+  });
+
   testWidgets('回到前台：家里别人刚记的自己进来，不用下拉；断着网回来不报错、手上的还在，网通了再回来就跟上', (tester) async {
     final family = _Family()..add('t2', '盒马');
     final ctx = boot(loggedIn: true, client: family.client);
@@ -465,15 +505,56 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
   });
 
-  testWidgets('回到前台再查一次通知使用权：系统更新后被关掉了，首页当场说', (tester) async {
+  testWidgets('回到前台再查一次通知使用权：系统更新后被收走了，首页当场说', (tester) async {
     final platform = _Android();
     final ctx = boot(loggedIn: true, platform: platform);
     addTearDown(ctx.share.feed.close);
     await pumpApp(tester, ctx.container);
-    expect(find.text('自动记账还没开'), findsNothing);
+    expect(find.text('自动记账停了'), findsNothing);
 
-    platform.on = false;
+    platform.state = ListenerState.stopped;
     await comeBack(tester);
-    expect(find.text('自动记账还没开'), findsOneWidget);
+    expect(find.text('自动记账停了'), findsOneWidget);
+  });
+
+  /// 系统把哪个地址交给刚启动的应用（安卓：`MainActivity.getInitialRoute`；网页：地址栏）。
+  void launchedAt(WidgetTester tester, String route) {
+    tester.platformDispatcher.defaultRouteNameTestValue = route;
+    addTearDown(tester.platformDispatcher.clearDefaultRouteNameTestValue);
+  }
+
+  testWidgets('点结果通知冷启动、直达那一笔：平台接线照样活着，再点别的通知就换过去，返回能回到账单', (tester) async {
+    final store = MemoryCaptureStore();
+    await store.saveCapture(record('cap2', transactionId: 't2'));
+    late final Ref platformRef;
+    final family = _Family();
+    final ctx = boot(loggedIn: true, store: store, client: family.client, onPlatform: (ref) => platformRef = ref);
+    addTearDown(ctx.share.feed.close);
+    launchedAt(tester, '/transactions/t1');
+    await pumpApp(tester, ctx.container);
+    String shown() => (tester.widget(find.byType(TxDetailPage)) as TxDetailPage).id;
+
+    expect(shown(), 't1');
+    expect(ctx.platformReads(), 1, reason: '没人接的话，原生要等下一条通知才知道，页面总慢一步');
+    expect(ctx.share.started, 1);
+
+    expect(await openCaptureRoute(platformRef, 'cap2'), isTrue);
+    await tester.pumpAndSettle();
+    expect(shown(), 't2');
+
+    family.log.clear();
+    await comeBack(tester);
+    expect(family.log, contains('GET /api/v1/changes'), reason: '停在详情页上，回到前台照样跟上');
+
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(shown(), 't1');
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(find.byType(TxDetailPage), findsNothing);
+    expect(find.byType(TransactionsPage), findsOneWidget);
+    expect(find.byType(NavigationBar), findsOneWidget);
+    // 会员提醒的防抖（2 秒）走完，别留着计时器。
+    await tester.pump(const Duration(seconds: 2));
   });
 }

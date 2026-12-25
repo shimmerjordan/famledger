@@ -131,6 +131,9 @@ class Transaction {
   bool get isPending => status == 'pending';
   bool get isDuplicate => status == 'duplicate';
 
+  /// 自动记下的，通知里只说付了、没说多少：等人补上才算数。
+  bool get needsAmount => amountCents == 0 && status != 'confirmed';
+
   /// 支出为负、收入为正；转账不带方向（由两侧账户/基金自己决定）。
   int get signedAmountCents => isExpense ? -amountCents : amountCents;
 

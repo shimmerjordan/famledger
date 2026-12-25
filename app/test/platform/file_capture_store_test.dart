@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:famledger/capture/capture_types.dart';
 import 'package:famledger/capture/classifier.dart';
 import 'package:famledger/capture/pipeline.dart';
+import 'package:famledger/capture/sightings.dart';
 import 'package:famledger/platform/file_capture_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -30,7 +31,6 @@ CaptureRecord record(
     sourceApp: 'com.eg.android.AlipayGphone',
     captureId: id,
   ),
-  dedupeHash: 'hash-$id',
   learnText: '美团',
   features: const CaptureFeatures(hour: 12, weekday: 5),
   createdAt: createdAt ?? DateTime(2026, 9, 12, 12, 30),
@@ -48,6 +48,9 @@ CaptureLogEntry entry(String title, {String decision = 'recorded', String? captu
   captureId: captureId,
 );
 
+Sighting sighting(String id) =>
+    Sighting.of(captureId: id, app: 'com.tencent.mm', at: DateTime(2026, 9, 12, 12, 30), said: '第 $id 条', key: id, amountCents: 1600);
+
 void main() {
   late Directory dir;
   late FileCaptureStore store;
@@ -59,19 +62,17 @@ void main() {
 
   tearDown(() => dir.deleteSync(recursive: true));
 
-  group('去重哈希', () {
-    test('没见过是 null，标记后能读回同一时刻', () async {
-      expect(await store.lastSeen('h1'), isNull);
-      final at = DateTime(2026, 9, 12, 12, 30, 15);
-      await store.markSeen('h1', at);
-      expect(await store.lastSeen('h1'), at);
+  group('看过的通知', () {
+    test('改了什么就存什么，换个实例也读得到；把结果带回来', () async {
+      expect(await store.withSightings((seen) => (seen..add(sighting('a'))).length), 1);
+      await store.withSightings((seen) => seen[0] = seen[0].copyWith(isPaired: true));
+      final again = await FileCaptureStore(dir).withSightings((seen) => seen.toList());
+      expect(again.single.toJson(), sighting('a').copyWith(isPaired: true).toJson());
     });
 
-    test('超过一天的哈希在下一次写入时被清掉', () async {
-      await store.markSeen('old', DateTime.now().subtract(const Duration(days: 2)));
-      await store.markSeen('fresh', DateTime.now());
-      expect(await store.lastSeen('old'), isNull);
-      expect(await store.lastSeen('fresh'), isNotNull);
+    test('老版本存的是另一种样子（哈希 → 时间）：当没有，不出错', () async {
+      File('${dir.path}/seen.json').writeAsStringSync('{"f90c4a3b05f3b432":1789000000000}');
+      expect(await store.withSightings((seen) => seen.length), 0);
     });
   });
 
@@ -257,11 +258,9 @@ void main() {
   test('并发读改写不丢数据', () async {
     await Future.wait([
       for (var i = 0; i < 20; i++) store.appendLog(entry('并发 $i')),
-      for (var i = 0; i < 20; i++) store.markSeen('h$i', DateTime.now()),
+      for (var i = 0; i < 20; i++) store.withSightings((seen) => seen.add(sighting('$i'))),
     ]);
     expect((await store.recent()).length, 20);
-    for (var i = 0; i < 20; i++) {
-      expect(await store.lastSeen('h$i'), isNotNull, reason: 'h$i');
-    }
+    expect((await store.withSightings((seen) => seen.map((s) => s.captureId).toList())), [for (var i = 0; i < 20; i++) '$i']);
   });
 }

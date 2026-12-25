@@ -53,6 +53,21 @@ void main() {
       expect(_interpret('改成 88 元').amountCents, 8800); // 被拆开的「元」会被吃掉
     });
 
+    test('开着中文输入法敲出来的句号也是小数点', () {
+      expect(_interpret('64。5').amountCents, 6450);
+      final p = _interpret('宠物 12。34元');
+      expect((p.fundId, p.amountCents, p.note), ('fund-pet', 1234, null));
+      expect(_interpret('买了3。下次还来').note, '买了3。下次还来');
+    });
+
+    test('收支和数目连着写：两样都认', () {
+      for (final (text, type, cents) in [('花了35', 'expense', 3500), ('收入200元', 'income', 20000), ('付款¥12.5', 'expense', 1250)]) {
+        final p = _interpret(text);
+        expect((p.type, p.amountCents, p.note), (type, cents, null), reason: text);
+      }
+      expect(_interpret('花了2个小时').amountCents, isNull);
+    });
+
     test('没有独立数字段时不当金额（改完是直接确认落库的）', () {
       for (final text in <String>[
         '给猫买2袋粮',

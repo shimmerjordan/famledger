@@ -244,16 +244,20 @@ class _ResultHeader extends StatelessWidget {
   }
 }
 
-/// 管线给的正文是写给系统通知的，末尾的「点击修改 / 点击打开处理」说的是点那条通知。
+/// 管线给的正文是写给系统通知的，末尾的「点击修改 / 点击选类别 / 点击补上金额，或直接回个数」说的是点那条通知。
 /// 这一页上换成这里真能做的事：送到了的点这一行打开那笔流水；服务端拒收的只能手动补。
 String pastedEntryBody(CaptureOutcome outcome, {required bool canOpen}) {
-  const notificationActions = {'点击修改', '点击打开处理'};
-  final parts = outcome.body
-      .split(' · ')
-      .where((p) => p.isNotEmpty && !notificationActions.contains(p))
-      .toList();
+  final parts = <String>[];
+  var action = '修改';
+  for (final part in outcome.body.split(' · ')) {
+    if (part.startsWith('点击')) {
+      action = part.substring(2).split('，').first;
+    } else if (part.isNotEmpty) {
+      parts.add(part);
+    }
+  }
   if (canOpen) {
-    parts.add('点这一行修改');
+    parts.add('点这一行$action');
   } else if (outcome.decision == CaptureDecision.pending &&
       outcome.captureId != null &&
       !outcome.offline) {

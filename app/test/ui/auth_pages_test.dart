@@ -152,6 +152,16 @@ void main() {
       expect(find.byType(AutofillGroup), findsNothing);
     });
 
+    testWidgets('地址多打了东西：说人话，不去连', (tester) async {
+      final server = _Server();
+      await _pump(tester, server);
+      await tester.enterText(find.byType(TextField), '192.168.1.5:80a');
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      expect(find.text('这个地址不对，看看是不是多打、漏打了什么。'), findsOneWidget);
+      expect(server.requests, isEmpty);
+    });
+
     testWidgets('框底下只有一句：空着说能省什么，补全过的说会连到哪儿，写全了就不说', (tester) async {
       await _pump(tester, _Server());
       expect(find.text('不用写 http:// 和端口，会自动补上'), findsOneWidget);

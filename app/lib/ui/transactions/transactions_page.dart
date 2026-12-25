@@ -477,7 +477,11 @@ class _TransactionsPageState extends ConsumerState<TransactionsPage> {
                 summary: filterSummary,
                 // 一条都没有时，下面的空状态已经给了「清除筛选」。
                 onClear: loaded != null && loaded.items.isEmpty ? null : _clearFacets,
-                canConfirmAll: filter.status == 'pending' && (loaded?.items.isNotEmpty ?? false),
+                // 全是拿不准的就不给：点了也确认不了一笔。
+                canConfirmAll:
+                    filter.status == 'pending' &&
+                    loaded != null &&
+                    (loaded.hasMore || !loaded.items.every(TransactionsRepo.needsLook)),
                 onConfirmAll: _busy ? null : _confirmAll,
                 padding: wide
                     ? const EdgeInsets.fromLTRB(LedgerLayout.widePagePadding, 4, 12, 0)

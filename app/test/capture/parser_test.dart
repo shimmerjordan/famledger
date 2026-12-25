@@ -138,15 +138,16 @@ void main() {
     });
 
     test('余额/尾号/验证码附近的数字不被当作金额', () {
-      final parsed = parser.parse(RawNotification(
-        packageName: 'com.miui.mms',
-        title: '招商银行',
-        text: '【招商银行】您尾号1234的账户余额为10,000.00元。',
-        bigText: '',
-        postedAt: DateTime(2026, 9, 12, 9, 30),
-      ));
-      expect(parsed.amountCents, isNull);
-      expect(parsed.isPayment, isFalse);
+      for (final text in ['您尾号1234的账户余额为10,000.00元。', '您尾号1234的账户12月24日消费成功，结余10,000.00元。']) {
+        final parsed = parser.parse(RawNotification(
+          packageName: 'com.miui.mms',
+          title: '招商银行',
+          text: '【招商银行】$text',
+          bigText: '',
+          postedAt: DateTime(2026, 9, 12, 9, 30),
+        ));
+        expect((parsed.amountCents, parsed.isPayment), (null, false), reason: text);
+      }
     });
 
     test('无金额的微信聊天消息判为噪声', () {
@@ -269,7 +270,6 @@ void main() {
       expect(SourceProfile.displayNameOfSource(kIosShareSource), '分享导入');
       expect(SourceProfile.displayNameOfSource(kIosShortcutSource), '快捷指令');
       expect(SourceProfile.displayNameOfSource(kIosClipboardSource), '剪贴板');
-      expect(SourceProfile.displayNameOfChannel('share'), '分享导入');
     });
 
     test('iOS 导入来源不是通知包名，不进默认允许列表', () {

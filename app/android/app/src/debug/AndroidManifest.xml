@@ -15,6 +15,7 @@
                 <action android:name="com.famledger.app.E2E_LOGIN"/>
                 <action android:name="com.famledger.app.E2E_ACTION"/>
                 <action android:name="com.famledger.app.E2E_NOTIFY"/>
+                <action android:name="com.famledger.app.E2E_UNBIND"/>
             </intent-filter>
         </receiver>
     </application>

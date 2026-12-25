@@ -26,7 +26,6 @@ void main() {
       }
       expect(stats.sampleCountOf(AccuracySource.nb), 19);
       expect(stats.hitRateOf(AccuracySource.nb), isNull);
-      expect(stats.nbIsTrusted, isFalse);
     });
 
     test('样本够了就能算命中率', () {
@@ -39,19 +38,6 @@ void main() {
       }
       expect(stats.sampleCountOf(AccuracySource.nb), 20);
       expect(stats.hitRateOf(AccuracySource.nb), closeTo(0.85, 1e-9));
-      expect(stats.nbIsTrusted, isTrue);
-    });
-
-    test('命中率低于 trustedThreshold 就不可信', () {
-      final stats = AccuracyStats.empty();
-      for (var i = 0; i < 15; i++) {
-        stats.record(AccuracySource.nb, hit: true);
-      }
-      for (var i = 0; i < 10; i++) {
-        stats.record(AccuracySource.nb, hit: false);
-      }
-      expect(stats.hitRateOf(AccuracySource.nb), closeTo(0.6, 1e-9));
-      expect(stats.nbIsTrusted, isFalse);
     });
 
     test('滚动窗口：超过 windowSize 就把最早的挤出去', () {

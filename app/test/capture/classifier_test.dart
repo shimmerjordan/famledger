@@ -6,15 +6,15 @@ import 'package:famledger/capture/parser.dart';
 import 'package:famledger/capture/seed_dataset.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-const _incomeNames = {'工资', '奖金', '理财', '退款', '转账收入'};
 List<ClassifierCandidate> _categories() => kSeedCategoryNames
-    .map((n) => ClassifierCandidate(id: 'cat-$n', name: n, kind: _incomeNames.contains(n) ? 'income' : 'expense'))
+    .map((n) => ClassifierCandidate(id: 'cat-$n', name: n, kind: kIncomeSeedCategories.contains(n) ? 'income' : 'expense'))
     .toList();
 
 final _funds = <ClassifierCandidate>[
   const ClassifierCandidate(id: 'fund-public', name: '家庭公共基金'),
   const ClassifierCandidate(
       id: 'fund-pet', name: '宠物基金', aliases: <String>['宠物', '猫主子']),
+  const ClassifierCandidate(id: 'fund-travel', name: '旅行基金'),
 ];
 
 ParsedPayment _payment({
@@ -342,6 +342,25 @@ void main() {
       expect(r.fundId, 'fund-pet');
     });
 
+    test('模型学过、可现在已经没了的类别和板块（删了、归档了、换过库）：不再往上面归', () {
+      final categoryModel = NaiveBayes.empty();
+      final fundModel = NaiveBayes.empty();
+      for (var i = 0; i < 8; i++) {
+        categoryModel
+          ..learn(NaiveBayes.tokenize('老王面馆'), 'cat-gone')
+          ..learn(NaiveBayes.tokenize('宠物医院'), 'cat-宠物');
+        fundModel
+          ..learn(NaiveBayes.tokenize('老王面馆'), 'fund-gone')
+          ..learn(NaiveBayes.tokenize('宠物医院'), 'fund-pet');
+      }
+      final c = _classifier(categoryModel: categoryModel, fundModel: fundModel);
+      final gone = c.classify(ClassifyInput(payment: _payment(merchant: '老王面馆'), rawText: '老王面馆'));
+      expect((gone.categoryId, gone.fundId), (null, 'fund-public'));
+      expect(gone.confidence, lessThan(0.1), reason: '没归上类，不能自称有把握');
+      final here = c.classify(ClassifyInput(payment: _payment(merchant: '宠物医院'), rawText: '宠物医院'));
+      expect((here.categoryId, here.fundId), ('cat-宠物', 'fund-pet'));
+    });
+
     test('learn 之后分类结果随之改变', () {
       final model = NaiveBayes.empty();
       trainSeedCategoryModel(model, _categories());
@@ -374,21 +393,81 @@ void main() {
     expect(read('滴滴出行').categoryId, 'cat-交通');
   });
 
+  group('没写是哪家店：看花在了什么上，不看怎么付的', () {
+    late final model = NaiveBayes.empty();
+    setUpAll(() => trainSeedCategoryModel(model, _categories()));
+
+    for (final (said, direction, words, category) in [
+      ('支付宝 你有一笔12.50元的支出', PayDirection.expense, '', null),
+      ('微信支付 已支付¥16.00', PayDirection.expense, '', null),
+      ('【交通银行】您尾号1234的卡于12月25日10:01支付35.00元', PayDirection.expense, '', null),
+      ('支付宝 话费充值成功 50.00元', PayDirection.expense, '话费充值', 'cat-通讯'),
+      ('ETC通行费扣款成功 32.00元', PayDirection.expense, 'etc通行费', 'cat-交通'),
+      ('【招商银行】您账户1234入账工资人民币8000.00', PayDirection.income, '工资', 'cat-工资'),
+      ('支付宝 退款 35.00元 已到账', PayDirection.income, '退款', 'cat-退款'),
+      ('花了35.00元，有其它疑问请联系客服，工资卡也能付', PayDirection.expense, '', null),
+    ]) {
+      test(said, () {
+        final input = ClassifyInput(payment: _payment(merchant: '', direction: direction), rawText: said);
+        expect(Classifier.modelText(input), words);
+        final r = _classifier(categoryModel: model).classify(input);
+        expect(r.categoryId, category);
+        if (category == null) expect((r.confidence, r.fundId), (0.0, 'fund-public'));
+      });
+    }
+
+    test('店名认错成「交易提醒」的（老记录），也当没写', () {
+      final input = ClassifyInput(payment: _payment(merchant: '交易提醒'), rawText: '交易提醒 你有一笔12.50元的支出');
+      expect(Classifier.modelText(input), '');
+    });
+
+    test('改过一次没写店名的，不会带着以后走支付宝的每一笔都跟过去', () {
+      final c = _classifier(categoryModel: NaiveBayes.fromJson(model.toJson()));
+      final vague = ClassifyInput(payment: _payment(merchant: ''), rawText: '支付宝 你有一笔12.50元的支出');
+      final docs = c.categoryModel.totalDocs;
+      for (var i = 0; i < 5; i++) {
+        c.learn(vague, categoryId: 'cat-宠物', fundId: 'fund-pet');
+      }
+      expect(c.categoryModel.totalDocs, docs);
+      expect((c.classify(vague).categoryId, c.classify(vague).fundId), (null, 'fund-public'));
+    });
+  });
+
+  group('人定过的，就不用再问 AI', () {
+    const rule = CaptureRule(
+      id: 'r1', priority: 1, field: 'merchant', op: 'contains', pattern: '美团', categoryId: 'cat-餐饮');
+    for (final (what, rules, memory, settled) in [
+      ('规则写了类别，板块还能听 AI 的', [rule], null, (true, false)),
+      ('这家店一直这么记', <CaptureRule>[], _remember(), (true, true)),
+      ('这家店记得不一致', <CaptureRule>[], _remember(stable: false), (false, false)),
+      ('模型猜的', <CaptureRule>[], null, (false, false)),
+    ]) {
+      test(what, () {
+        final model = NaiveBayes.empty();
+        trainSeedCategoryModel(model, _categories());
+        final r = _classifier(rules: rules, memory: memory, categoryModel: model)
+            .classify(ClassifyInput(payment: _payment(), rawText: '来自美团'));
+        expect((r.settled, r.fundSettled), settled);
+        expect((r.copyWith(reason: 'x').settled, r.copyWith(reason: 'x').fundSettled), settled);
+      });
+    }
+  });
+
   group('支出、收入的类别是两套，只在自己那边里挑', () {
-    // 学歪了的模型：凡是银行短信都说是「转账收入」。
+    // 学歪了的模型：凡是「老王」都说是「转账收入」。
     NaiveBayes skewed() {
       final model = NaiveBayes.empty();
       for (var i = 0; i < 30; i++) {
-        model.learn(NaiveBayes.tokenize('招商银行 储蓄卡 入账 $i'), 'cat-转账收入');
+        model.learn(NaiveBayes.tokenize('老王 $i'), 'cat-转账收入');
       }
       for (var i = 0; i < 6; i++) {
-        model.learn(NaiveBayes.tokenize('小馆 快捷支付 $i'), 'cat-餐饮');
+        model.learn(NaiveBayes.tokenize('小馆 $i'), 'cat-餐饮');
       }
       return model;
     }
 
     String? categoryOf(Classifier c, PayDirection direction) => c
-        .classify(ClassifyInput(payment: _payment(merchant: '', direction: direction), rawText: '招商银行 储蓄卡 入账'))
+        .classify(ClassifyInput(payment: _payment(merchant: '老王', direction: direction), rawText: '招商银行 老王'))
         .categoryId;
 
     test('模型说得再有把握，花出去的钱也不会归到「转账收入」', () {
@@ -675,19 +754,13 @@ void main() {
   });
 
   group('特征抽取', () {
-    test('extras 覆盖商户/方向/渠道/金额桶/小时/星期/成员', () {
+    test('extras 覆盖商户/方向/金额桶/小时/星期/成员，没有「怎么付的」', () {
       final extras = Classifier.featureExtras(ClassifyInput(
         payment: _payment(amountCents: 3500),
         rawText: '来自美团',
         memberId: 'm1',
       ));
-      expect(extras, contains('m:美团'));
-      expect(extras, contains('dir:expense'));
-      expect(extras, contains('ch:alipay'));
-      expect(extras, contains('amt:b1'));
-      expect(extras, contains('h:12'));
-      expect(extras, contains('wd:6'));
-      expect(extras, contains('mem:m1'));
+      expect(extras, ['m:美团', 'dir:expense', 'amt:b1', 'h:12', 'wd:6', 'mem:m1']);
     });
 
     test('空值与 unknown 不产生特征 token（与服务端 extrasFor 一致）', () {
@@ -695,11 +768,9 @@ void main() {
         payment: _payment(
           merchant: '',
           direction: PayDirection.unknown,
-          channel: 'unknown',
         ),
         rawText: '交易 ¥15.00',
       ));
-      expect(extras.any((e) => e.startsWith('ch:')), isFalse);
       expect(extras.any((e) => e.startsWith('dir:')), isFalse);
       expect(extras.any((e) => e.startsWith('m:')), isFalse);
       expect(extras.any((e) => e.startsWith('mem:')), isFalse);
@@ -718,18 +789,15 @@ void main() {
       expect(features.toJson(), <String, dynamic>{
         'merchant': '美团',
         'direction': 'expense',
-        'channel': 'alipay',
         'amountCents': 3500,
         'hour': 12,
         'weekday': 6,
         'memberId': 'm1',
       });
       final bare = CaptureFeatures.of(ClassifyInput(
-        payment: _payment(
-            merchant: '', direction: PayDirection.unknown, channel: 'unknown'),
+        payment: _payment(merchant: '', direction: PayDirection.unknown),
         rawText: '',
       ));
-      expect(bare.toJson().containsKey('channel'), isFalse);
       expect(bare.toJson().containsKey('direction'), isFalse);
       expect(CaptureFeatures.fromJson(features.toJson()).extras,
           features.extras);

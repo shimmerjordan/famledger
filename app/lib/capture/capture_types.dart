@@ -62,15 +62,17 @@ class CaptureRule {
       'app' => app,
       _ => text,
     };
-    if (subject.isEmpty) return false;
-    if (op == 'regex') {
-      try {
-        return RegExp(pattern).hasMatch(subject);
-      } on FormatException {
-        return false; // 用户写错的正则不应该让整条通知失败
-      }
+    return subject.isNotEmpty && hits(subject);
+  }
+
+  /// [subject] 中不中。服务端跑正则要带超时，换成了自己的（server_main.dart）。
+  bool hits(String subject) {
+    if (op != 'regex') return subject.contains(pattern);
+    try {
+      return RegExp(pattern).hasMatch(subject);
+    } on FormatException {
+      return false; // 用户写错的正则不应该让整条通知失败
     }
-    return subject.contains(pattern);
   }
 
   factory CaptureRule.fromJson(Map<String, dynamic> json) => CaptureRule(
@@ -166,6 +168,7 @@ class CaptureDraft {
     required this.rawText,
     required this.sourceApp,
     required this.captureId,
+    this.apartFrom = const <String>[],
   });
 
   /// 服务端幂等键（与 [captureId] 同值）。
@@ -173,6 +176,8 @@ class CaptureDraft {
 
   /// expense|income|transfer
   final String type;
+
+  /// 通知里没写多少的是 0（[needsAmount]），补上了才算数。
   final int amountCents;
   final DateTime occurredAt;
   final String? accountId;
@@ -195,6 +200,11 @@ class CaptureDraft {
   final String sourceApp;
   final String captureId;
 
+  /// 同一句话先后弹了两次，说的是两次付款：前面那几条的编号，服务端别把这条并进去。
+  final List<String> apartFrom;
+
+  bool get needsAmount => amountCents == 0;
+
   Map<String, dynamic> toJson() => <String, dynamic>{
         'clientId': clientId,
         'type': type,
@@ -213,6 +223,7 @@ class CaptureDraft {
         'rawText': rawText,
         'sourceApp': sourceApp,
         'captureId': captureId,
+        if (apartFrom.isNotEmpty) 'apartFrom': apartFrom,
       };
 
   factory CaptureDraft.fromJson(Map<String, dynamic> json) => CaptureDraft(
@@ -233,6 +244,7 @@ class CaptureDraft {
         rawText: (json['rawText'] as String?) ?? '',
         sourceApp: (json['sourceApp'] as String?) ?? '',
         captureId: (json['captureId'] as String?) ?? '',
+        apartFrom: <String>[for (final id in (json['apartFrom'] as List?) ?? const <Object>[]) '$id'],
       );
 
   CaptureDraft copyWith({
@@ -248,6 +260,7 @@ class CaptureDraft {
     String? note,
     String? status,
     double? confidence,
+    List<String>? apartFrom,
   }) =>
       CaptureDraft(
         clientId: clientId,
@@ -267,5 +280,6 @@ class CaptureDraft {
         rawText: rawText,
         sourceApp: sourceApp,
         captureId: captureId,
+        apartFrom: apartFrom ?? this.apartFrom,
       );
 }

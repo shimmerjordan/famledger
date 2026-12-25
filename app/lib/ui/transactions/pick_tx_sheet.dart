@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
 import '../../app/theme.dart';
+import '../../capture/merchant_memory.dart' show shopLabel;
 import '../../core/dates.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/ledger_repo.dart';
@@ -206,7 +207,7 @@ class LinkedTxRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final account = ledger?.account(tx.accountId);
-    final merchant = tx.merchant ?? '';
+    final merchant = shopLabel(tx.merchant);
     final note = tx.note ?? '';
     final title = merchant.isNotEmpty ? merchant : (note.isNotEmpty ? note : tx.typeLabel);
     return ListTile(

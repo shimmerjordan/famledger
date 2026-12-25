@@ -65,9 +65,17 @@ final routerProvider = Provider<GoRouter>((ref) {
   final refresh = _SessionRefresh(ref);
   ref.onDispose(refresh.dispose);
 
-  // 根 navigator：资产 tab 的子页挂在这上面，整屏盖住外壳（见 assetsTabRoute）。每个 router 一把，
+  // 根 navigator：各 tab 的子页挂在这上面，整屏盖住外壳。每个 router 一把，
   // 测试里一个接一个建 router 时不会撞上同一个 GlobalKey。
   final rootKey = GlobalKey<NavigatorState>(debugLabel: 'root');
+
+  // tab 的子页：整屏，压在外壳上面，但挂在自己那个 tab 下面。点通知冷启动、网页刷新直接落在这一页时，
+  // 外壳照样垫在底下：有返回键，平台接线（StartupWiring）也活着。资产的子页同样（见 assetsTabRoute）。
+  GoRoute page(String path, GoRouterWidgetBuilder builder) => GoRoute(
+    path: path,
+    parentNavigatorKey: rootKey,
+    builder: (context, state) => _framed(state, builder(context, state)),
+  );
 
   return GoRouter(
     navigatorKey: rootKey,
@@ -108,6 +116,15 @@ final routerProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: '/transactions',
                 builder: (context, state) => const TransactionsPage(),
+                routes: [
+                  // `new` 必须排在 `:id` 前面。带着一笔没传上去的来（服务器页点的）就照原样填好；
+                  // 网页刷新后 extra 没了，就是张空表。
+                  page('new', (context, state) {
+                    final extra = state.extra;
+                    return AddTxPage(retry: extra is OutboxFailure ? extra : null);
+                  }),
+                  page(':id', (context, state) => TxDetailPage(state.pathParameters['id']!)),
+                ],
               ),
             ],
           ),
@@ -125,25 +142,28 @@ final routerProvider = Provider<GoRouter>((ref) {
               GoRoute(
                 path: '/settings',
                 builder: (context, state) => const SettingsPage(),
+                routes: [
+                  page('members', (context, state) => const MembersPage()),
+                  page('accounts', (context, state) => const AccountsPage()),
+                  page('categories', (context, state) => const CategoriesPage()),
+                  page('currency', (context, state) => const CurrencyPage()),
+                  page('budgets', (context, state) => const BudgetsPage()),
+                  page('recurring', (context, state) => const RecurringPage()),
+                  page('rules', (context, state) => const RulesPage()),
+                  page('capture', (context, state) => const CapturePage()),
+                  page('perk-reminders', (context, state) => const PerkReminderPage()),
+                  page('ai', (context, state) => const AiProvidersPage()),
+                  page('backup', (context, state) => const BackupPage()),
+                  page('server', (context, state) => const ServerPage()),
+                  page('about', (context, state) => const AboutPage()),
+                ],
               ),
             ],
           ),
         ],
       ),
 
-      // 详情/表单是整屏，压在外壳之上；≥ 600 宽时带着同一条导航轨（_framed）。`/new` 必须排在 `/:id` 前面。
-      GoRoute(
-        path: '/transactions/new',
-        // 带着一笔没传上去的来（服务器页点的）就照原样填好。网页刷新后 extra 没了，就是张空表。
-        builder: (context, state) {
-          final extra = state.extra;
-          return _framed(state, AddTxPage(retry: extra is OutboxFailure ? extra : null));
-        },
-      ),
-      GoRoute(
-        path: '/transactions/:id',
-        builder: (context, state) => _framed(state, TxDetailPage(state.pathParameters['id']!)),
-      ),
+      // 下面这些地址不在哪个 tab 的地址底下，挂在外面：也是整屏，≥ 600 宽时带着同一条导航轨（_framed）。
       // 基金（钱袋子）在「我的」里管；资产页不再有这一段（理财里的基金是公募基金，一个品类）。
       GoRoute(path: '/funds', builder: (context, state) => _framed(state, const FundsPage())),
       GoRoute(
@@ -180,58 +200,6 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/ai/report',
         builder: (context, state) =>
             _framed(state, AiReportPage(month: _monthOf(state), writeNow: state.extra == AiReportPage.write)),
-      ),
-      GoRoute(
-        path: '/settings/members',
-        builder: (context, state) => _framed(state, const MembersPage()),
-      ),
-      GoRoute(
-        path: '/settings/accounts',
-        builder: (context, state) => _framed(state, const AccountsPage()),
-      ),
-      GoRoute(
-        path: '/settings/categories',
-        builder: (context, state) => _framed(state, const CategoriesPage()),
-      ),
-      GoRoute(
-        path: '/settings/currency',
-        builder: (context, state) => _framed(state, const CurrencyPage()),
-      ),
-      GoRoute(
-        path: '/settings/budgets',
-        builder: (context, state) => _framed(state, const BudgetsPage()),
-      ),
-      GoRoute(
-        path: '/settings/recurring',
-        builder: (context, state) => _framed(state, const RecurringPage()),
-      ),
-      GoRoute(
-        path: '/settings/rules',
-        builder: (context, state) => _framed(state, const RulesPage()),
-      ),
-      GoRoute(
-        path: '/settings/capture',
-        builder: (context, state) => _framed(state, const CapturePage()),
-      ),
-      GoRoute(
-        path: '/settings/perk-reminders',
-        builder: (context, state) => _framed(state, const PerkReminderPage()),
-      ),
-      GoRoute(
-        path: '/settings/ai',
-        builder: (context, state) => _framed(state, const AiProvidersPage()),
-      ),
-      GoRoute(
-        path: '/settings/backup',
-        builder: (context, state) => _framed(state, const BackupPage()),
-      ),
-      GoRoute(
-        path: '/settings/server',
-        builder: (context, state) => _framed(state, const ServerPage()),
-      ),
-      GoRoute(
-        path: '/settings/about',
-        builder: (context, state) => _framed(state, const AboutPage()),
       ),
     ],
     errorBuilder: (context, state) => _RouteNotFound(location: state.uri.toString()),

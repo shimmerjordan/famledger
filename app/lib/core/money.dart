@@ -57,7 +57,7 @@ class Money {
     return '${cents < 0 ? '-' : ''}${abs ~/ 100}.${(abs % 100).toString().padLeft(2, '0')}';
   }
 
-  /// `'1,234.5'` → `123450`。认 `¥`/`￥`/千分位/空格/U+2212；超过两位小数四舍五入到分。
+  /// `'1,234.5'` → `123450`。认 `¥`/`￥`/千分位/空格/U+2212，小数点敲成中文句号的也认；超过两位小数四舍五入到分。
   ///
   /// 解析不出数字时抛 [FormatException]。
   static int parse(String s) {
@@ -65,7 +65,7 @@ class Money {
     for (final ch in const ['¥', '￥', ',', '，', ' ', ' ']) {
       t = t.replaceAll(ch, '');
     }
-    t = t.replaceAll(minus, '-').replaceAll('–', '-').replaceAll('—', '-');
+    t = t.replaceAll(minus, '-').replaceAll('–', '-').replaceAll('—', '-').replaceAll(RegExp('[。．]'), '.');
     var negative = false;
     if (t.startsWith('+')) {
       t = t.substring(1);

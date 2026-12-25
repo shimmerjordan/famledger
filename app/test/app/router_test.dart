@@ -19,6 +19,8 @@ import 'package:famledger/data/models/models.dart';
 import 'package:famledger/data/repos/ledger_repo.dart';
 import 'package:famledger/data/repos/session_repo.dart';
 import 'package:famledger/ui/settings/perk_reminder_page.dart';
+import 'package:famledger/ui/transactions/transactions_page.dart';
+import 'package:famledger/ui/transactions/tx_detail_page.dart';
 import 'package:famledger/ui/transactions/tx_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -295,6 +297,42 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('settings-entry-/funds')));
     await tester.pumpAndSettle();
     expect(find.byType(FundsPage), findsOneWidget);
+  });
+
+  // 点通知冷启动、网页刷新：一打开就在子页上，前面没有别的页。
+  for (final (route, page, tab) in [
+    ('/transactions/new', AddTxPage, '账单'),
+    ('/settings/members', MembersPage, '我的'),
+  ]) {
+    testWidgets('一打开就是 $route：底下垫着「$tab」，左上角返回得去', (tester) async {
+      tester.platformDispatcher.defaultRouteNameTestValue = route;
+      addTearDown(tester.platformDispatcher.clearDefaultRouteNameTestValue);
+      await pumpApp(tester, await boot(baseUrl: 'https://ledger.example.com', loggedIn: true));
+      expect(find.byType(page), findsOneWidget);
+      expect(find.byType(NavigationBar), findsNothing);
+
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(find.byType(page), findsNothing);
+      final bar = tester.widget<NavigationBar>(find.byType(NavigationBar));
+      expect(kShellDestinations[bar.selectedIndex].label, tab);
+    });
+  }
+
+  testWidgets('宽屏从地址栏打开一笔流水，切去首页再切回「账单」：看到的是列表，不是刚才那一笔', (tester) async {
+    final container = await boot(baseUrl: 'https://ledger.example.com', loggedIn: true);
+    await pumpApp(tester, container, size: const Size(1400, 1000));
+    Finder rail(String label) => find.descendant(of: find.byType(NavigationRail), matching: find.text(label));
+    container.read(routerProvider).go('/transactions/a');
+    await tester.pumpAndSettle();
+    expect(find.byType(TxDetailPage), findsOneWidget);
+
+    await tester.tap(rail('首页'));
+    await tester.pumpAndSettle();
+    await tester.tap(rail('账单'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TxDetailPage), findsNothing);
+    expect(find.byType(TransactionsPage), findsOneWidget);
   });
 
   testWidgets('资产的子页整屏盖住外壳（底部导航不露），返回回到资产 tab', (tester) async {

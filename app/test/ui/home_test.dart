@@ -10,13 +10,16 @@ import 'package:famledger/data/local/outbox.dart';
 import 'package:famledger/data/local/secure_store.dart';
 import 'package:famledger/data/models/models.dart';
 import 'package:famledger/data/repos/backup_repo.dart';
+import 'package:famledger/data/repos/inbox_repo.dart';
 import 'package:famledger/data/repos/ledger_repo.dart';
 import 'package:famledger/data/repos/session_repo.dart';
 import 'package:famledger/data/repos/transactions_repo.dart';
 import 'package:famledger/platform/capture_channel.dart';
 import 'package:famledger/platform/capture_providers.dart';
 import 'package:famledger/ui/home/home_page.dart';
+import 'package:famledger/ui/perks/perk_providers.dart' show PerkDismissedController;
 import 'package:famledger/ui/transactions/tx_providers.dart';
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -76,11 +79,12 @@ Transaction pendingTx({
   String? sourceApp = 'com.eg.android.AlipayGphone',
   double? confidence = 0.92,
   String? note,
+  int amountCents = 3550,
 }) => Transaction(
   id: id,
   clientId: 'c$id',
   type: Transaction.typeExpense,
-  amountCents: 3550,
+  amountCents: amountCents,
   occurredAt: DateTime(2026, 9, 12, 12, 30),
   fundId: 'f1',
   categoryId: categoryId,
@@ -226,7 +230,8 @@ Future<void> pumpHome(
   List<OutboxFailure> failures = const [],
   BackupStatus backup = const BackupStatus(),
   String? role,
-  bool? captureOn,
+  ListenerState? listener,
+  Inbox? inbox,
   LocalStore? store,
   Size size = const Size(390, 900),
   TransactionsRepo? repo,
@@ -260,10 +265,11 @@ Future<void> pumpHome(
         recurringSuggestionsProvider.overrideWith((ref) async => suggestions),
         failedUploadsProvider.overrideWith((ref) async => failures),
         backupStatusProvider.overrideWith((ref) async => backup),
-        if (captureOn != null) ...[
+        if (listener != null) ...[
           capturePlatformProvider.overrideWithValue(_Android()),
-          listenerEnabledProvider.overrideWith((ref) async => captureOn),
+          listenerStateProvider.overrideWith((ref) async => listener),
         ],
+        if (inbox != null) inboxProvider.overrideWith((ref) async => inbox),
         if (repo != null) transactionsRepoProvider.overrideWithValue(repo),
       ],
       child: MaterialApp.router(theme: buildTheme(Brightness.light), routerConfig: router),
@@ -357,6 +363,20 @@ void main() {
       expect(find.text('流水 p1'), findsOneWidget, reason: '点进去选');
     });
 
+    testWidgets('没写金额的：不写成 ¥0.00，也不报「0% 可信」；没有勾，点进去补', (tester) async {
+      await pumpHome(
+        tester,
+        pending: [pendingTx(merchant: '', categoryId: null, amountCents: 0, confidence: 0, sourceApp: 'com.tencent.mm')],
+      );
+
+      expect(facts('没写金额 · 来自微信'), findsOneWidget);
+      expect(find.descendant(of: byKey('todo-tx-p1'), matching: find.textContaining('0.00')), findsNothing);
+      expect(byKey('todo-confirm-p1'), findsNothing);
+      await tester.tap(find.byTooltip('补上金额'));
+      await tester.pumpAndSettle();
+      expect(find.text('流水 p1'), findsOneWidget);
+    });
+
     testWidgets('点勾就是确认：这一行收走，不另弹提示', (tester) async {
       final repo = FakeConfirmRepo();
       await pumpHome(tester, stats: overviewOf(pending: 1), pending: [pendingTx()], repo: repo);
@@ -418,6 +438,22 @@ void main() {
       expect(repo.allCalls, 2);
       expect(find.text('没确认成：服务器出错了'), findsNothing);
       expect(find.text('确认了 2 笔，剩下 1 笔拿不准，点进去看一眼'), findsOneWidget);
+    });
+
+    testWidgets('手上这几笔全是拿不准的：不给「全部确认」，点了也确认不了一笔；后面还有没看到的就给', (tester) async {
+      final unsure = [
+        for (final id in ['p1', 'p2']) pendingTx(id: id, merchant: '', categoryId: null, amountCents: 0, confidence: 0),
+      ];
+      for (final (total, pending, shown) in [
+        (2, unsure, false),
+        (2, [unsure.first, pendingTx(id: 'p3')], true),
+        (9, unsure, true),
+      ]) {
+        await tester.pumpWidget(const SizedBox());
+        await pumpHome(tester, stats: overviewOf(pending: total), pending: pending);
+        expect(byKey('home-todo'), findsOneWidget);
+        expect(byKey('todo-confirm-all'), shown ? findsOneWidget : findsNothing, reason: '$total 笔');
+      }
     });
 
     testWidgets('最多露三笔，其余一行带过；点进去是账单页、只看待确认', (tester) async {
@@ -548,21 +584,80 @@ void main() {
 
     testWidgets('自动记账没开：说一句，点进去打开；知道了就收走', (tester) async {
       final store = MemoryLocalStore();
-      await pumpHome(tester, stats: overviewOf(), captureOn: false, store: store);
+      await pumpHome(tester, stats: overviewOf(), listener: ListenerState.off, store: store);
       expect(find.text('自动记账还没开'), findsOneWidget);
       await tester.tap(byKey('todo-capture'));
       await tester.pumpAndSettle();
       expect(find.text('设置 capture'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox());
-      await pumpHome(tester, stats: overviewOf(), captureOn: false, store: store);
+      await pumpHome(tester, stats: overviewOf(), listener: ListenerState.off, store: store);
       await tester.tap(find.byTooltip('知道了'));
       await tester.pumpAndSettle();
       expect(byKey('home-todo'), findsNothing);
     });
 
+    testWidgets('在记、可小米没给自启动：说一句随时会停；知道了就收走，不和「还没开」混在一起', (tester) async {
+      final store = MemoryLocalStore();
+      await pumpHome(tester, stats: overviewOf(), listener: ListenerState.fragile, store: store);
+      expect(find.text('自动记账随时会停'), findsOneWidget);
+      await tester.tap(find.byTooltip('知道了'));
+      await tester.pumpAndSettle();
+      expect(byKey('home-todo'), findsNothing);
+
+      await tester.pumpWidget(const SizedBox());
+      await pumpHome(tester, stats: overviewOf(), listener: ListenerState.fragile, store: store);
+      expect(byKey('home-todo'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await pumpHome(tester, stats: overviewOf(), listener: ListenerState.off, store: store);
+      expect(find.text('自动记账还没开'), findsOneWidget);
+    });
+
+    testWidgets('本来在记、现在停了：收起过「还没开」也照说；收起来只管这个月', (tester) async {
+      final store = MemoryLocalStore();
+      await pumpHome(tester, stats: overviewOf(), listener: ListenerState.off, store: store);
+      await tester.tap(find.byTooltip('知道了'));
+      await tester.pumpAndSettle();
+      expect(byKey('home-todo'), findsNothing);
+
+      for (final (state, title) in [
+        (ListenerState.stopped, '自动记账停了'),
+        (ListenerState.disconnected, '自动记账断开了'),
+      ]) {
+        await tester.pumpWidget(const SizedBox());
+        await pumpHome(tester, stats: overviewOf(), listener: state, store: store);
+        expect(find.text(title), findsOneWidget);
+        await tester.tap(find.byTooltip('知道了'));
+        await tester.pumpAndSettle();
+        expect(byKey('home-todo'), findsNothing);
+      }
+      final dismissed = await store.read<Map<String, dynamic>>(PerkDismissedController.storeKey);
+      expect(dismissed!.keys, contains('capture-stopped:${Dates.currentMonth()}'));
+    });
+
+    testWidgets('iPhone 上看快捷指令：没连上、连上了却好久没动静才说', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      final address = Uri.parse('https://x.dev/api/v1/inbox/t');
+      final now = DateTime.now();
+      for (final (usedAt, title) in [
+        (null, '自动记账还没开'),
+        (now.subtract(const Duration(days: 9)), '自动记账断开了'),
+        (now, null),
+      ]) {
+        await tester.pumpWidget(const SizedBox());
+        await pumpHome(tester, stats: overviewOf(), inbox: Inbox(address: address, usedAt: usedAt));
+        if (title == null) {
+          expect(byKey('home-todo'), findsNothing);
+        } else {
+          expect(find.text(title), findsOneWidget);
+        }
+      }
+      expect(find.textContaining('系统没把通知交过来'), findsNothing);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
     testWidgets('自动记账开着、或者这台设备本来就不支持：都不说', (tester) async {
-      await pumpHome(tester, stats: overviewOf(), captureOn: true);
+      await pumpHome(tester, stats: overviewOf(), listener: ListenerState.on);
       expect(byKey('home-todo'), findsNothing);
 
       await tester.pumpWidget(const SizedBox());

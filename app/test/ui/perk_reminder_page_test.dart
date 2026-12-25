@@ -19,18 +19,19 @@ import 'package:flutter_test/flutter_test.dart';
 import '../platform/perk_fake_scheduler.dart';
 import 'assets_harness.dart' show sessionAs, kWidths;
 
-// 会员提醒页（资产 › 会员权益 › 更多；spec §5）：本机开关和时间（存本机、不同步）、通知权限复用自动记账那套、MIUI 自启动、
+// 会员提醒页（资产 › 会员权益 › 更多；spec §5）：本机开关和时间（存本机、不同步）、通知权限复用自动记账那套、小米的自启动、
 // 接下来几条的预览；不能推送时照实说为什么（网页版、iOS 版、这台手机上通知组件用不了）。三种宽度、1.5 倍字号不溢出。
 // 「现在」= 本地 2026-09-23 上午十点。
 
-/// 通知权限、MIUI 由测试决定；其余照「不支持」。
+/// 通知权限、是不是小米、自启动开没开由测试决定；其余照「不支持」。
 class FakePlatform extends UnsupportedCapturePlatform {
-  FakePlatform({this.permission = NotificationPermission.denied, this.miui = true});
+  FakePlatform({this.permission = NotificationPermission.denied, this.miui = true, this.autoStart});
 
   NotificationPermission permission;
   final bool miui;
+  bool? autoStart;
   int requested = 0;
-  int autoStart = 0;
+  int openedAppDetails = 0;
 
   @override
   bool get isSupported => true;
@@ -42,14 +43,15 @@ class FakePlatform extends UnsupportedCapturePlatform {
   Future<void> requestNotificationPermission() async => requested++;
 
   @override
-  Future<String> openAutoStartSettings() async {
-    autoStart++;
-    return 'miui_autostart';
-  }
+  Future<void> openAppDetails() async => openedAppDetails++;
 
   @override
-  Future<DeviceInfo> deviceInfo() async =>
-      DeviceInfo(manufacturer: miui ? 'Xiaomi' : 'Google', brand: miui ? 'Redmi' : 'google', sdkInt: 34);
+  Future<DeviceInfo> deviceInfo() async => DeviceInfo(
+    manufacturer: miui ? 'Xiaomi' : 'Google',
+    brand: miui ? 'Redmi' : 'google',
+    sdkInt: 34,
+    autoStart: autoStart,
+  );
 }
 
 class FakeLedger extends LedgerController {
@@ -117,7 +119,7 @@ Future<({MemoryLocalStore store, FakePlatform platform, ProviderContainer contai
 }
 
 void main() {
-  testWidgets('Android：默认开、09:00；接下来的两条；没允许通知给「允许」（复用自动记账那套）；MIUI 给自启动引导', (tester) async {
+  testWidgets('Android：默认开、09:00；接下来的两条；没允许通知给「允许」（复用自动记账那套）；小米给自启动引导', (tester) async {
     final page = await pumpPage(tester);
     expect(tester.widget<SwitchListTile>(find.byKey(const ValueKey('perk-reminder-enabled'))).value, isTrue);
     expect(find.text('09:00'), findsOneWidget);
@@ -128,17 +130,26 @@ void main() {
     await tester.tap(find.text('允许'));
     await tester.pump();
     expect(page.platform.requested, 1);
-    await tester.tap(find.text('去设置'));
+    await tester.tap(find.text('去开启'));
     await tester.pump();
-    expect(page.platform.autoStart, 1);
+    expect(page.platform.openedAppDetails, 1);
     expect(find.textContaining('网页版不能推送'), findsOneWidget, reason: '说明里也写明网页版不能推送');
   });
 
-  testWidgets('已允许：打勾、没有按钮；不是 MIUI 不给自启动引导', (tester) async {
+  testWidgets('小米：自启动没开才说，从设置里开好回来就不说了', (tester) async {
+    final page = await pumpPage(tester, platform: FakePlatform(autoStart: false));
+    expect(find.text('打开「自启动」'), findsOneWidget);
+    page.platform.autoStart = true;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('打开「自启动」'), findsNothing);
+  });
+
+  testWidgets('已允许：打勾、没有按钮；不是小米不给自启动引导', (tester) async {
     await pumpPage(tester, platform: FakePlatform(permission: NotificationPermission.granted, miui: false));
     expect(find.text('已允许'), findsOneWidget);
     expect(find.text('允许'), findsNothing);
-    expect(find.text('允许自启动（MIUI）'), findsNothing);
+    expect(find.text('打开「自启动」'), findsNothing);
   });
 
   testWidgets('关掉：存到本机；预览说已关闭', (tester) async {
@@ -224,12 +235,12 @@ void main() {
 
   group('不溢出', () {
     for (final size in kWidths) {
-      testWidgets('${size.width.toInt()} 宽、字号 1.5 倍：Android（没允许、MIUI）和不能推送两种样子都不溢出', (tester) async {
+      testWidgets('${size.width.toInt()} 宽、字号 1.5 倍：Android（没允许、小米）和不能推送两种样子都不溢出', (tester) async {
         tester.platformDispatcher.textScaleFactorTestValue = 1.5;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         await pumpPage(tester, size: size);
         expect(find.text('允许'), findsOneWidget);
-        expect(find.text('去设置'), findsOneWidget);
+        expect(find.text('去开启'), findsOneWidget);
         expect(tester.takeException(), isNull);
         await pumpPage(tester, size: size, scheduler: const UnsupportedPerkNotificationScheduler(PerkPushBlock.ios));
         expect(find.text('iOS 版暂不推送'), findsOneWidget);

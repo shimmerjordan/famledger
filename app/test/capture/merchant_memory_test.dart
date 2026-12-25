@@ -36,12 +36,29 @@ void main() {
     for (final c in cases) {
       final name = merchantNameOf(c['raw'] as String);
       expect(
-        (key: name?.key, label: name?.label),
-        (key: c['key'] as String?, label: c['label'] as String?),
+        (key: name?.key, label: name?.label, shop: !isNoticeLabel(c['raw'] as String)),
+        (key: c['key'] as String?, label: c['label'] as String?, shop: c['shop'] as bool),
         reason: jsonEncode(c['raw']),
       );
     }
     expect(merchantNameOf(null), isNull);
+  });
+
+  test('店名给人看时不带支付渠道的前缀；公司全名、单号这些原样', () {
+    for (final (raw, shown) in [
+      ('财付通-巷口面馆', '巷口面馆'),
+      ('支付宝-淘宝', '淘宝'),
+      ('财付通-微信支付-滴滴出行', '滴滴出行'),
+      ('支付宝 · 12306', '12306'),
+      ('支付宝（中国）网络技术有限公司', '支付宝（中国）网络技术有限公司'),
+      ('财付通', '财付通'),
+      ('财付通-', '财付通-'),
+      ('7-11 便利店', '7-11 便利店'),
+      (' 美团 ', '美团'),
+      (null, ''),
+    ]) {
+      expect(shopLabel(raw), shown, reason: '$raw');
+    }
   });
 
   group('find', () {

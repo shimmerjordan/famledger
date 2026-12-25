@@ -18,7 +18,7 @@ import 'file_capture_store.dart';
 import 'http_capture_api.dart';
 import 'share_channel.dart';
 
-/// iOS 的三条「手动喂一段文本」入口（契约见 docs/ios.md §2）：分享扩展 / 快捷指令 / 剪贴板。
+/// iOS 的三条「手动喂一段文本」入口（契约见 docs/ios.md §3）：分享扩展 / 快捷指令 / 剪贴板。
 ///
 /// iOS 读不到别的 App 的通知，所以自动记账在这里退化成：
 /// 用户把支付页文本分享 / 复制过来 → 走**同一条** [CapturePipeline]，结果照常出通知。
@@ -34,7 +34,7 @@ const String kCaptureUriHost = 'capture';
 
 /// 三条入口在管线里的固定 packageName。
 ///
-/// 管线自带的 `captureHash(packageName, normalizedText)` + 10 分钟窗口是最后一道去重，
+/// 同一段文字 10 分钟内再来一遍算同一条（lib/capture/sightings.dart），认的是「哪个应用 + 哪段文字」：
 /// **每条入口的 packageName 必须固定**，换来换去这层就白做了。
 /// 这三个名字对应 `SourceProfile.iosShare` / `iosShortcut` / `iosClipboard`（共用 `share` 渠道）。
 String capturePackageForSource(String source) => switch (source) {
@@ -56,7 +56,7 @@ typedef CapturePipelineGetter = Future<CapturePipeline?> Function();
 
 /// 分享 / 快捷指令 / 剪贴板 → [CapturePipeline] 的接线。
 ///
-/// 消费顺序（docs/ios.md §2「Dart 消费」那一行说的就是这个）：
+/// 消费顺序（docs/ios.md §3「Dart 消费」那一行说的就是这个）：
 /// 1. 每次触发（深链到达 / 冷启动 / 从后台恢复）**先** `takePending()`（读完即清）；
 /// 2. 本次是带 `text=` 的深链 → 以 URL 里的为准导入，并丢掉 store 里那条一模一样的副本
 ///    （扩展是「既写 App Group 又带 URL」的双保险，不丢就会重复记账）；

@@ -61,6 +61,14 @@ class QuickReplyInterpreter {
   /// 被空格拆出去的单位段（「88 元」）。
   static const Set<String> _unitOnly = <String>{'元', '块', '元整'};
 
+  /// 开着中文输入法敲「64.5」，出来的是「64。5」。
+  static final RegExp _cnPointRe = RegExp(r'(\d)。(\d{1,2})(?!\d)');
+
+  /// 「花了35」「收入200元」：收支和数目连着写的，中间断开。
+  static final RegExp _gluedRe = RegExp(
+    r'(收入|入账|进账|收到|收款|支出|花了|花掉|消费|付款)(?=¥?\d[\d,]*(?:\.\d{1,2})?(?:元|块)?(?:[\s，、;；/|:]|$))',
+  );
+
   static final Map<String, RegExp> _directionRe = <String, RegExp>{
     'income': RegExp(r'收入|入账|进账|收到|收款'),
     'expense': RegExp(r'支出|花了|花掉|消费|付款'),
@@ -75,10 +83,10 @@ class QuickReplyInterpreter {
     required List<ClassifierCandidate> funds,
     required List<ClassifierCandidate> categories,
   }) {
-    final segments = _segmentRe
-        .allMatches(TextNormalizer.normalize(text))
-        .map((m) => m.group(0)!)
-        .toList();
+    final said = TextNormalizer.normalize(text)
+        .replaceAllMapped(_cnPointRe, (m) => '${m[1]}.${m[2]}')
+        .replaceAllMapped(_gluedRe, (m) => '${m[1]} ');
+    final segments = _segmentRe.allMatches(said).map((m) => m.group(0)!).toList();
     if (segments.isEmpty) return const QuickReplyPatch();
 
     final side = segments.map(_directionOf).nonNulls.firstOrNull ?? type;

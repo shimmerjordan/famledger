@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -9,11 +10,24 @@ class FakeServer {
   bool offline = false;
   int modelVersion = 1;
   double threshold = 0.75;
+  String aiTrigger = 'off';
+
+  /// `POST /ai/classify` 回什么；null = 没配渠道。
+  Map<String, dynamic>? aiAnswer;
   final Map<String, Map<String, dynamic>> transactions = {};
   int _txSeq = 0;
 
+  /// 给了 = 接下来建的都说和 `kept.id` 那笔是同一笔钱；`kept` 里别的字段是合起来以后的样子。
+  Map<String, dynamic>? kept;
+
   /// 强制某个请求（"METHOD /path"）回指定状态码，直到从这里删掉。
   final Map<String, int> statusOverrides = {};
+
+  /// 这些请求（"METHOD /path"）照办，回应先按住，等它放行。
+  final Map<String, Completer<void>> holds = {};
+
+  /// 这些请求照办了，回应丢在半路上。
+  final Set<String> lost = {};
 
   /// `GET /model` 里类别模型的内容（测试可以改，看「内容没变就不算更新」）。
   Map<String, dynamic> categoryClasses = {
@@ -28,13 +42,22 @@ class FakeServer {
   int? learnFailFrom;
 
   List<String> get calls => seen.map((r) => '${r.method} ${r.url.path}').toList();
-  Map<String, dynamic> bodyOf(String call) {
-    final req = seen.lastWhere((r) => '${r.method} ${r.url.path}' == call);
-    return jsonDecode(req.body) as Map<String, dynamic>;
-  }
+  List<Map<String, dynamic>> bodiesOf(String call) => [
+    for (final r in seen)
+      if ('${r.method} ${r.url.path}' == call) jsonDecode(r.body) as Map<String, dynamic>,
+  ];
+  Map<String, dynamic> bodyOf(String call) => bodiesOf(call).last;
 
   http.Client get client => MockClient((req) async {
     if (offline) throw http.ClientException('Connection refused');
+    final call = '${req.method} ${req.url.path}';
+    final answer = _answer(req);
+    await holds[call]?.future;
+    if (lost.contains(call)) throw TimeoutException('回应丢了');
+    return answer;
+  });
+
+  Future<http.Response> _answer(http.Request req) async {
     seen.add(req);
     final path = req.url.path;
     Object? body;
@@ -86,17 +109,29 @@ class FakeServer {
           'defaultFundId': null,
           'defaultAccountId': null,
           'autoConfirmThreshold': threshold,
-          'aiTrigger': 'off',
-          'aiAutoConfirm': false,
+          'aiTrigger': aiTrigger,
+          'aiAutoConfirm': true,
           'aiProviderId': null,
         },
         'ui': {'firstDayOfMonth': 1},
       };
+    } else if (path == '/api/v1/ai/classify' && aiAnswer != null) {
+      body = aiAnswer;
     } else if (path == '/api/v1/transactions' && req.method == 'POST') {
       final draft = jsonDecode(req.body) as Map<String, dynamic>;
+      final had = transactions.values.where((t) => t['clientId'] == draft['clientId']).firstOrNull;
+      if (had != null) {
+        // 同一个 clientId 又来：认头一次那份，这回改了什么都不算。
+        return http.Response(jsonEncode({'transaction': had}), 200, headers: {'content-type': 'application/json; charset=utf-8'});
+      }
       final id = 't${++_txSeq}';
-      transactions[id] = {...draft, 'id': id};
-      body = {'transaction': transactions[id]};
+      final same = kept;
+      transactions[id] = {...draft, 'id': id, if (same != null) 'status': 'duplicate'};
+      if (same != null) transactions['${same['id']}'] = {...?transactions[same['id']], ...same};
+      body = {
+        'transaction': transactions[id],
+        if (same != null) ...{'duplicate': true, 'sameAs': {'id': same['id']}, 'kept': transactions[same['id']]},
+      };
       status = 201;
     } else if (path.startsWith('/api/v1/transactions/')) {
       final parts = path.split('/');
@@ -159,6 +194,5 @@ class FakeServer {
       body = {'error': {'code': 'no_stub', 'message': path}};
     }
     return http.Response(jsonEncode(body), status, headers: {'content-type': 'application/json; charset=utf-8'});
-  });
+  }
 }
-

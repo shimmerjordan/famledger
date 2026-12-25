@@ -137,6 +137,25 @@ void main() {
       expect(tx.toJson().containsKey('sameAs'), isFalse);
     });
 
+    test('补上金额才认出是同一笔的：update 一样带回 sameAs、replaced', () async {
+      final server = FakeServer({
+        'PATCH /api/v1/transactions/t1': (req) => {
+          'transaction': txRow('t1', status: 'duplicate'),
+          'duplicate': true,
+          'sameAs': {'id': 't0', 'name': '巷口面馆'},
+        },
+        'PATCH /api/v1/transactions/t2': (req) => {
+          'transaction': txRow('t2'),
+          'replaced': {'id': 't3', 'name': '房贷', 'recurringId': 'r1'},
+        },
+      });
+      final repo = build(server).repo;
+      final same = await repo.update('t1', {'amountCents': 1600});
+      expect((same.sameAs?.id, same.sameAs?.name, same.replaced), ('t0', '巷口面馆', null));
+      final took = await repo.update('t2', {'amountCents': 520000});
+      expect((took.replaced?.id, took.replaced?.recurringId, took.sameAs), ('t3', 'r1', null));
+    });
+
     test('余额是后来填准的：记、改、删都把 balanceHeld 带回来', () async {
       final server = FakeServer({
         'POST /api/v1/transactions': (req) => {'transaction': txRow('t1'), 'balanceHeld': true},
@@ -949,7 +968,7 @@ void _listCacheTests() {
   });
 
   group('全部确认', () {
-    test('翻完所有页再一次提交；没类别的、疑似转账的、周期估的金额留下来给人看', () async {
+    test('翻完所有页再一次提交；没写金额的、没类别的、疑似转账的、周期估的金额留下来给人看', () async {
       Map<String, dynamic> pending(String id, [Map<String, dynamic> extra = const {}]) => {
         ...txRow(id, clientId: 'cid-$id', status: 'pending'),
         'categoryId': 'c1',
@@ -968,6 +987,7 @@ void _listCacheTests() {
             : {
                 'items': [
                   pending('d', {'source': 'recurring'}),
+                  pending('f', {'amountCents': 0}),
                   pending('e', {'type': 'transfer', 'categoryId': null, 'toAccountId': 'acc2'}),
                 ],
                 'nextCursor': null,
@@ -977,7 +997,7 @@ void _listCacheTests() {
         },
       });
       final result = await build(server).repo.confirmAll();
-      expect(result, (confirmed: 2, left: 3));
+      expect(result, (confirmed: 2, left: 4));
       expect(server.seen.first.url.queryParameters, {'status': 'pending', 'limit': '200'});
       final body = jsonDecode(server.seen.last.body) as Map<String, dynamic>;
       expect(body['ids'], ['a', 'e'], reason: '成对的转账本来就没有类别，不算拿不准');

@@ -8,9 +8,11 @@ library;
 const int _maxLabel = 40;
 
 /// 支付渠道自己加的前缀：「财付通-中国移动」说的是中国移动。
-final RegExp _payPrefix = RegExp(
-  r'^(?:财付通|支付宝|微信支付|京东支付|云闪付|银联|美团支付|抖音支付|快捷支付|网上支付)\s*[-_—–:：·|/（(]\s*',
-);
+const String _payNames = '财付通|支付宝|微信支付|京东支付|云闪付|银联|美团支付|抖音支付|快捷支付|网上支付';
+final RegExp _payPrefix = RegExp('^(?:$_payNames)\\s*[-_—–:：·|/（(]\\s*');
+
+/// 给人看时去掉的那一截。带括号的不算，那是公司全名：「支付宝（中国）网络技术有限公司」。
+final RegExp _payTag = RegExp('^(?:(?:$_payNames)\\s*[-_—–:：·|/]\\s*){1,2}(?=\\S)');
 final RegExp _edge = RegExp(r'[\s\p{P}]', unicode: true);
 final RegExp _separators = RegExp(r'[\s\p{P}]+', unicode: true);
 final RegExp _longDigits = RegExp(r'\d{5,}');
@@ -28,6 +30,25 @@ final RegExp _spaces = RegExp(r'\s+');
   final label = _cut(_trimEdges(s.replaceAll(_longDigits, '')).replaceAll(_spaces, ' '), _maxLabel);
   final key = _cut(merchantKeyOf(label), _maxLabel);
   return key.isEmpty ? null : (key: key, label: label);
+}
+
+/// 店名给人看的样子：「财付通-巷口面馆」就是巷口面馆。
+/// 存的还是原话：同一笔钱几条通知都说一遍，服务端靠它分得出走的是哪个渠道（server/src/lib/same_money.js）。
+String shopLabel(String? merchant) => (merchant ?? '').trim().replaceFirst(_payTag, '');
+
+/// 只写了走哪个渠道、或者这是一条什么通知，没说是哪家店：「财付通」「支付宝（中国）网络技术有限公司」「交易提醒」「微信支付凭证」。
+/// 拿它当店，改过一次类别，以后走支付宝的每一笔都会跟着归过去。与 server/src/lib/subscription_detect.js 的 NOT_A_SHOP 同一口径。
+final RegExp _notAShop = RegExp(
+  r'^(?:(?:支付宝|财付通|微信|京东|云闪付|银联|美团|抖音|快捷|网上|alipay)?(?:支付|付款|收款)(?:科技|有限公司)*'
+  r'|(?:支付宝|财付通|微信|云闪付|银联|alipay)(?:中国|网络技术|科技|有限公司)*|中国网络技术有限公司'
+  r'|交易|扣款|扣费|消费|支出|收入|到账|入账|退款|转账|还款|缴费|账单|账户|资金|余额|动账|变动|订单|生活|服务|系统|安全|新'
+  r'|通知|提醒|消息|动态|信息|助手|凭证|成功|完成|结果|详情|明细|中心|管家)+$',
+);
+
+/// [name] 不是店名（空的也算）。
+bool isNoticeLabel(String? name) {
+  final key = merchantKeyOf(merchantNameOf(name)?.label ?? '');
+  return key.isEmpty || _notAShop.hasMatch(key);
 }
 
 /// 只做大小写、空格、标点的归一：联想时拿用户敲到一半的字去比。

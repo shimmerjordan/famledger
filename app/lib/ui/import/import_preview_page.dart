@@ -222,7 +222,6 @@ class _ImportPreviewPageState extends ConsumerState<ImportPreviewPage> {
           .submit(
             items,
             accountFixes: fixes,
-            channel: widget.preview.channel,
             bill: widget.preview.bill,
             memberId: memberId,
             onProgress: (done, total) {

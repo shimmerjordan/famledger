@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PredictiveBackEvent;
 
 /// DESIGN.md 里那些不属于 M3 `ColorScheme` 的语义色。
 @immutable
@@ -320,7 +321,7 @@ const ColorScheme _darkScheme = ColorScheme(
   scrim: Color(0xFF000000),
 );
 
-/// 页面转场：fade-through；系统开了「移除动画」就瞬切。
+/// 页面转场：fade-through，返回手势划到哪就退到哪；系统开了「移除动画」就瞬切。
 class FadeThroughPageTransitions extends PageTransitionsBuilder {
   const FadeThroughPageTransitions();
 
@@ -336,14 +337,64 @@ class FadeThroughPageTransitions extends PageTransitionsBuilder {
     Widget child,
   ) {
     if (MediaQuery.disableAnimationsOf(context)) return child;
-    return _inner.buildTransitions(
-      route,
-      context,
-      animation,
-      secondaryAnimation,
-      child,
+    return _FollowsBackGesture(
+      route: route,
+      child: _inner.buildTransitions(
+        route,
+        context,
+        animation,
+        secondaryAnimation,
+        child,
+      ),
     );
   }
+}
+
+/// 安卓的预测性返回：手指往里划，这一页就跟着退，松手前能看见要回到哪；划回去就是不返回了。
+/// 有没存的内容、要先问一句的页面（`PopScope`）不跟，照旧等松手再问。
+class _FollowsBackGesture extends StatefulWidget {
+  const _FollowsBackGesture({required this.route, required this.child});
+
+  final PredictiveBackRoute? route;
+  final Widget child;
+
+  @override
+  State<_FollowsBackGesture> createState() => _FollowsBackGestureState();
+}
+
+class _FollowsBackGestureState extends State<_FollowsBackGesture> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  bool handleStartBackGesture(PredictiveBackEvent event) {
+    final route = widget.route;
+    if (event.isButtonEvent || route == null || !route.isCurrent || !route.popGestureEnabled) return false;
+    route.handleStartBackGesture(progress: 1 - event.progress);
+    return true;
+  }
+
+  @override
+  void handleUpdateBackGestureProgress(PredictiveBackEvent event) =>
+      widget.route?.handleUpdateBackGestureProgress(progress: 1 - event.progress);
+
+  @override
+  void handleCancelBackGesture() => widget.route?.handleCancelBackGesture();
+
+  @override
+  void handleCommitBackGesture() => widget.route?.handleCommitBackGesture();
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 /// 浅色与深色都是一等公民，默认跟随系统。

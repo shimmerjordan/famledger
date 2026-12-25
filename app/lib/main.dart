@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app/providers.dart';
 import 'app/router.dart';
+import 'app/system_bars.dart';
 import 'app/theme.dart';
 import 'app/theme_mode.dart';
 import 'data/local/local_store.dart';
@@ -13,6 +14,7 @@ import 'platform/web_fonts.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  goEdgeToEdge();
 
   // 网页版先把中文字体拉下来再画第一帧（原因见 warmUpCjkFallbackFonts），和开本地存储并行。
   final fontsReady = warmUpCjkFallbackFonts();
@@ -49,7 +51,7 @@ class FamLedgerApp extends ConsumerWidget {
     darkTheme: darkTheme,
     themeMode: ref.watch(themeModeProvider),
     routerConfig: ref.watch(routerProvider),
-    builder: (_, child) => SnackBarBounds(child: child!),
+    builder: (_, child) => SystemBars(child: SnackBarBounds(child: child!)),
     locale: const Locale('zh', 'CN'),
     supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
     localizationsDelegates: const [

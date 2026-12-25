@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
 import '../../app/theme.dart';
+import '../../capture/merchant_memory.dart' show shopLabel;
 import '../../core/dates.dart';
 import '../../core/money.dart';
 import '../../data/api/api_client.dart';
@@ -258,7 +259,7 @@ class _FailedRow extends ConsumerWidget {
     final theme = Theme.of(context);
     final tx = failure.draft;
     final names = [
-      tx?.merchant,
+      shopLabel(tx?.merchant),
       ref.watch(ledgerProvider).valueOrNull?.category(tx?.categoryId)?.name,
       tx?.note,
       tx?.typeLabel,

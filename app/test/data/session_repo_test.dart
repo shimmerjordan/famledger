@@ -145,6 +145,13 @@ void main() {
       expect(SessionRepo.normalizeUrl('100.128.0.0'), 'https://100.128.0.0');
     });
 
+    test('中文输入法打出来的标点照样认：句号、冒号、顿号、全角的', () {
+      expect(SessionRepo.normalizeUrl('192。168。1。10'), 'http://192.168.1.10:48090');
+      expect(SessionRepo.normalizeUrl('192。168。1。10：8080'), 'http://192.168.1.10:8080');
+      expect(SessionRepo.normalizeUrl('http：、、192。168。1。10：8080、'), 'http://192.168.1.10:8080');
+      expect(SessionRepo.normalizeUrl('ｈｔｔｐｓ：／／ledger．example．com'), 'https://ledger.example.com');
+    });
+
     test('空输入 → 空字符串', () {
       expect(SessionRepo.normalizeUrl(''), '');
       expect(SessionRepo.normalizeUrl('   '), '');
