@@ -16,7 +16,15 @@ const { api, startServer, tmpDir } = require('./helpers');
 const { openDb } = require('../src/lib/db');
 
 const WECHAT = { app: '微信', title: '微信支付', body: '已支付¥35.00' };
-const BANK = { app: '招商银行', title: '招商银行', body: '您账户8888于12月25日在【财付通-老王面馆】发生快捷支付扣款，人民币35.00' };
+const BANK = {
+  app: '招商银行',
+  title: '招商银行',
+  // 得是今天：写死哪一天，过了那天就成了「以前付的」，和刚到的微信不是同一笔。
+  get body() {
+    const now = new Date();
+    return `您账户8888于${now.getMonth() + 1}月${now.getDate()}日在【财付通-老王面馆】发生快捷支付扣款，人民币35.00`;
+  },
+};
 const SMS = { app: '信息', title: '95555', body: '【招商银行】您尾号8888的储蓄卡快捷支付35.00元，商户：财付通-老王面馆，余额1000.00元' };
 
 /** 一户人家，和「我」的收件地址。`send` 照快捷指令的样子送一条，回它看到的那句话。 */

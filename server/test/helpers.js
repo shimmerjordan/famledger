@@ -76,6 +76,7 @@ async function startServer(env = {}) {
   });
   // 'exit' 可能比 stderr 的最后一段先到；判断起没起来之前等管道关掉，报错信息才是全的。
   const closed = new Promise((resolve) => child.once('close', resolve));
+  const exited = new Promise((resolve) => child.once('exit', () => resolve()));
   let err = '';
   child.stderr.on('data', (d) => {
     err += d.toString();
@@ -100,13 +101,12 @@ async function startServer(env = {}) {
     webRoot,
     stderr: () => err,
     stdout: () => out,
-    stop: () =>
-      new Promise((resolve) => {
-        if (child.exitCode !== null) return resolve();
-        child.on('exit', () => resolve());
-        child.kill('SIGTERM');
-        setTimeout(() => child.kill('SIGKILL'), 3000).unref();
-      }),
+    // 停几次都行：用例自己停过一次、收尾又停一次时，等的是同一个「退出」。
+    stop: () => {
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 3000).unref();
+      return exited;
+    },
   };
 }
 
