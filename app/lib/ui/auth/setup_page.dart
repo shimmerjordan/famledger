@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
 import '../../data/api/api_client.dart';
+import '../import/import_providers.dart';
 import '../widgets/widgets.dart';
 import 'auth_scaffold.dart';
 
@@ -70,6 +71,26 @@ class _SetupPageState extends ConsumerState<SetupPage> {
       );
       TextInput.finishAutofillContext();
       if (mounted) context.go('/home');
+    } catch (e) {
+      if (mounted) _fail(e);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// 从别的服务器搬过来：装它的导出文件，不用另建账号。
+  Future<void> _importOld() async {
+    if (_busy) return;
+    final file = await ref.read(packageFilePickerProvider)();
+    if (file == null || !mounted) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await ref.read(sessionProvider.notifier).importAtSetup(file.bytes, setupToken: _setupToken.text.trim());
+      ref.read(sessionNoticeProvider.notifier).state = '数据导入好了，用原来的账号密码登录';
+      if (mounted) context.go('/login');
     } catch (e) {
       if (mounted) _fail(e);
     } finally {
@@ -167,6 +188,12 @@ class _SetupPageState extends ConsumerState<SetupPage> {
                 child: CircularProgressIndicator(strokeWidth: 2),
               )
             : const Text('创建家庭'),
+      ),
+      const SizedBox(height: 8),
+      TextButton(
+        key: const ValueKey('setup-import'),
+        onPressed: _busy ? null : _importOld,
+        child: const Text('从旧服务器搬过来：导入导出文件'),
       ),
     ],
   );

@@ -112,6 +112,10 @@ class SessionController extends Notifier<Session?> {
     state = await _repo.login(username, password);
   }
 
+  /// 见 [SessionRepo.importAtSetup]。
+  Future<void> importAtSetup(List<int> bytes, {String? setupToken}) =>
+      _repo.importAtSetup(bytes, setupToken: setupToken);
+
   /// 退出登录顺手清掉本地缓存，换个人登录不会看到上一家的数据。
   ///
   /// 先撤掉排着的会员提醒再删会话：撤到一半进程被杀的话，下次打开还登录着，外壳会接着排（或再退一次）；

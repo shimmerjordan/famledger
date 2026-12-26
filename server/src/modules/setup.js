@@ -40,6 +40,9 @@ function setupTokenAccepted(configured, req, body) {
   return ok;
 }
 
+/** The household exists: the wizard has run. */
+const initialised = (db) => !!db.get('SELECT 1 AS ok FROM members LIMIT 1');
+
 module.exports = (ctx) => {
   const { db, cfg, secret, log } = ctx;
   // Deliberately its own bucket, not the one modules/auth.js uses for login:
@@ -51,9 +54,8 @@ module.exports = (ctx) => {
     // The same predicate `create` uses inside its transaction: any member row
     // means the wizard has run. Disagreeing here would let the app show the
     // wizard on an instance that then answers every submit with 409.
-    const first = db.get('SELECT 1 AS ok FROM members LIMIT 1');
     const name = db.meta('household_name', null);
-    sendJson(res, 200, first ? { needsSetup: false, householdName: name } : { needsSetup: true });
+    sendJson(res, 200, initialised(db) ? { needsSetup: false, householdName: name } : { needsSetup: true });
   }
 
   function create(req, res, reqCtx) {
@@ -80,7 +82,7 @@ module.exports = (ctx) => {
 
     const member = db.tx(() => {
       // Inside the transaction: two clients racing the wizard must not both win.
-      if (db.get('SELECT 1 AS ok FROM members LIMIT 1')) {
+      if (initialised(db)) {
         throw new HttpError(409, 'already_setup', '该家庭账本已经初始化过了');
       }
       const now = db.now();
@@ -116,3 +118,7 @@ module.exports = (ctx) => {
     ],
   };
 };
+
+// modules/backup.js opens `POST /setup/import` on the same terms as the wizard.
+module.exports.initialised = initialised;
+module.exports.setupTokenAccepted = setupTokenAccepted;

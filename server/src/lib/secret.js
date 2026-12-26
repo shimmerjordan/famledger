@@ -1,9 +1,11 @@
 'use strict';
 
 // The instance secret: 32 random bytes in `DATA_DIR/secret.key`, used to sign
-// session tokens and to encrypt AI provider API keys at rest. Losing the file
-// logs everyone out and makes stored keys unreadable, which is why it is
-// created once and never rewritten.
+// session tokens and inbox addresses and to encrypt stored API keys at rest.
+// Losing the file logs everyone out and makes stored keys unreadable, which is
+// why it is created once and only ever replaced by importing another
+// instance's export (modules/backup.js), where the database that was signed
+// with it arrives at the same time.
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -37,6 +39,34 @@ function loadOrCreateSecret(dataDir) {
   throw new Error(`could not create ${file}`);
 }
 
+/**
+ * Take over another instance's key, in two steps: write the new file first (a
+ * full disk then aborts before the database is touched), and put it in place
+ * only once the matching database is in.
+ *
+ * @param {string} hex 64 hex characters
+ * @returns {{commit(live: Buffer, keepAs: string): void, discard(): void}}
+ *   `commit` keeps the old key as `<dataDir>/<keepAs>` and mutates `live` in
+ *   place: every module holds that same Buffer.
+ */
+function stageSecret(dataDir, hex) {
+  const dir = path.resolve(dataDir);
+  const file = path.join(dir, KEY_FILE);
+  const staged = path.join(dir, `.${KEY_FILE}.import`);
+  fs.rmSync(staged, { force: true });
+  fs.writeFileSync(staged, `${hex}\n`, { mode: 0o600 });
+  return {
+    commit(live, keepAs) {
+      fs.copyFileSync(file, path.join(dir, keepAs));
+      fs.renameSync(staged, file);
+      Buffer.from(hex, 'hex').copy(live);
+    },
+    discard() {
+      fs.rmSync(staged, { force: true });
+    },
+  };
+}
+
 /** AES-256-GCM under a key derived from the instance secret. */
 function encKey(secret) {
   return crypto.createHash('sha256').update(secret).update('famledger/enc/v1').digest();
@@ -66,4 +96,4 @@ function decrypt(secret, enc) {
 /** True for values produced by `encrypt` (handy when a column may hold either). */
 const isEncrypted = (v) => typeof v === 'string' && v.startsWith(ENC_PREFIX);
 
-module.exports = { loadOrCreateSecret, encrypt, decrypt, isEncrypted, KEY_FILE };
+module.exports = { loadOrCreateSecret, stageSecret, encrypt, decrypt, isEncrypted, KEY_FILE };

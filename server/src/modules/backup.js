@@ -18,7 +18,13 @@
 // `pre-restore-<stamp>.db` first. The swap is `db.close()` → rename →
 // `db.reopen()` (which re-runs migrations), so the process never restarts.
 //
-// Everything here is admin-only. The WebDAV password and the backup passphrase
+// `GET /backup/export-all` is the moving-house file: the database *and* the
+// instance key, so that logins, inbox addresses and stored API keys carry on on
+// the new server. `POST /backup/import` takes it (or a bare snapshot) back in;
+// `POST /setup/import` does the same on a server nobody has set up yet.
+//
+// Everything here is admin-only, except `/setup/import`, which is open exactly
+// as long as the first-run wizard is. The WebDAV password and the backup passphrase
 // are stored AES-256-GCM-encrypted under `DATA_DIR/secret.key` (lib/secret.js)
 // and are never returned by the API, never logged, and never put in an error
 // message. `GET /backup/config` answers with `hasPassword`/`hasPassphrase`.
@@ -35,8 +41,10 @@ const zlib = require('node:zlib');
 const { HttpError, sendJson, readBody } = require('../lib/router');
 const { swapDatabase, DbSwapError } = require('../lib/db_swap');
 const v = require('../lib/validate');
-const { encrypt, decrypt } = require('../lib/secret');
+const { encrypt, decrypt, stageSecret } = require('../lib/secret');
+const { RateLimiter } = require('../lib/ratelimit');
 const { WebDavClient, WebDavError } = require('../lib/webdav');
+const { initialised, setupTokenAccepted } = require('./setup');
 
 const CONFIG_KEY = 'backup_config';
 const LAST_DAY_KEY = 'backup_last_day';      // a day that is settled: no more attempts
@@ -59,6 +67,7 @@ const WEBDAV_TIMEOUT_MS = 120000;
 const DEFAULT_TICK_MS = 60000;
 
 const DEFAULTS = { remoteDir: '/famledger', hour: 3, keep: 14 };
+const PACKAGE_VERSION = 1;
 
 const sha256hex = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 const pad = (n, w = 2) => String(n).padStart(w, '0');
@@ -144,7 +153,8 @@ function nextRunFrom(now, c, m = {}) {
 }
 
 module.exports = (ctx) => {
-  const { db, secret, log } = ctx;
+  const { db, cfg, secret, log } = ctx;
+  const setupLimiter = new RateLimiter(cfg.setupPerMin);
 
   // One mutual exclusion for every operation that owns the database file:
   // a backup reads it, a restore/import replaces it, and none of the three may
@@ -523,13 +533,16 @@ module.exports = (ctx) => {
   }
 
   /** A consistent gzipped copy of the live database. */
-  function snapshotBytes() {
+  const snapshotBytes = () => zlib.gzipSync(snapshotRaw(), { level: 9 });
+
+  /** The same, uncompressed. */
+  function snapshotRaw() {
     const tmp = path.join(db.dataDir, `.snapshot-${process.pid}-${crypto.randomBytes(4).toString('hex')}.db`);
     try {
       fs.rmSync(tmp, { force: true });
       // VACUUM INTO takes no parameters — quote the path the SQL way.
       db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
-      return zlib.gzipSync(fs.readFileSync(tmp), { level: 9 });
+      return fs.readFileSync(tmp);
     } finally {
       fs.rmSync(tmp, { force: true });
       fs.rmSync(`${tmp}-wal`, { force: true });
@@ -708,8 +721,30 @@ module.exports = (ctx) => {
   }
 
   /**
-   * Verify → decrypt → gunzip → integrity-check → swap the live file.
-   * @returns {{preRestoreCopy:string, bytes:number}}
+   * The `export-all` envelope, or null when the payload is a bare database.
+   * @returns {{database:Buffer, secretKey:string}|null}
+   */
+  function readPackage(raw) {
+    if (raw[0] !== 0x7b) return null; // '{' — an SQLite file starts with 'S'
+    let p = null;
+    try {
+      p = JSON.parse(raw.toString('utf8'));
+    } catch {
+      /* judged below */
+    }
+    const bad = () => new HttpError(400, 'bad_snapshot', '这不是 famledger 的导出文件，或者文件不完整');
+    if (!v.isObject(p) || p.app !== 'famledger' || p.kind !== 'full') throw bad();
+    if (p.formatVersion > PACKAGE_VERSION || p.schemaVersion > schemaVersion()) {
+      throw new HttpError(400, 'snapshot_too_new', '这个文件是更新版本的服务器导出的，请先升级这台服务器');
+    }
+    if (typeof p.database !== 'string' || !/^[0-9a-f]{64}$/i.test(p.secretKey)) throw bad();
+    return { database: Buffer.from(p.database, 'base64'), secretKey: p.secretKey.toLowerCase() };
+  }
+
+  /**
+   * Verify → decrypt → gunzip → integrity-check → swap the live file (and, for
+   * a whole-instance export, the key that goes with it).
+   * @returns {{preRestoreCopy:string, bytes:number, full:boolean}}
    */
   function applySnapshot(payload, { manifest = null, passphrase = null } = {}) {
     if (manifest && typeof manifest.sha256 === 'string' && manifest.sha256 !== sha256hex(payload)) {
@@ -729,26 +764,33 @@ module.exports = (ctx) => {
       throw new HttpError(400, 'bad_snapshot', '备份文件不是 gzip 格式');
     }
 
+    const pkg = readPackage(raw);
+    if (pkg) raw = pkg.database;
+
     const stamp = nextStamp();
     const candidate = path.join(db.dataDir, `.restore-${stamp}.db`);
     fs.writeFileSync(candidate, raw, { mode: 0o600 });
 
+    let key = null;
     let out;
     try {
+      key = pkg && stageSecret(db.dataDir, pkg.secretKey);
       // Every way this can go wrong — and what it must and must not overwrite
       // on the way out — lives in lib/db_swap.js.
       out = swapDatabase({ db, dataDir: db.dataDir, candidatePath: candidate, stamp, log });
     } catch (e) {
       fs.rmSync(candidate, { force: true });
+      key?.discard();
       if (e instanceof DbSwapError) {
         if (e.code === 'bad_snapshot') throw new HttpError(400, 'bad_snapshot', e.message);
         throw new HttpError(500, 'restore_failed', e.message);
       }
       throw e;
     }
+    key?.commit(secret, `pre-restore-${stamp}.secret.key`);
     db.setMeta('epoch', crypto.randomUUID()); // 见 changes.js
     reapStaleRuns('中断：数据库已被恢复覆盖');
-    return { preRestoreCopy: out.preRestoreCopy, bytes: raw.length };
+    return { preRestoreCopy: out.preRestoreCopy, bytes: raw.length, full: !!key };
   }
 
   async function restore(req, res, reqCtx) {
@@ -789,7 +831,7 @@ module.exports = (ctx) => {
     }
   }
 
-  /** Raw `.db.gz` / `.db.gz.enc` upload — the same pipeline, different source. */
+  /** Raw upload (`export-all`, `.db.gz` or `.db.gz.enc`) — the same pipeline, different source. */
   async function importSnapshot(req, res) {
     acquire('import');
     try {
@@ -798,22 +840,68 @@ module.exports = (ctx) => {
       const c = config();
       const out = applySnapshot(payload, { passphrase: reveal(c.encryption.passphraseEnc) });
       log.info('backup', `restored from an uploaded snapshot (${out.bytes} bytes), previous database kept as ${out.preRestoreCopy}`);
-      sendJson(res, 200, { ok: true, restoredFrom: 'upload', bytes: payload.length, preRestoreCopy: out.preRestoreCopy });
+      sendJson(res, 200, { ok: true, restoredFrom: 'upload', bytes: payload.length, full: out.full, preRestoreCopy: out.preRestoreCopy });
     } finally {
       busy = null;
     }
   }
 
-  function exportSnapshot(req, res) {
-    const gz = snapshotBytes();
-    const name = `famledger-${nextStamp()}.db.gz`;
+  /**
+   * POST /setup/import — moving to a new server: take the old one's export
+   * instead of creating a household first. Open only while there is no
+   * household, under the same token as the wizard.
+   */
+  async function importAtSetup(req, res, reqCtx) {
+    if (!setupLimiter.allow(reqCtx.ip)) throw new HttpError(429, 'rate_limited', '初始化尝试过于频繁，请稍后再试');
+    if (!setupTokenAccepted(cfg.setupToken, req, {})) {
+      log.warn('backup', `rejected setup import from ${reqCtx.ip} (bad setup token)`);
+      throw new HttpError(403, 'forbidden', '初始化令牌不正确');
+    }
+    const assertEmpty = () => {
+      if (initialised(db)) throw new HttpError(409, 'already_setup', '该家庭账本已经初始化过了');
+    };
+    assertEmpty();
+    acquire('import');
+    try {
+      const payload = await readBody(req, MAX_IMPORT);
+      if (!payload || payload.length === 0) throw new HttpError(400, 'empty_body', '没有收到备份内容');
+      assertEmpty(); // the wizard may have run while the file was uploading
+      const out = applySnapshot(payload);
+      log.info('backup', `new instance imported from an uploaded export (${out.bytes} bytes, full=${out.full})`);
+      sendJson(res, 200, { ok: true, full: out.full, householdName: db.meta('household_name', null) });
+    } finally {
+      busy = null;
+    }
+  }
+
+  function download(res, bytes, name) {
     res.writeHead(200, {
       'content-type': 'application/gzip',
-      'content-length': gz.length,
+      'content-length': bytes.length,
       'content-disposition': `attachment; filename="${name}"`,
       'cache-control': 'no-store',
     });
-    res.end(gz);
+    res.end(bytes);
+  }
+
+  function exportSnapshot(req, res) {
+    download(res, snapshotBytes(), `famledger-${nextStamp()}.db.gz`);
+  }
+
+  /** The whole instance in one file. Whoever holds it holds the ledger. */
+  function exportAll(req, res) {
+    const pkg = {
+      app: 'famledger',
+      kind: 'full',
+      formatVersion: PACKAGE_VERSION,
+      createdAt: new Date().toISOString(),
+      schemaVersion: schemaVersion(),
+      secretKey: secret.toString('hex'),
+      database: snapshotRaw().toString('base64'),
+    };
+    const gz = zlib.gzipSync(Buffer.from(JSON.stringify(pkg), 'utf8'), { level: 9 });
+    log.info('backup', `whole-instance export (${gz.length} bytes)`);
+    download(res, gz, `famledger-all-${nextStamp()}.json.gz`);
   }
 
   // ------------------------------------------------------------------ schedule
@@ -858,7 +946,9 @@ module.exports = (ctx) => {
       { method: 'GET', pattern: '/backup/status', handler: status, auth: 'admin', maxBody: 0 },
       { method: 'POST', pattern: '/backup/restore', handler: restore, auth: 'admin' },
       { method: 'GET', pattern: '/backup/export', handler: exportSnapshot, auth: 'admin', maxBody: 0 },
+      { method: 'GET', pattern: '/backup/export-all', handler: exportAll, auth: 'admin', maxBody: 0 },
       { method: 'POST', pattern: '/backup/import', handler: importSnapshot, auth: 'admin', maxBody: 0 },
+      { method: 'POST', pattern: '/setup/import', handler: importAtSetup, auth: 'none', maxBody: 0 },
     ],
     start() {
       reapStaleRuns('中断：服务重启');

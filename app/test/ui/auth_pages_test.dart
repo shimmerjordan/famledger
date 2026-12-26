@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:famledger/app/providers.dart';
 import 'package:famledger/app/theme.dart';
@@ -8,6 +9,7 @@ import 'package:famledger/platform/perk_notifications.dart';
 import 'package:famledger/ui/auth/connect_page.dart';
 import 'package:famledger/ui/auth/login_page.dart';
 import 'package:famledger/ui/auth/setup_page.dart';
+import 'package:famledger/ui/import/import_providers.dart';
 import 'package:famledger/ui/widgets/widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -40,6 +42,12 @@ class _Server {
         return reply(200, {'ok': true});
       case '/api/v1/setup/status':
         return reply(200, {'needsSetup': needsSetup, if (!needsSetup) 'householdName': '测试家庭'});
+      case '/api/v1/setup/import':
+        if (setupToken.isNotEmpty && req.headers['x-setup-token'] != setupToken) {
+          return reply(403, {'error': {'code': 'forbidden', 'message': '初始化令牌不正确'}});
+        }
+        needsSetup = false;
+        return reply(200, {'ok': true, 'full': true});
       case '/api/v1/setup':
         final sent = (jsonDecode(req.body) as Map)['setupToken'] ?? '';
         if (setupToken.isNotEmpty && sent != setupToken) {
@@ -62,6 +70,7 @@ Future<void> _pump(
   String? origin,
   String? remembered,
   double textScale = 1,
+  ImportFilePicker? pick,
 }) async {
   tester.view.physicalSize = const Size(390, 844);
   tester.view.devicePixelRatio = 1;
@@ -86,6 +95,7 @@ Future<void> _pump(
         secureStoreProvider.overrideWithValue(secure),
         sessionRepoProvider.overrideWithValue(session),
         pageOriginProvider.overrideWithValue(origin),
+        if (pick != null) packageFilePickerProvider.overrideWithValue(pick),
         perkNotificationSchedulerProvider.overrideWithValue(
           const UnsupportedPerkNotificationScheduler(PerkPushBlock.desktop),
         ),
@@ -219,6 +229,33 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('首页'), findsOneWidget);
       expect(server.body('/api/v1/setup')['displayName'], '妈妈');
+    });
+
+    testWidgets('从旧服务器搬过来：选导出文件传上去，回登录页说一声', (tester) async {
+      final server = _Server()..setupToken = 's3cret';
+      await _pump(
+        tester,
+        server,
+        at: '/setup',
+        remembered: 'http://nas.local:48090',
+        pick: () async => PickedImportFile(name: 'famledger-all.json.gz', bytes: Uint8List.fromList([31, 139, 1])),
+      );
+      Future<void> tapImport() async {
+        final button = find.byKey(const ValueKey('setup-import'));
+        await tester.ensureVisible(button);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      }
+
+      await tapImport();
+      expect(find.text('这台服务器设了初始化口令，填上再试。'), findsOneWidget);
+
+      await tester.enterText(_field('初始化口令'), 's3cret');
+      await tapImport();
+      final sent = server.requests.lastWhere((r) => r.url.path == '/api/v1/setup/import');
+      expect(sent.bodyBytes, [31, 139, 1]);
+      expect(sent.headers['x-setup-token'], 's3cret');
+      expect(find.text('数据导入好了，用原来的账号密码登录'), findsOneWidget);
     });
 
     testWidgets('窄屏大字号不溢出', (tester) async {

@@ -46,6 +46,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 - 数据在容器的 `/data` 里，有两个文件：`famledger.db` 和 `secret.key`。**`secret.key` 要和数据库一起备份**，丢了它全家要重新登录，库里加密存的密钥也解不开了。
 - 数据想放到自己的目录，用 `FL_DATA_PATH=<目录>` 启动就行。目录不用先建也不用 chown，容器会自动把属主改成 1000。
+- 换服务器：旧服务器上「我的 → 备份与恢复 → 导出全部数据」，新服务器第一次打开时点「从旧服务器搬过来」选这个文件。账号密码、iPhone 快捷指令的收件地址、存着的 AI 密钥照旧，地址不变的话手机也不用重新登录。文件里有服务器密钥，搬完删掉，旧服务器停掉。
 - **只能用本地磁盘**，不要挂 NFS/SMB，SQLite 在网络盘上可能坏库。
 - 公网访问用 Cloudflare Tunnel，配置示例见 [`deploy/cloudflared-ingress.example.yml`](deploy/cloudflared-ingress.example.yml)。
 - 要是先暴露到公网再初始化，务必设置 `SETUP_TOKEN`，否则谁先打开谁就是管理员。

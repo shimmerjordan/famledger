@@ -9,7 +9,7 @@ import '../../app/providers.dart';
 import '../api/api_client.dart';
 import '../models/models.dart';
 
-/// WebDAV 备份：配置、手动备份、远端列表、恢复、导出到本机。
+/// WebDAV 备份：配置、手动备份、远端列表、恢复；整机导出和导入（换服务器用）。
 class BackupRepo {
   BackupRepo(this._api, {http.Client? client})
     : _client = client ?? http.Client(),
@@ -17,7 +17,7 @@ class BackupRepo {
 
   final ApiClient _api;
 
-  /// `/backup/export` 是二进制，不走 ApiClient 的 JSON 通道。
+  /// 导出是二进制，不走 ApiClient 的 JSON 通道。
   final http.Client _client;
   final bool _ownsClient;
 
@@ -83,9 +83,9 @@ class BackupRepo {
   Future<BackupRestoreResult> restore(String name) async =>
       BackupRestoreResult.fromJson(await _api.post('/backup/restore', {'name': name}));
 
-  /// 拉一份完整快照的字节（`application/gzip`）。
+  /// 拉整机导出：数据库和服务器密钥在一个文件里，换服务器靠它。
   Future<BackupExport> export() async {
-    final request = http.Request('GET', _api.uri('/backup/export'));
+    final request = http.Request('GET', _api.uri('/backup/export-all'));
     request.headers['accept'] = 'application/gzip';
     final token = _api.token;
     if (token != null && token.isNotEmpty) {
@@ -106,6 +106,9 @@ class BackupRepo {
       filename: _filenameOf(response.headers['content-disposition']),
     );
   }
+
+  /// 用导出的文件（整机导出，或旧版的 `.db.gz`）换掉服务器上现在的全部数据。
+  Future<void> importAll(List<int> bytes) => _api.upload('/backup/import', bytes);
 
   /// 把导出的快照交给系统：移动端弹分享面板，Web 直接下载。
   ///
@@ -132,15 +135,15 @@ class BackupRepo {
     if (_ownsClient) _client.close();
   }
 
-  /// `attachment; filename="famledger-20260913-030000.db.gz"`
+  /// `attachment; filename="famledger-all-20260913-030000.json.gz"`
   static String _filenameOf(String? disposition) {
     final match = RegExp('filename="?([^";]+)"?').firstMatch(disposition ?? '');
     final name = match?.group(1)?.trim();
     if (name != null && name.isNotEmpty) return name;
     final now = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
-    return 'famledger-${now.year}${two(now.month)}${two(now.day)}'
-        '-${two(now.hour)}${two(now.minute)}${two(now.second)}.db.gz';
+    return 'famledger-all-${now.year}${two(now.month)}${two(now.day)}'
+        '-${two(now.hour)}${two(now.minute)}${two(now.second)}.json.gz';
   }
 
   static ApiException _errorFrom(http.Response response) {

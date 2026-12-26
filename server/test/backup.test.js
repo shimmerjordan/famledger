@@ -13,6 +13,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const zlib = require('node:zlib');
 
 const { startServer, api } = require('./helpers');
 const { WebDavClient } = require('../src/lib/webdav');
@@ -860,6 +861,128 @@ test('POST /backup/import 接受 FLBK1 加密包，坏包被拒', async (t) => {
   const r = await post(Buffer.from('not a snapshot at all'));
   assert.equal(r.status, 400, await r.text());
   assert.equal((await a.get('/members', { token })).status, 200);
+});
+
+// ---------------------------------------------------------------- 整机搬家
+
+async function exportAll(srv, token) {
+  const r = await fetch(`${srv.base}/api/v1/backup/export-all`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('cache-control'), 'no-store');
+  assert.match(r.headers.get('content-disposition'), /^attachment; filename="famledger-all-\d{8}-\d{6}\.json\.gz"$/);
+  return Buffer.from(await r.arrayBuffer());
+}
+
+/** @returns {Promise<{status:number, json:any}>} */
+async function upload(srv, route, body, headers = {}) {
+  const r = await fetch(`${srv.base}/api/v1${route}`, { method: 'POST', headers: { 'content-type': 'application/gzip', ...headers }, body });
+  return { status: r.status, json: await r.json() };
+}
+
+const keyFile = (srv) => fs.readFileSync(path.join(srv.dataDir, 'secret.key'), 'utf8');
+
+test('整机导出装到一台全新服务器：账号、登录状态、收件地址、AI 密钥都照旧', async (t) => {
+  const { srv, a, token } = await fixture(t);
+  const ai = await a.post('/ai/providers', { name: 'p', kind: 'openai', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'sk-moving-4321', model: 'm' }, { token });
+  assert.ok(ai.status < 300, ai.text);
+  const inbox = (await a.get('/inbox', { token })).json.token;
+  const pack = await exportAll(srv, token);
+
+  const fresh = await startServer();
+  t.after(() => fresh.stop());
+  const before = keyFile(fresh);
+  const done = await upload(fresh, '/setup/import', pack);
+  assert.equal(done.status, 200, JSON.stringify(done.json));
+  assert.deepEqual(done.json, { ok: true, full: true, householdName: '小明家' });
+
+  const b = api(fresh.base);
+  assert.deepEqual((await b.get('/setup/status')).json, { needsSetup: false, householdName: '小明家' });
+  assert.equal(keyFile(fresh), keyFile(srv), '密钥跟着数据走');
+  assert.notEqual(keyFile(fresh), before);
+  // 手机上的令牌、快捷指令里的地址不用换
+  assert.equal((await b.get('/members', { token })).status, 200);
+  const hint = await b.raw('GET', `/api/v1/inbox/${inbox}`);
+  assert.equal(hint.status, 200, hint.text);
+  assert.equal((await b.get('/ai/providers', { token })).json.items[0].keyTail, '4321');
+  assert.equal((await b.post('/auth/login', { username: 'admin', password: 'hunter22' })).status, 200);
+  // 重启以后还是这把密钥
+  await fresh.stop();
+  const again = await startServer({ DATA_DIR: fresh.dataDir });
+  t.after(() => again.stop());
+  assert.equal((await api(again.base).get('/members', { token })).status, 200);
+
+  // 建过家以后这个入口就关了
+  const closed = await upload(again, '/setup/import', pack);
+  assert.equal(closed.status, 409);
+  assert.equal(closed.json.error.code, 'already_setup');
+});
+
+test('管理员把整机导出装进一台在用的服务器：换成对方的数据和密钥，原来的留底', async (t) => {
+  const source = await fixture(t);
+  await source.a.post('/members', { username: 'grandma', password: 'hunter22', displayName: '外婆' }, { token: source.token });
+  const pack = await exportAll(source.srv, source.token);
+
+  const target = await fixture(t);
+  const before = keyFile(target.srv);
+  const done = await upload(target.srv, '/backup/import', pack, { authorization: `Bearer ${target.token}` });
+  assert.equal(done.status, 200, JSON.stringify(done.json));
+  assert.equal(done.json.full, true);
+
+  // 原来那台上发的令牌不认了，对方的认
+  assert.equal((await target.a.get('/members', { token: target.token })).status, 401);
+  const list = await target.a.get('/members', { token: source.token });
+  assert.deepEqual(list.json.items.map((m) => m.username).sort(), ['admin', 'grandma']);
+  const kept = fs.readdirSync(target.srv.dataDir).filter((f) => f.startsWith('pre-restore-'));
+  assert.equal(kept.filter((f) => f.endsWith('.db')).length, 1, kept.join());
+  const oldKey = kept.find((f) => f.endsWith('.secret.key'));
+  assert.equal(fs.readFileSync(path.join(target.srv.dataDir, oldKey), 'utf8'), before);
+});
+
+test('只导数据库的旧导出不动密钥', async (t) => {
+  const { srv, token } = await fixture(t);
+  const r = await fetch(`${srv.base}/api/v1/backup/export`, { headers: { authorization: `Bearer ${token}` } });
+  const fresh = await startServer();
+  t.after(() => fresh.stop());
+  const before = keyFile(fresh);
+  const done = await upload(fresh, '/setup/import', Buffer.from(await r.arrayBuffer()));
+  assert.equal(done.status, 200, JSON.stringify(done.json));
+  assert.equal(done.json.full, false);
+  assert.equal(keyFile(fresh), before);
+});
+
+test('整机导出：只有管理员能拿；初始化口令照样管用；坏文件什么都不改', async (t) => {
+  const { srv, a, token } = await fixture(t);
+  await a.post('/members', { username: 'kid', password: 'hunter22', displayName: '小孩' }, { token });
+  const kid = (await a.post('/auth/login', { username: 'kid', password: 'hunter22' })).json.token;
+  assert.equal((await a.get('/backup/export-all', { token: kid })).status, 403);
+  assert.equal((await a.get('/backup/export-all')).status, 401);
+  const pack = await exportAll(srv, token);
+
+  // 默认一分钟只给试 5 次，这里要连着试好几种坏文件
+  const locked = await startServer({ SETUP_TOKEN: 'let-me-in', SETUP_PER_MIN: '20' });
+  t.after(() => locked.stop());
+  const before = keyFile(locked);
+  assert.equal((await upload(locked, '/setup/import', pack)).status, 403);
+
+  const open = JSON.parse(zlib.gunzipSync(pack));
+  const gz = (o) => zlib.gzipSync(JSON.stringify(o));
+  const auth = { 'x-setup-token': 'let-me-in' };
+  for (const [body, code] of [
+    [gz({ ...open, app: 'other' }), 'bad_snapshot'],
+    [gz({ ...open, secretKey: 'zz' }), 'bad_snapshot'],
+    [gz({ ...open, database: Buffer.from('nope').toString('base64') }), 'bad_snapshot'],
+    [gz({ ...open, schemaVersion: 9999 }), 'snapshot_too_new'],
+  ]) {
+    const bad = await upload(locked, '/setup/import', body, auth);
+    assert.equal(bad.status, 400, JSON.stringify(bad.json));
+    assert.equal(bad.json.error.code, code);
+  }
+  assert.equal(keyFile(locked), before);
+  assert.deepEqual(fs.readdirSync(locked.dataDir).filter((f) => f.startsWith('.')), [], '不留半截文件');
+  assert.deepEqual((await api(locked.base).get('/setup/status')).json, { needsSetup: true });
+
+  const ok = await upload(locked, '/setup/import', pack, auth);
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
 });
 
 // ---------------------------------------------------------------- 调度

@@ -128,6 +128,10 @@ class ApiClient {
 
   Future<Map<String, dynamic>> delete(String path) => _send('DELETE', path);
 
+  /// 把一个文件原样 `POST` 上去（导入迁移包）。慢网下几 MB 要传一会儿，超时给得宽。
+  Future<Map<String, dynamic>> upload(String path, List<int> bytes, {Map<String, String>? headers}) =>
+      _send('POST', path, bytes: bytes, headers: headers, timeout: const Duration(minutes: 3));
+
   /// `POST` 一个流式接口（AI 对话/月报），逐个吐出 SSE 事件。
   Stream<SseEvent> sse(String path, Object? body) async* {
     final request = http.Request('POST', uri(path));
@@ -200,6 +204,8 @@ class ApiClient {
     Map<String, String>? query,
     Object? body,
     bool hasBody = false,
+    List<int>? bytes,
+    Map<String, String>? headers,
     Duration? timeout,
   }) async {
     final request = http.Request(method, uri(path, query));
@@ -210,7 +216,11 @@ class ApiClient {
     if (hasBody) {
       request.headers['content-type'] = 'application/json; charset=utf-8';
       request.body = jsonEncode(body ?? const <String, dynamic>{});
+    } else if (bytes != null) {
+      request.headers['content-type'] = 'application/octet-stream';
+      request.bodyBytes = bytes;
     }
+    if (headers != null) request.headers.addAll(headers);
 
     final http.Response response;
     try {

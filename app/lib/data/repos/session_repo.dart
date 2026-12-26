@@ -175,6 +175,14 @@ class SessionRepo {
     return _persist(res);
   }
 
+  /// 空服务器上直接装旧服务器的整机导出（服务端只在还没建家时开放）。账号也在文件里，装完去登录。
+  Future<void> importAtSetup(List<int> bytes, {String? setupToken}) async {
+    await _call((api) => api.upload('/setup/import', bytes, headers: {
+      if (setupToken != null && setupToken.isNotEmpty) 'x-setup-token': setupToken,
+    }));
+    _needsSetup = false;
+  }
+
   Future<Session> login(String username, String password) async {
     final res = await _call(
       (api) => api.post('/auth/login', {

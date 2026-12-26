@@ -21,20 +21,27 @@ const List<String> kImportExtensions = ['csv', 'xlsx', 'zip'];
 
 /// 网页上拿不到路径，只能要字节。
 final importFilePickerProvider = Provider<ImportFilePicker>(
-  (ref) => () async {
-    final result = await FilePicker.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: kImportExtensions,
-      withData: true,
-    );
-    final file = result == null || result.files.isEmpty
-        ? null
-        : result.files.first;
-    final bytes = file?.bytes;
-    if (file == null || bytes == null) return null;
-    return PickedImportFile(name: file.name, bytes: bytes);
-  },
+  (ref) => () => _pick(FileType.custom, kImportExtensions),
 );
+
+/// 整机导出文件（换服务器用）。不按扩展名过滤：安卓的选择器认 `.gz` 不稳。
+final packageFilePickerProvider = Provider<ImportFilePicker>(
+  (ref) => () => _pick(FileType.any, null),
+);
+
+Future<PickedImportFile?> _pick(FileType type, List<String>? extensions) async {
+  final result = await FilePicker.pickFiles(
+    type: type,
+    allowedExtensions: extensions,
+    withData: true,
+  );
+  final file = result == null || result.files.isEmpty
+      ? null
+      : result.files.first;
+  final bytes = file?.bytes;
+  if (file == null || bytes == null) return null;
+  return PickedImportFile(name: file.name, bytes: bytes);
+}
 
 final importUrlOpenerProvider = Provider<Future<bool> Function(Uri)>(
   (ref) =>

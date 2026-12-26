@@ -7,6 +7,7 @@ import '../../app/theme.dart';
 import '../../core/dates.dart';
 import '../../data/models/models.dart';
 import '../../data/repos/backup_repo.dart';
+import '../import/import_providers.dart';
 import '../widgets/widgets.dart';
 
 /// 网盘上的备份先列这么几份，再往前的点「再看」。
@@ -40,6 +41,7 @@ class _BackupPageState extends ConsumerState<BackupPage> {
   bool _testing = false;
   bool _running = false;
   bool _exporting = false;
+  bool _importing = false;
   String? _restoring;
 
   String? _formError;
@@ -51,6 +53,7 @@ class _BackupPageState extends ConsumerState<BackupPage> {
   String? _restoreError;
   String? _exportNote;
   String? _exportError;
+  String? _importError;
   bool _allItems = false;
 
   @override
@@ -249,13 +252,60 @@ class _BackupPageState extends ConsumerState<BackupPage> {
       await repo.shareExport(snapshot);
       if (!mounted) return;
       setState(() {
-        _exportNote = '已导出 ${snapshot.filename} · ${formatBytes(snapshot.size)}';
+        _exportNote = '已导出 ${snapshot.filename} · ${formatBytes(snapshot.size)}。里面有服务器密钥，搬完记得删掉';
       });
     } catch (e) {
       if (mounted) setState(() => _exportError = describeError(e));
     } finally {
       if (mounted) setState(() => _exporting = false);
     }
+  }
+
+  Future<void> _import() async {
+    final file = await ref.read(packageFilePickerProvider)();
+    if (file == null || !mounted) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('换掉现在的全部数据？'),
+        content: Text(
+          '服务器上的整本账换成「${file.name}」里的那份，账号和密码也跟着换。\n\n'
+          '换之前服务器先把现在的数据库另存成 pre-restore-*.db 放在数据目录里。\n\n'
+          '导完要重新登录。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('确认导入'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _importing = true;
+      _importError = null;
+    });
+    final session = ref.read(sessionProvider.notifier);
+    final notice = ref.read(sessionNoticeProvider.notifier);
+    try {
+      await ref.read(backupRepoProvider).importAll(file.bytes);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _importing = false;
+          _importError = describeError(e);
+        });
+      }
+      return;
+    }
+    // 数据整个换了（账号多半也换了）：清掉本机缓存，回登录页重新登。
+    await session.logout();
+    notice.state = '数据导入好了，用导出那台服务器上的账号密码登录';
   }
 
   Future<void> _restore(BackupItem item) async {
@@ -362,7 +412,7 @@ class _BackupPageState extends ConsumerState<BackupPage> {
     );
   }
 
-  bool get _busy => _saving || _running || _restoring != null;
+  bool get _busy => _saving || _running || _importing || _restoring != null;
 
   static Widget _inset(Widget child) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
@@ -398,7 +448,7 @@ class _BackupPageState extends ConsumerState<BackupPage> {
     const SizedBox(height: 16),
     _saveRow(status),
     const SizedBox(height: LedgerLayout.groupGap),
-    _exportRow(),
+    ..._moveRows(),
   ];
 
   // —— 配好了 ——
@@ -447,7 +497,7 @@ class _BackupPageState extends ConsumerState<BackupPage> {
           const SizedBox(height: LedgerLayout.itemGap),
         ],
       ),
-      _exportRow(),
+      ..._moveRows(),
       ..._listSection(status.valueOrNull?.lastRun),
     ];
   }
@@ -688,21 +738,41 @@ class _BackupPageState extends ConsumerState<BackupPage> {
     );
   }
 
+  /// 换服务器：整本账导成一个文件，到新服务器上导进去。
+  List<Widget> _moveRows() => [_exportRow(), _importRow()];
+
+  Widget _importRow() {
+    final theme = Theme.of(context);
+    return ListTile(
+      key: const ValueKey('backup-import'),
+      contentPadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
+      leading: const Icon(Icons.upload_outlined),
+      title: const Text('导入全部数据'),
+      subtitle: Text(
+        _importError ?? (_importing ? '正在导入…' : '用导出的文件换掉现在的数据'),
+        style: theme.textTheme.bodySmall?.copyWith(color: _importError == null ? null : theme.colorScheme.error),
+      ),
+      onTap: () {
+        if (!_busy && !_exporting) _import();
+      },
+    );
+  }
+
   Widget _exportRow() {
     final theme = Theme.of(context);
     final (text, color) = switch ((_exportError, _exportNote)) {
       (final error?, _) => (error, theme.colorScheme.error),
       (_, final note?) => (note, LedgerColors.of(context).income),
-      _ => (_exporting ? '正在导出…' : '下载整本账到这台设备，不经过网盘', null),
+      _ => (_exporting ? '正在导出…' : '整本账和服务器密钥打成一个文件，换服务器时用', null),
     };
     return ListTile(
       key: const ValueKey('backup-export'),
       contentPadding: const EdgeInsets.symmetric(horizontal: LedgerLayout.pagePadding),
       leading: const Icon(Icons.download_outlined),
-      title: const Text('导出到本机'),
+      title: const Text('导出全部数据'),
       subtitle: Text(text, style: theme.textTheme.bodySmall?.copyWith(color: color)),
       onTap: () {
-        if (!_exporting) _export();
+        if (!_exporting && !_importing) _export();
       },
     );
   }

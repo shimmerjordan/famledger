@@ -315,7 +315,7 @@ void main() {
     });
   });
 
-  group('导出到本机', () {
+  group('整机导出和导入', () {
     test('带鉴权取二进制，文件名从 content-disposition 来', () async {
       late http.BaseRequest seen;
       final repo = repoWith(
@@ -335,13 +335,13 @@ void main() {
 
       final snapshot = await repo.export();
 
-      expect(seen.url.path, '/api/v1/backup/export');
+      expect(seen.url.path, '/api/v1/backup/export-all');
       expect(seen.headers['authorization'], 'Bearer tok');
       expect(snapshot.filename, 'famledger-20260913-101500.db.gz');
       expect(snapshot.size, 8);
     });
 
-    test('服务端没给文件名就自己编一个 .db.gz', () async {
+    test('服务端没给文件名就自己编一个 .json.gz', () async {
       final repo = repoWith(
         MockClient((request) async => http.Response.bytes([1, 2], 200)),
       );
@@ -349,7 +349,7 @@ void main() {
       final snapshot = await repo.export();
 
       expect(snapshot.filename, startsWith('famledger-'));
-      expect(snapshot.filename, endsWith('.db.gz'));
+      expect(snapshot.filename, endsWith('.json.gz'));
     });
 
     test('导出失败时把错误体翻成 ApiException', () async {
@@ -370,6 +370,24 @@ void main() {
         ),
       );
     });
+  });
+
+  test('导入：文件原样发给 /backup/import，带着令牌', () async {
+    late http.Request seen;
+    final repo = repoWith(
+      MockClient((request) async {
+        seen = request;
+        return jsonResponse({'ok': true});
+      }),
+    );
+
+    await repo.importAll([31, 139, 8, 0, 9]);
+
+    expect(seen.method, 'POST');
+    expect(seen.url.path, '/api/v1/backup/import');
+    expect(seen.headers['authorization'], 'Bearer tok');
+    expect(seen.headers['content-type'], startsWith('application/octet-stream'));
+    expect(seen.bodyBytes, [31, 139, 8, 0, 9]);
   });
 
   group('文件大小', () {

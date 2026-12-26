@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:famledger/app/providers.dart';
 import 'package:famledger/app/theme.dart';
@@ -15,6 +16,7 @@ import 'package:famledger/ui/ai/ai_controls.dart';
 import 'package:famledger/ui/ai/ai_report_page.dart';
 import 'package:famledger/ui/ai/ai_chat_page.dart';
 import 'package:famledger/ui/ai/simple_markdown.dart';
+import 'package:famledger/ui/import/import_providers.dart';
 import 'package:famledger/ui/settings/ai_provider_form.dart';
 import 'package:famledger/ui/settings/ai_providers_page.dart';
 import 'package:famledger/ui/settings/backup_page.dart';
@@ -140,6 +142,12 @@ class FakeBackupRepo extends BackupRepo {
   final BackupConfig? configAfterRestore;
 
   String? restored;
+
+  /// 「导入全部数据」传上来的字节。
+  List<int>? imported;
+
+  @override
+  Future<void> importAll(List<int> bytes) async => imported = bytes;
 
   /// 最近一次「测试连接」收到的表单值。
   Map<String, String>? tested;
@@ -1281,6 +1289,40 @@ void main() {
       await openSettings(tester);
       expect(tester.takeException(), isNull);
       expect(find.text('测试连接'), findsOneWidget);
+    });
+
+    testWidgets('导入全部数据：说清楚会换掉什么，确认了才传，传完退出登录并说一声', (tester) async {
+      final repo = FakeBackupRepo(config_: config, status_: fine);
+      final container = await boot(
+        overrides: [
+          backupRepoProvider.overrideWithValue(repo),
+          packageFilePickerProvider.overrideWithValue(
+            () async => PickedImportFile(name: 'famledger-all-1.json.gz', bytes: Uint8List.fromList([1, 2, 3])),
+          ),
+        ],
+      );
+      tester.view.physicalSize = const Size(400, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await pumpIn(tester, container, const BackupPage());
+      await tester.pumpAndSettle();
+      expect(find.text('导出全部数据'), findsOneWidget);
+
+      await tester.tap(find.text('导入全部数据'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('famledger-all-1.json.gz'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(repo.imported, isNull);
+
+      await tester.tap(find.text('导入全部数据'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认导入'));
+      await tester.pumpAndSettle();
+      expect(repo.imported, [1, 2, 3]);
+      expect(container.read(sessionProvider), isNull);
+      expect(container.read(sessionNoticeProvider), '数据导入好了，用导出那台服务器上的账号密码登录');
     });
 
     testWidgets('不是管理员就直说「只有管理员能配置备份」', (tester) async {
