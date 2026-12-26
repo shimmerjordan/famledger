@@ -245,6 +245,24 @@ const LEFT = /(?:余额|额度|结余|结存)\D{0,8}(\d[\d,.]*)/;
 const writes = (row, re) => (row.raw_text || '').match(re)?.slice(1).map((n) => Number(n.replaceAll(',', ''))).join(':');
 /** 两条都写了，写得不一样。 */
 const differs = (a, b, re) => { const [x, y] = [writes(a, re), writes(b, re)]; return !!x && !!y && x !== y; };
+/** 本地墙上时间距离当天零点过了多少毫秒。 */
+const intoDayMs = (iso) => Date.parse(iso.replace(/(?:Z|[+-]\d{2}:\d{2})$/, 'Z')) - Date.parse(`${dayOf(iso)}T00:00:00Z`);
+/**
+ * 两条说的是不是同一天（至少有一条只写了日子，没写几点）。
+ * 零点前几秒付款，钱包通知过了零点才到、银行那条只写了前一天（或者表差一两分钟，银行记了第二天），也算同一天。
+ */
+function sameCalendarDay(a, b, onlyA = isDayOnly(a), onlyB = isDayOnly(b)) {
+  const [da, db] = [dayOf(a.occurred_at), dayOf(b.occurred_at)];
+  if (da === db) return true;
+  if (onlyA === onlyB) return false;
+  const [dated, timed] = onlyA ? [da, b] : [db, a];
+  const timedDay = dayOf(timed.occurred_at);
+  if (timedDay === addDays(dated, 1)) {
+    return intoDayMs(timed.occurred_at) <= (timed.source === 'import' || writes(timed, CLOCK) ? MOMENT_MS : LATE_MS);
+  }
+  if (timedDay === addDays(dated, -1)) return DAY_MS - intoDayMs(timed.occurred_at) <= MOMENT_MS;
+  return false;
+}
 
 /**
  * 同一刻、同样的钱，却明摆着是两次付款：
@@ -413,7 +431,7 @@ function findTwin(db, cols, { guessed = null, run = null } = {}) {
       if (t.id === run) return true;
       if (t.owned) return nearDay(t, cols);
       return undated
-        ? dayOf(t.occurred_at) === day && (sameShop(t.merchant, cols.merchant) !== false || isTelling(t.amount_cents))
+        ? sameCalendarDay(t, cols) && (sameShop(t.merchant, cols.merchant) !== false || isTelling(t.amount_cents))
         : typedAfter(t, cols);
     }
     if (same && gapMs(t.occurred_at, cols.occurred_at) <= MOMENT_MS) return true;
@@ -450,9 +468,9 @@ function isLate(a, b) {
  * 同一笔钱，几个应用不在同一刻说。数目一样、每个应用各说一次、又不是各付各的（apart），就是一笔，钱算在银行说的那张卡上：
  *   · 银行的短信、App 过了几分钟才推（isLate）；
  *   · 退款：钱包当场说退了，过几天到了银行卡，银行又说一遍；
- *   · 银行短信只写了日子，第二天才收到；付款当天，钱包早就推过了。名字对不上的，数目够特别才算。
+ *   · 银行短信只写了日子，第二天才收到；付款当天（或者刚过零点几分钟），钱包早就推过了。名字对不上的，数目够特别才算。
  * 同一个应用再说一遍的，是另一笔。
- * 几笔都像的：先给写了数目的，再给同一家店的，再给十分钟以内的，再给最早的 —— 短信是按先后来的，给了最近的，最早那笔就等不到它那条了。
+ * 几笔都像的：先给写了数目的，再给同一家店的，再给十分钟以内的，只写日子的先给同一天的，再给最早的 —— 短信是按先后来的，给了最近的，最早那笔就等不到它那条了。
  * @param {{guessed?: string | null, joining?: object | null}} opts joining = 同一刻的那一笔还没有数目，要跟着一起并过去：它那个应用也不能说过，
  *   和它也不能是各付各的
  * @returns {object | null} `fix` 见 fixOf
@@ -462,11 +480,12 @@ function findRetold(db, cols, { guessed = null, joining = null } = {}) {
   const me = { ...cols, guess: guessed };
   const day = dayOf(cols.occurred_at);
   const isRefund = (row) => row.type === 'income' && REFUND.test(row.raw_text || '');
-  const sameDay = (row) => (isDayOnly(row) || isDayOnly(cols)) && dayOf(row.occurred_at) === day
+  const sameDay = (row) => (isDayOnly(row) || isDayOnly(cols)) && sameCalendarDay(row, cols)
     && (sameShop(row.merchant, cols.merchant) !== false || isTelling(cols.amount_cents));
   const told = (row) => !isUntold(row) && !isUntold(cols) && row.amount_cents === cols.amount_cents;
-  const rank = (row) => (isUntold(row) && !isUntold(cols) ? 4 : 0) + (sameShop(row.merchant, cols.merchant) === true ? 0 : 2)
-    + (gapMs(row.occurred_at, cols.occurred_at) <= LATE_MS ? 0 : 1);
+  const rank = (row) => (isUntold(row) && !isUntold(cols) ? 8 : 0) + (sameShop(row.merchant, cols.merchant) === true ? 0 : 4)
+    + (gapMs(row.occurred_at, cols.occurred_at) <= LATE_MS ? 0 : 2)
+    + ((isDayOnly(row) || isDayOnly(cols)) && dayOf(row.occurred_at) !== day ? 1 : 0);
   const hit = best(
     db.all(
       `${ROW} FROM transactions t WHERE ${SAID} AND ${CAUGHT} AND t.type = ? AND (t.amount_cents IN (?, 0) OR ? = 0) AND t.currency = ? AND t.occurred_at >= ? AND t.occurred_at < ?`,
@@ -729,7 +748,7 @@ function matchBill(db, rows, taken = []) {
     ).map((tx) => ({ ...tx, root: rootOf(db, tx)?.id })).filter((tx) => tx.root)];
   }));
 
-  const sameDay = (row, tx) => dayOf(tx.occurred_at) === dayOf(row.occurredAt);
+  const sameDay = (row, tx) => sameCalendarDay({ occurred_at: row.occurredAt, source: 'import' }, tx, !row.timed, isDayOnly(tx));
   const here = (row, tx, col) => !!settle(db, onBill(row), { account_id: tx[col], guess: tx.guess === col });
   const alike = (row, tx) => tx.type === row.type && (tx.source !== 'manual' || here(row, tx, 'account_id'));
   const tiers = [
