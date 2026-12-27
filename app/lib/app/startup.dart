@@ -6,11 +6,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../capture/pipeline.dart' show CaptureOutcome;
 import '../core/dates.dart';
 import '../data/repos/backup_repo.dart' show backupStatusProvider;
+import '../data/update/app_update.dart';
 import '../platform/capture_providers.dart';
 import '../platform/perk_reminders.dart';
 import '../platform/share_import.dart';
 import '../ui/assets/asset_providers.dart' show assetClockProvider;
 import '../ui/home/home_page.dart' show homeMonthProvider;
+import '../ui/settings/update_dialog.dart';
 import '../ui/transactions/tx_actions.dart';
 import '../ui/widgets/widgets.dart';
 import 'providers.dart';
@@ -67,6 +69,8 @@ class _StartupWiringState extends ConsumerState<StartupWiring> with WidgetsBindi
     _month = _currentMonth();
     unawaited(_sendQueued());
     unawaited(_sendCaptured());
+    // 开屏顺带查一次新版（只安卓；没成不出声，有新版且没被忽略过才弹，见 data/update）。
+    unawaited(ref.read(appUpdateProvider.notifier).silentCheck());
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -173,5 +177,17 @@ class _StartupWiringState extends ConsumerState<StartupWiring> with WidgetsBindi
   }
 
   @override
-  Widget build(BuildContext context) => widget.child;
+  Widget build(BuildContext context) {
+    // 状态走到 prompt（开屏查的或「关于」页手动查的）就弹窗；下载中/出错回 prompt 时
+    // 弹窗已经开着，不重复弹。
+    ref.listen<AppUpdateState>(appUpdateProvider, (prev, next) {
+      final opened = prev == null ||
+          prev.phase == AppUpdatePhase.idle ||
+          prev.phase == AppUpdatePhase.checking;
+      if (next.phase == AppUpdatePhase.prompt && opened && mounted) {
+        showAppUpdateDialog(context);
+      }
+    });
+    return widget.child;
+  }
 }

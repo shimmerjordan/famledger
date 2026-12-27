@@ -5,6 +5,8 @@
     <!-- 会员提醒：手机重启后把排好的每日摘要重新交给系统（flutter_local_notifications 的 ScheduledNotificationBootReceiver）。
          只用 inexactAllowWhileIdle，不申请精确闹钟权限（SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM）。 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <!-- 在线更新：核对过的 APK 交给系统安装器前，要先放行「安装未知应用」（update/UpdatePlugin.kt） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
 
     <application
         android:label="@string/app_name"
@@ -81,6 +83,17 @@
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
             </intent-filter>
         </receiver>
+
+        <!-- 在线更新：下好的 APK 在自己的目录里，安装器读不到，靠 FileProvider 递过去 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths"/>
+        </provider>
 
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

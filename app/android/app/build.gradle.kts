@@ -69,6 +69,9 @@ flutter {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // 在线更新装 APK 要用 FileProvider（update/UpdatePlugin.kt）；显式声明，
+    // 不赌哪个插件把它传递进来。
+    implementation("androidx.core:core:1.13.1")
     // 纯 Kotlin 辅助类（TxIndex、Notices）的 JVM 单测：./gradlew :app:testDebugUnitTest
     testImplementation("junit:junit:4.13.2")
 }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 在线更新下好的 APK 交给系统安装器时，走 FileProvider 递过去（安装器读不了
+     App 自己的目录）。path 对着 Dart 那头的 apkDirProvider：filesDir/updates/。 -->
+<paths>
+    <files-path name="updates" path="updates/"/>
+</paths>

@@ -1,4 +1,5 @@
 import 'package:famledger/app/theme.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:famledger/ui/settings/about_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,13 +18,15 @@ Future<void> _pump(WidgetTester tester, {Size size = const Size(400, 900), doubl
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
-    MaterialApp(
+    ProviderScope(
+    child: MaterialApp(
       theme: lightTheme,
       builder: (context, child) => MediaQuery(
         data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(textScale)),
         child: child!,
       ),
       home: const AboutPage(),
+    ),
     ),
   );
   await tester.pumpAndSettle();

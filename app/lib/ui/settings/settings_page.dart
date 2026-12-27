@@ -8,6 +8,7 @@ import '../../app/shell.dart';
 import '../../app/theme.dart';
 import '../../app/theme_mode.dart';
 import '../../core/colors.dart';
+import '../../data/update/app_update.dart';
 import '../../platform/capture_channel.dart';
 import '../../platform/capture_providers.dart';
 import '../assets/asset_widgets.dart' show DetailPane;
@@ -41,6 +42,8 @@ class SettingsPage extends ConsumerWidget {
     final selected = wide ? ref.watch(selectedSettingsProvider) : null;
     // 查不到就当不知道，不说。
     final capture = ref.watch(captureStateProvider).valueOrNull;
+    // 服务端有新版（只管理员关心：升级是 NAS 上的事）。老服务端没这个接口 → null。
+    final serverUpdate = (me?.isAdmin ?? false) ? ref.watch(serverUpdateProvider).valueOrNull : null;
 
     final children = <Widget>[
         _Profile(
@@ -83,7 +86,13 @@ class SettingsPage extends ConsumerWidget {
           // 备份只有管理员动得了，成员点进去什么都做不了，就不摆出来。
           if (me?.isAdmin ?? false)
             _Entry(Icons.backup_outlined, '备份与恢复', '/settings/backup', selected: selected),
-          _Entry(Icons.dns_outlined, '服务器与账号', '/settings/server', selected: selected),
+          _Entry(
+            Icons.dns_outlined,
+            '服务器与账号',
+            '/settings/server',
+            note: (serverUpdate?.hasUpdate ?? false) ? '服务端有新版' : null,
+            selected: selected,
+          ),
           const _ThemeRow(),
           _Entry(Icons.info_outline, '关于', '/settings/about', selected: selected),
         ]),

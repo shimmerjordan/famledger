@@ -42,7 +42,7 @@
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-打开 `http://<NAS 内网 IP>:48090/`，填四项建好家庭和管理员（网页会自动连上自己所在的服务器）。升级：`pull` 之后再 `up -d`。
+打开 `http://<NAS 内网 IP>:48090/`，填四项建好家庭和管理员（网页会自动连上自己所在的服务器）。升级：`pull` 之后再 `up -d`；服务端自己会定期查有没有新版，有就在「我的 › 服务器与账号」提示管理员。想全自动升级，把可选的 `deploy/docker-compose.watchtower.yml` 叠上去用（里面写了怎么叠）。手机 App（安卓）开屏也会自己查新版并提示下载安装。
 
 - 数据在容器的 `/data` 里，有两个文件：`famledger.db` 和 `secret.key`。**`secret.key` 要和数据库一起备份**，丢了它全家要重新登录，库里加密存的密钥也解不开了。
 - 数据想放到自己的目录，用 `FL_DATA_PATH=<目录>` 启动就行。目录不用先建也不用 chown，容器会自动把属主改成 1000。

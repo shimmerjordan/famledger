@@ -85,6 +85,10 @@ services:
       # PGID: "${PGID:-1000}"
       # debug 会打请求行与耗时；rawText 之类的敏感内容任何级别都只记长度。
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      # 更新提示：每 6 小时问一次 GitHub 有没有新版 Release，有就在 App/看板的
+      # 「服务器与账号」页提示管理员升级。设 off 关掉（比如 NAS 根本不通外网）。
+      # 想全自动升级见 deploy/docker-compose.watchtower.yml。
+      UPDATE_CHECK: "${UPDATE_CHECK:-}"
       # 只有把 Web 看板单独部署到另一个域名时才需要（App 和看板同源，默认不用）：
       # CORS_ORIGINS: "${CORS_ORIGINS:-}"
 

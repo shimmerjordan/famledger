@@ -7,12 +7,13 @@ import android.util.Log
 import com.famledger.app.capture.CapturePlugin
 import com.famledger.app.capture.CapturePrefs
 import com.famledger.app.capture.HeadlessEngine
+import com.famledger.app.update.UpdatePlugin
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 
 /**
  * 主引擎宿主。额外负责：
- * - 挂上主引擎的 [CapturePlugin]（设置页的权限/应用列表等）；
+ * - 挂上主引擎的 [CapturePlugin]（设置页的权限/应用列表等）与 [UpdatePlugin]（在线更新装 APK）；
  * - `famledger://` 深链：结果通知点击 `famledger://capture/<captureId>?tx=<流水 id>`
  *   → 先问 Dart（`onOpenCapture`），没人接就原生直接推 `/transactions/<流水 id>`；
  *   冷启动时通过 [getInitialRoute] 给 go_router；
@@ -20,15 +21,19 @@ import io.flutter.embedding.engine.FlutterEngine
  */
 class MainActivity : FlutterActivity() {
     private var plugin: CapturePlugin? = null
+    private var updatePlugin: UpdatePlugin? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         plugin = CapturePlugin(this, flutterEngine.dartExecutor.binaryMessenger, activityProvider = { this })
+        updatePlugin = UpdatePlugin(this, flutterEngine.dartExecutor.binaryMessenger, activityProvider = { this })
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         plugin?.dispose()
         plugin = null
+        updatePlugin?.dispose()
+        updatePlugin = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 

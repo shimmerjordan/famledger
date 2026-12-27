@@ -2,6 +2,22 @@
 
 接口可能在小版本之间变；数据库迁移只增不减，升级镜像即可，不用手工改库。
 
+## [2.1.0] — TBD
+
+### 新版自己会说话
+
+- **App（安卓）开屏自动查新版**：GitHub Releases 上有更新的版本就弹窗（更新说明、大小、进度都有），
+  点「更新」直接下载，核对过 SHA-256、包名、签名（和现在装的是同一把密钥）才交给系统安装器；
+  可以「稍后」或「忽略此版本」。「关于」页也有手动「检查更新」。网页版跟着服务器走，不涉及。
+- **服务端也会提示升级**：容器每 6 小时问一次 GitHub 有没有新版 Release（`UPDATE_CHECK=off` 可关），
+  有就在 App/看板的「我的」和「服务器与账号」页提示管理员。升级还是那两条命令：`docker compose pull && docker compose up -d`。
+- **想全自动的**：新增可选的 `deploy/docker-compose.watchtower.yml`，叠上去用，watchtower 每天查一次
+  GHCR 的 `:latest`，指到新版就自动拉取重建（数据在卷里，不动）。
+- **发布附件多了 `update.json`**（版本号、更新说明、APK 的名字/大小/SHA-256）：接口连不通时 App 的备用查询路；
+  Release 说明也不再是模板话，直接放 CHANGELOG 里这一版的段落。
+- 接口：新增 `GET /api/v1/system/update`（member）→ `{version, latest, hasUpdate}`。服务端版本号来自构建时传入的
+  `FAMLEDGER_VERSION`，本机开发退回读 CHANGELOG.md。
+
 ## [2.0.0] — 2026-12-26
 
 ### 换服务器：一个文件搬走全部数据

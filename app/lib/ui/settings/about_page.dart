@@ -1,18 +1,21 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../app/theme.dart';
+import '../../data/update/app_update.dart';
 import '../widgets/widgets.dart';
 
-/// 「关于」：叫什么、第几版、账本放在哪、用了哪些开源组件。
-class AboutPage extends StatefulWidget {
+/// 「关于」：叫什么、第几版、账本放在哪、用了哪些开源组件；安卓上还能手动查新版
+/// （开屏本来就会顺带查一次，见 app/startup.dart 与 data/update）。
+class AboutPage extends ConsumerStatefulWidget {
   const AboutPage({super.key});
 
   @override
-  State<AboutPage> createState() => _AboutPageState();
+  ConsumerState<AboutPage> createState() => _AboutPageState();
 }
 
-class _AboutPageState extends State<AboutPage> {
+class _AboutPageState extends ConsumerState<AboutPage> {
   /// 从包里读到的版本号（打包时按 CHANGELOG 传进去，见 scripts/version.sh）；读不到就不写，不编一个。
   String? _version;
 
@@ -34,9 +37,18 @@ class _AboutPageState extends State<AboutPage> {
     }
   }
 
+  Future<void> _checkUpdate() async {
+    // 有新版时弹窗由外壳（StartupWiring）统一弹；这里只把「没新版 / 没查成」说给人。
+    final message = await ref.read(appUpdateProvider.notifier).manualCheck();
+    if (message == null || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final update = ref.watch(appUpdateProvider);
+    final canCheck = ref.read(appUpdateProvider.notifier).supported;
     return Scaffold(
       appBar: AppBar(title: const Text('关于')),
       body: ReadableListView(
@@ -71,6 +83,16 @@ class _AboutPageState extends State<AboutPage> {
             title: Text('账本在你自己的服务器上'),
             subtitle: Text('除了你自己配的 AI 服务商和备份网盘，不往别处传。'),
           ),
+          if (canCheck)
+            ListTile(
+              leading: const Icon(Icons.system_update_outlined),
+              title: const Text('检查更新'),
+              subtitle: const Text('开屏也会自动查；有新版会提示下载并安装'),
+              trailing: update.phase == AppUpdatePhase.checking
+                  ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.chevron_right),
+              onTap: update.phase == AppUpdatePhase.checking ? null : _checkUpdate,
+            ),
           ListTile(
             leading: const Icon(Icons.description_outlined),
             title: const Text('开源许可'),

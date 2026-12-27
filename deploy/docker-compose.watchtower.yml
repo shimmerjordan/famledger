@@ -1,0 +1,23 @@
+# 可选挂件：自动升级（watchtower）。不想自动升级就别用这个文件——服务端自己会定期
+# 查有没有新版（modules/system.js），设置页会提示管理员手动 `docker compose pull && docker compose up -d`。
+#
+# 用法（和主文件叠着用，容器名/卷都不变）：
+#   docker compose -f docker-compose.yml -f docker-compose.watchtower.yml up -d
+#
+# watchtower 每天问一次 GHCR 的 :latest，指向了新版就自动拉下来重建 famledger 容器
+# （数据在卷里，重建不动它）。前提：
+#   · 发布时勾了「latest」——发布流水线的最后一步才会把 :latest 挪过去；
+#   · NAS 拉得动 GHCR：仓库若是私有的，先在 NAS 上 `docker login ghcr.io` 一次。
+# 想换检查频率改 --interval（秒）；日志 `docker logs famledger-watchtower`。
+name: famledger
+
+services:
+  watchtower:
+    image: containrrr/watchtower
+    container_name: famledger-watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+    command: --interval 86400 --cleanup famledger

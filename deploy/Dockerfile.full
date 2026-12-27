@@ -56,6 +56,12 @@ WORKDIR /app
 # 后端零 npm 依赖，拷进来就能跑。
 COPY server/ /app/server/
 
+# 版本自报与更新提示（modules/system.js）：同 deploy/Dockerfile —— 构建时可传
+# --build-arg FAMLEDGER_VERSION；没传就读 CHANGELOG.md（这份镜像本来就有它，顺手 COPY 进来）。
+ARG FAMLEDGER_VERSION=
+ENV FAMLEDGER_VERSION=${FAMLEDGER_VERSION}
+COPY CHANGELOG.md /app/CHANGELOG.md
+
 # 从第一阶段取 web 产物。同样不 --chown、不 --chmod：运行期进程对静态资源只读
 # （被打穿也没法往 /web 塞改过的 main.dart.js），而 --chmod=0644 会让目录丢掉执行位、
 # 整片资源无法遍历。

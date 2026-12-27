@@ -282,6 +282,8 @@ jobs:
           file: deploy/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: ${{ inputs.publish }}
+          build-args: |
+            FAMLEDGER_VERSION=${{ needs.version.outputs.version }}
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/famledger:${{ needs.version.outputs.version }}
             ghcr.io/${{ steps.meta.outputs.owner }}/famledger:sha-${{ steps.meta.outputs.short_sha }}
@@ -381,6 +383,34 @@ jobs:
           name: famledger-apk
           path: artifacts
 
+      # App 开屏查新版的主路是 api.github.com 的 /releases/latest（tag + 附件清单里
+      # 就有名字、大小和 digest）；这个 update.json 是备路——有的网络连得通 github.com
+      # 却连不通 api.github.com（car-megaphone 在车机上试出来的），照 releases/latest/
+      # download/update.json 直接拿。内容：版本号、这一版的更新说明（CHANGELOG 该段）、
+      # APK 的名字/大小/SHA-256。App 下载完核对 SHA-256、包名、签名后才交给安装器。
+      - name: 生成 update.json
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK="artifacts/famledger-${VERSION}.apk"
+          test -f "$APK" || { echo "::error::没有找到 $APK"; exit 1; }
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          SIZE=$(stat -c%s "$APK")
+          NOTES=$(awk -v v="$VERSION" '
+            $0 ~ "^## \\[?" v "\\]?" { grab=1; next }
+            grab && /^## / { exit }
+            grab { print }
+          ' CHANGELOG.md || true)
+          python3 -c '
+          import json, sys
+          ver, name, size, sha = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+          notes = "\n".join(l.strip() for l in sys.stdin.read().splitlines() if l.strip())
+          print(json.dumps({"ver": ver, "notes": notes, "apk": {"name": name, "size": size, "sha": sha}}, ensure_ascii=False))
+          ' "$VERSION" "famledger-${VERSION}.apk" "$SIZE" "$SHA" <<<"$NOTES" > update.json
+          cat update.json
+          printf '%s\n' "$NOTES" > /tmp/changelog-section.md
+
       - name: 生成 Release 说明
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -394,6 +424,12 @@ jobs:
           {
             echo "# famledger v${VERSION}"
             echo
+            # CHANGELOG 里这一版的段落（update.json 那步存的）：Release 页和 App 的
+            # 更新弹窗（走 API 时读 body）看到的都是真正的更新内容，不是模板话。
+            if [ -s /tmp/changelog-section.md ]; then
+              cat /tmp/changelog-section.md
+              echo
+            fi
             if [ "$SOURCE" = CHANGELOG.md ]; then
               echo "版本号取自 \`CHANGELOG.md\`，镜像与 APK 同号。"
             else
@@ -414,7 +450,9 @@ jobs:
             echo
             echo "下载下面的附件 \`famledger-${VERSION}.apk\` 直接装。从 1.4.0 起签名固定，以后的新版直接盖着装；"
             echo "从 1.3.1 或更早的版本升上来，要先卸载一次（卸之前先到「我的 → 服务器与账号」看「待上传」，"
-            echo "没传完的点「立即上传」，不然会丢）。"
+            echo "没传完的点「立即上传」，不然会丢）。App 开屏也会自己查到这一版并提示更新。"
+            echo
+            echo "附件 \`update.json\` 是 App 查新版用的（接口连不通时的备路），别删。"
           } > /tmp/notes.md
           cat /tmp/notes.md
 
@@ -437,7 +475,9 @@ jobs:
           prerelease: ${{ inputs.prerelease }}
           make_latest: ${{ (!inputs.prerelease && needs.version.outputs.exists != 'true') && 'false' || '' }}
           fail_on_unmatched_files: true
-          files: artifacts/*.apk
+          files: |
+            artifacts/*.apk
+            update.json
 
   # ───────────────────── 把 latest 指到这次 ─────────────────────
   # 镜像和 Release 都成功后才挪两个 latest（if 里不写 always() 之类，就隐含

@@ -29,6 +29,13 @@ WORKDIR /app
 #   docker exec famledger sh -c 'cd /app/server && node --test test/*.test.js'
 COPY server/ /app/server/
 
+# 服务端要知道自己跑的是哪一版，才能提示「有新版」（modules/system.js）：
+# CI 构建时传 --build-arg FAMLEDGER_VERSION（scripts/version.sh 的结果）；没传就退回
+# 读下面这份 CHANGELOG.md（口径相同）。两条路都没有时当不知道，不查也不报。
+ARG FAMLEDGER_VERSION=
+ENV FAMLEDGER_VERSION=${FAMLEDGER_VERSION}
+COPY CHANGELOG.md /app/CHANGELOG.md
+
 # Flutter Web 产物。
 # 刻意**不** --chown 给 node：默认 root:root 意味着运行期那个降权进程对自己的静态
 # 资源没有写权限。万一服务被打穿，可写的 /web 就能被塞一个改过的 main.dart.js 去钓

@@ -10,6 +10,7 @@ import '../../core/dates.dart';
 import '../../core/money.dart';
 import '../../data/api/api_client.dart';
 import '../../data/repos/transactions_repo.dart';
+import '../../data/update/app_update.dart';
 import '../transactions/tx_actions.dart';
 import '../transactions/tx_providers.dart';
 import '../widgets/widgets.dart';
@@ -181,6 +182,22 @@ class _ServerPageState extends ConsumerState<ServerPage> {
     return rows.isEmpty ? rows : [...rows, const Divider(height: LedgerLayout.groupGap)];
   }
 
+  /// 服务端有新版时的提示（只给管理员看：升级是 NAS 上的事）。服务端定期自己查
+  /// GitHub（modules/system.js），这里只是把结果说出来；老服务端没这个接口就不提。
+  List<Widget> _serverUpdateRows(ThemeData theme, bool isAdmin) {
+    if (!isAdmin) return const [];
+    final info = ref.watch(serverUpdateProvider).valueOrNull;
+    if (info?.hasUpdate != true) return const [];
+    return [
+      ListTile(
+        leading: Icon(Icons.cloud_download_outlined, color: theme.colorScheme.primary),
+        title: Text('服务端有新版本 ${info!.latestVersion}'),
+        subtitle: const Text('在 NAS 上执行：docker compose pull && docker compose up -d；挂了 watchtower（见 deploy/）的会自动升级'),
+      ),
+      const Divider(height: LedgerLayout.groupGap),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -193,6 +210,7 @@ class _ServerPageState extends ConsumerState<ServerPage> {
         maxWidth: 720,
         padding: const EdgeInsets.only(bottom: 32),
         children: [
+          ..._serverUpdateRows(theme, session?.me.isAdmin ?? false),
           ..._unsentRows(theme),
           ListTile(
             leading: const Icon(Icons.dns_outlined),
