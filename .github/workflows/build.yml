@@ -383,11 +383,12 @@ jobs:
           name: famledger-apk
           path: artifacts
 
-      # App 开屏查新版的主路是 api.github.com 的 /releases/latest（tag + 附件清单里
-      # 就有名字、大小和 digest）；这个 update.json 是备路——有的网络连得通 github.com
-      # 却连不通 api.github.com（car-megaphone 在车机上试出来的），照 releases/latest/
-      # download/update.json 直接拿。内容：版本号、这一版的更新说明（CHANGELOG 该段）、
-      # APK 的名字/大小/SHA-256。App 下载完核对 SHA-256、包名、签名后才交给安装器。
+      # App 开屏查新版的主路是 api.github.com 的 /releases 列表（tag + 附件清单里
+      # 就有名字、大小和 digest，预发布也在列表里）；这个 update.json 是备路——有的
+      # 网络连得通 github.com 却连不通 api.github.com（car-megaphone 在车机上试出来的），
+      # App 先从 releases.atom 挑出 tag（rc 也认），再照 releases/download/<tag>/update.json
+      # 直接拿。内容：版本号、这一版的更新说明（CHANGELOG 该段）、APK 的名字/大小/SHA-256。
+      # App 下载完核对 SHA-256、包名、签名后才交给安装器。
       - name: 生成 update.json
         env:
           VERSION: ${{ needs.version.outputs.version }}

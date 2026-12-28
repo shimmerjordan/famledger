@@ -13,9 +13,12 @@ import '../../app/providers.dart';
 import '../../platform/update_channel.dart';
 
 /// 开屏查新版：GitHub Releases 是唯一发布处，Release 的 tag 就是版本（口径同
-/// scripts/version.sh 与 car-megaphone）。主路走 api.github.com 的 /releases/latest
-/// （tag、附件名、大小、digest 都在里面）；有的网络连得通 github.com 却连不通
-/// api.github.com，备路是发布时一起挂上去的 update.json。
+/// scripts/version.sh 与 car-megaphone）。主路走 api.github.com 的 /releases 列表；
+/// 有的网络连得通 github.com 却连不通 api.github.com，备路走 releases.atom 选出
+/// tag、再拿该 tag 下发布时挂上去的 update.json。
+///
+/// rc（预发布）也算新版，但只给装着 rc 的人看：正式版用户不打扰，rc 用户能等到
+/// 下一个 rc 和正式版。GitHub 的 /releases/latest 不含预发布，所以两头都查列表。
 ///
 /// 只有安卓走这条路：iOS 没有商店分发，网页版跟着镜像走、刷新就是新的。
 /// 下载完的安装包在原生那头核对 SHA-256、包名、签名（platform/update_channel.dart
@@ -26,9 +29,11 @@ class AppUpdateService {
       _ownsClient = client == null;
 
   static const String repo = 'shimmerjordan/famledger';
-  static const String _apiUrl = 'https://api.github.com/repos/$repo/releases/latest';
+  static const String _apiUrl = 'https://api.github.com/repos/$repo/releases?per_page=15';
+  static const String _atomUrl = 'https://github.com/$repo/releases.atom';
   static const String _webUrl = 'https://github.com/$repo/releases/latest/download/update.json';
-  static final RegExp _apkName = RegExp(r'^famledger-(\d+\.\d+\.\d+)\.apk$');
+  static final RegExp _apkName = RegExp(r'^famledger-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)\.apk$');
+  static final RegExp _atomTag = RegExp(r'/releases/tag/v([^"<\s]+)');
 
   final http.Client _client;
   final bool _ownsClient;
@@ -39,33 +44,51 @@ class AppUpdateService {
 
   /// 比 [currentVersion] 新的最新 Release；没有更新的就是 null。查不到抛 [UpdateException]。
   Future<ReleaseInfo?> latest({required String currentVersion}) async {
-    ReleaseInfo? info;
     try {
-      info = await _fromApi();
+      return await _fromApi(currentVersion);
     } catch (e) {
       // 接口那条不通（连不上、限流）换网页那条，和 car-megaphone 一样的走法。
       try {
-        info = await _fromWeb();
+        return await _fromWeb(currentVersion);
       } catch (_) {
         if (e is UpdateException) throw e;
         throw UpdateException('连不上 GitHub，换个网络再试');
       }
     }
-    return newer(info.version, currentVersion) ? info : null;
   }
 
-  Future<ReleaseInfo> _fromApi() async {
+  /// 这一版该不该推给装着 [currentVersion] 的人：rc 只给 rc 用户看。
+  static bool _eligible(String version, String currentVersion) =>
+      currentVersion.contains('-') || !version.contains('-');
+
+  Future<ReleaseInfo?> _fromApi(String currentVersion) async {
     final res = await _get(Uri.parse(_apiUrl), 'application/vnd.github+json');
-    final Map<String, dynamic> j;
+    final dynamic decoded;
     try {
-      j = jsonDecode(res.body) as Map<String, dynamic>;
+      decoded = jsonDecode(res.body);
     } catch (_) {
       throw UpdateException('GitHub 的回答看不懂，过一会儿再试');
     }
-    final version = '${j['tag_name'] ?? ''}'.replaceFirst('v', '');
-    if (!_apkName.hasMatch('famledger-$version.apk')) {
-      throw UpdateException('GitHub 上还没有发布过版本');
+    final releases = decoded is List ? decoded : [decoded];
+    if (releases.isEmpty) throw UpdateException('GitHub 上还没有发布过版本');
+    ReleaseInfo? best;
+    var sawNewer = false;
+    for (final r in releases) {
+      if (r is! Map<String, dynamic> || r['draft'] == true) continue;
+      final version = '${r['tag_name'] ?? ''}'.replaceFirst('v', '');
+      if (!_eligible(version, currentVersion) || !newer(version, currentVersion)) continue;
+      sawNewer = true;
+      if (best != null && !newer(version, best.version)) continue;
+      final info = _releaseInfo(r, version);
+      if (info != null) best = info;
     }
+    if (best == null && sawNewer) throw UpdateException('这一版里没有 APK 附件');
+    return best;
+  }
+
+  /// 从一条 Release 里挑出 APK 附件；tag 不像版本号、或没有 APK 附件都是 null。
+  ReleaseInfo? _releaseInfo(Map<String, dynamic> j, String version) {
+    if (!_apkName.hasMatch('famledger-$version.apk')) return null;
     for (final asset in (j['assets'] as List<dynamic>? ?? const [])) {
       if (asset is! Map<String, dynamic>) continue;
       final name = '${asset['name'] ?? ''}';
@@ -80,11 +103,37 @@ class AppUpdateService {
         downloadUrl: '${asset['browser_download_url'] ?? ''}',
       );
     }
-    throw UpdateException('这一版里没有 APK 附件');
+    return null;
   }
 
-  Future<ReleaseInfo> _fromWeb() async {
-    final res = await _get(Uri.parse(_webUrl), 'application/json');
+  Future<ReleaseInfo?> _fromWeb(String currentVersion) async {
+    try {
+      // atom 列着最近一批 Release 的 tag（预发布也在里面），选出该推的那个，
+      // 再拿它名下的 update.json（发布时和 APK 一起挂上去的）。
+      final res = await _get(Uri.parse(_atomUrl), 'application/atom+xml');
+      final tag = _pickAtomTag(res.body, currentVersion);
+      if (tag == null) return null;
+      final info = await _fromWebJson('https://github.com/$repo/releases/download/v$tag/update.json');
+      return newer(info.version, currentVersion) ? info : null;
+    } catch (_) {
+      // atom 也不通：退回 latest 名下的 update.json（这条路只认正式版）。
+      final info = await _fromWebJson(_webUrl);
+      return newer(info.version, currentVersion) && _eligible(info.version, currentVersion) ? info : null;
+    }
+  }
+
+  String? _pickAtomTag(String body, String currentVersion) {
+    String? best;
+    for (final m in _atomTag.allMatches(body)) {
+      final v = m.group(1)!;
+      if (!_eligible(v, currentVersion) || !newer(v, currentVersion)) continue;
+      if (best == null || newer(v, best)) best = v;
+    }
+    return best;
+  }
+
+  Future<ReleaseInfo> _fromWebJson(String url) async {
+    final res = await _get(Uri.parse(url), 'application/json');
     final Map<String, dynamic> j;
     final Map<String, dynamic> apk;
     try {
@@ -169,16 +218,47 @@ class AppUpdateService {
     onProgress(1);
   }
 
-  /// a 比 b 新。一段一段按数字比，1.10.0 比 1.9.9 新（口径同服务端 modules/system.js）。
+  /// a 比 b 新。数字段一段一段比，1.10.0 比 1.9.9 新；版本号相同时正式版比 rc 新
+  /// （2.1.0 > 2.1.0-rc.2），rc 之间再逐段比（rc.2 > rc.1，纯数字段比带字母的老，
+  /// 同 semver 规矩）。口径同服务端 modules/system.js。
   static bool newer(String a, String b) {
-    final x = a.split('.');
-    final y = b.split('.');
+    final sa = _splitPre(a);
+    final sb = _splitPre(b);
+    final x = sa.$1.split('.');
+    final y = sb.$1.split('.');
     for (var i = 0; i < (x.length > y.length ? x.length : y.length); i++) {
       final m = _part(i < x.length ? x[i] : '');
       final n = _part(i < y.length ? y[i] : '');
       if (m != n) return m > n;
     }
+    final pa = sa.$2;
+    final pb = sb.$2;
+    if (pa.isEmpty && pb.isEmpty) return false;
+    if (pa.isEmpty) return true;
+    if (pb.isEmpty) return false;
+    final x2 = pa.split('.');
+    final y2 = pb.split('.');
+    for (var i = 0; i < (x2.length > y2.length ? x2.length : y2.length); i++) {
+      if (i >= x2.length) return false; // 段少的老：rc.1 < rc.1.1
+      if (i >= y2.length) return true;
+      final m = int.tryParse(x2[i]);
+      final n = int.tryParse(y2[i]);
+      if (m != null && n != null) {
+        if (m != n) return m > n;
+        continue;
+      }
+      if (m != null) return false; // 纯数字段比带字母的老（semver 规矩）
+      if (n != null) return true;
+      final c = x2[i].compareTo(y2[i]);
+      if (c != 0) return c > 0;
+    }
     return false;
+  }
+
+  /// `2.1.0-rc.1` → (`2.1.0`, `rc.1`)。
+  static (String, String) _splitPre(String v) {
+    final i = v.indexOf('-');
+    return i < 0 ? (v, '') : (v.substring(0, i), v.substring(i + 1));
   }
 
   static int _part(String s) {

@@ -10,29 +10,42 @@ import 'package:http/testing.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// GitHub 的最新 Release（接口那条路）长什么样。
-String apiBody({String tag = 'v9.9.9'}) => jsonEncode({
+/// GitHub /releases 列表里的一条。
+Map<String, dynamic> release({String tag = 'v9.9.9', String body = '这一版的更新说明', bool prerelease = false}) => {
   'tag_name': tag,
-  'body': '这一版的更新说明',
+  'body': body,
+  if (prerelease) 'prerelease': true,
   'assets': [
     {'name': 'update.json', 'size': 10, 'browser_download_url': 'https://github.com/u'},
     {
-      'name': 'famledger-9.9.9.apk',
+      'name': 'famledger-${tag.replaceFirst('v', '')}.apk',
       'size': 123,
       'digest': 'sha256:ABC123',
-      'browser_download_url': 'https://github.com/apk',
+      'browser_download_url': 'https://github.com/apk-$tag',
     },
   ],
-});
+};
+
+/// 接口主路的回答（列表）。
+String apiBody({String tag = 'v9.9.9'}) => jsonEncode([release(tag: tag)]);
 
 /// 带 charset 的 JSON 应答：http.Response 不带 content-type 时按 Latin-1 编正文，中文会炸。
 http.Response jsonResponse(String body, [int status = 200]) =>
     http.Response(body, status, headers: {'content-type': 'application/json; charset=utf-8'});
 
-String webBody() => jsonEncode({
-  'ver': '9.9.9',
-  'notes': '备路的说明',
-  'apk': {'name': 'famledger-9.9.9.apk', 'size': 123, 'sha': 'abc123'},
+/// releases.atom 的样子（备路挑 tag 用）。
+String atomBody(List<String> tags) => [
+  '<?xml version="1.0" encoding="UTF-8"?><feed>',
+  for (final t in tags)
+    '<entry><link rel="alternate" type="text/html" '
+        'href="https://github.com/shimmerjordan/famledger/releases/tag/v$t"/><title>v$t</title></entry>',
+  '</feed>',
+].join();
+
+String webBody({String ver = '9.9.9', String notes = '备路的说明'}) => jsonEncode({
+  'ver': ver,
+  'notes': notes,
+  'apk': {'name': 'famledger-$ver.apk', 'size': 123, 'sha': 'abc123'},
 });
 
 void main() {
@@ -45,13 +58,24 @@ void main() {
       expect(AppUpdateService.newer('1.4.1', '1.4'), isTrue);
       expect(AppUpdateService.newer('1.4.0', '1.4.0'), isFalse);
     });
+
+    test('rc：正式版比同号 rc 新，rc 之间逐段比', () {
+      expect(AppUpdateService.newer('2.1.0', '2.1.0-rc.2'), isTrue);
+      expect(AppUpdateService.newer('2.1.0-rc.1', '2.1.0'), isFalse);
+      expect(AppUpdateService.newer('2.1.0-rc.2', '2.1.0-rc.1'), isTrue);
+      expect(AppUpdateService.newer('2.1.0-rc.10', '2.1.0-rc.9'), isTrue);
+      expect(AppUpdateService.newer('2.1.0-rc.1', '2.1.0-rc.1'), isFalse);
+      expect(AppUpdateService.newer('2.1.0-rc.1', '2.0.0'), isTrue);
+      expect(AppUpdateService.newer('2.0.0', '2.1.0-rc.1'), isFalse);
+    });
   });
 
   group('AppUpdateService.latest', () {
-    test('接口主路：tag、附件名、大小、digest 都读出来', () async {
+    test('接口主路：列表回答里挑出 tag、附件名、大小、digest', () async {
       final service = AppUpdateService(
         client: MockClient((req) async {
           expect(req.url.host, 'api.github.com');
+          expect(req.url.path, '/repos/shimmerjordan/famledger/releases');
           return jsonResponse(apiBody());
         }),
       );
@@ -61,8 +85,16 @@ void main() {
       expect(info.apkName, 'famledger-9.9.9.apk');
       expect(info.size, 123);
       expect(info.sha, 'ABC123');
-      expect(info.downloadUrl, 'https://github.com/apk');
+      expect(info.downloadUrl, 'https://github.com/apk-v9.9.9');
       expect(info.notes, contains('更新说明'));
+    });
+
+    test('单条对象的回答也认（旧口径不炸）', () async {
+      final service = AppUpdateService(
+        client: MockClient((req) async => jsonResponse(jsonEncode(release()))),
+      );
+      final info = await service.latest(currentVersion: '2.0.0');
+      expect(info!.version, '9.9.9');
     });
 
     test('没有更新的 → null', () async {
@@ -73,18 +105,88 @@ void main() {
       expect(await service.latest(currentVersion: '10.0.0'), isNull);
     });
 
-    test('接口不通就走 update.json 备路', () async {
+    test('装着 rc 的：pre 号升了（rc.1 → rc.2）也算新版', () async {
+      final service = AppUpdateService(
+        client: MockClient((req) async => jsonResponse(jsonEncode([
+          release(tag: 'v2.1.0-rc.2', prerelease: true),
+          release(tag: 'v2.1.0-rc.1', prerelease: true),
+          release(tag: 'v2.0.0'),
+        ]))),
+      );
+      final info = await service.latest(currentVersion: '2.1.0-rc.1');
+      expect(info!.version, '2.1.0-rc.2');
+      expect(info.apkName, 'famledger-2.1.0-rc.2.apk');
+    });
+
+    test('装着 rc 的：等到正式版也要通知', () async {
+      final service = AppUpdateService(
+        client: MockClient((req) async => jsonResponse(jsonEncode([
+          release(tag: 'v2.1.0'),
+          release(tag: 'v2.1.0-rc.2', prerelease: true),
+        ]))),
+      );
+      expect((await service.latest(currentVersion: '2.1.0-rc.2'))!.version, '2.1.0');
+    });
+
+    test('装着正式版的：列表里的 rc 不推', () async {
+      final service = AppUpdateService(
+        client: MockClient((req) async => jsonResponse(jsonEncode([
+          release(tag: 'v2.1.0-rc.1', prerelease: true),
+          release(tag: 'v2.0.0'),
+        ]))),
+      );
+      expect(await service.latest(currentVersion: '2.0.0'), isNull);
+    });
+
+    test('草稿跳过', () async {
+      final service = AppUpdateService(
+        client: MockClient((req) async => jsonResponse(jsonEncode([
+          {'tag_name': 'v9.9.9', 'draft': true, 'assets': []},
+          release(tag: 'v2.0.1'),
+        ]))),
+      );
+      expect((await service.latest(currentVersion: '2.0.0'))!.version, '2.0.1');
+    });
+
+    test('接口不通就走 atom 备路，rc 也认', () async {
       final service = AppUpdateService(
         client: MockClient((req) async {
           if (req.url.host == 'api.github.com') return http.Response('rate limited', 403);
+          if (req.url.path.endsWith('/releases.atom')) {
+            return http.Response(atomBody(['2.1.0-rc.2', '2.0.0']), 200,
+                headers: {'content-type': 'application/atom+xml; charset=utf-8'});
+          }
+          expect(req.url.path, '/shimmerjordan/famledger/releases/download/v2.1.0-rc.2/update.json');
+          return jsonResponse(webBody(ver: '2.1.0-rc.2'));
+        }),
+      );
+      final info = await service.latest(currentVersion: '2.1.0-rc.1');
+      expect(info!.version, '2.1.0-rc.2');
+      expect(info.sha, 'abc123');
+      expect(info.downloadUrl,
+          'https://github.com/shimmerjordan/famledger/releases/download/v2.1.0-rc.2/famledger-2.1.0-rc.2.apk');
+    });
+
+    test('atom 也不通才退回 latest 名下的 update.json（只认正式版）', () async {
+      final service = AppUpdateService(
+        client: MockClient((req) async {
+          if (req.url.host == 'api.github.com') return http.Response('rate limited', 403);
+          if (req.url.path.endsWith('/releases.atom')) return http.Response('nope', 500);
           expect(req.url.path, endsWith('/releases/latest/download/update.json'));
           return jsonResponse(webBody());
         }),
       );
       final info = await service.latest(currentVersion: '2.0.0');
       expect(info!.version, '9.9.9');
-      expect(info.sha, 'abc123');
-      expect(info.downloadUrl, 'https://github.com/shimmerjordan/famledger/releases/download/v9.9.9/famledger-9.9.9.apk');
+      // 这条路上冒出来的 rc 不推给正式版用户
+      final rcService = AppUpdateService(
+        client: MockClient((req) async {
+          if (req.url.host == 'api.github.com') return http.Response('rate limited', 403);
+          if (req.url.path.endsWith('/releases.atom')) return http.Response('nope', 500);
+          return jsonResponse(webBody(ver: '9.9.9-rc.1'));
+        }),
+      );
+      expect(await rcService.latest(currentVersion: '2.0.0'), isNull);
     });
 
     test('两条路都不通 → UpdateException，话是给人看的', () async {

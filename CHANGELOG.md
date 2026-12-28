@@ -15,6 +15,9 @@
   GHCR 的 `:latest`，指到新版就自动拉取重建（数据在卷里，不动）。
 - **发布附件多了 `update.json`**（版本号、更新说明、APK 的名字/大小/SHA-256）：接口连不通时 App 的备用查询路；
   Release 说明也不再是模板话，直接放 CHANGELOG 里这一版的段落。
+- **rc（预发布）也算新版**：查的是 Release 列表而不是「Latest」（GitHub 的 Latest 不含预发布），
+  pre 号升了（`2.1.0-rc.1` → `2.1.0-rc.2`）版本号没升也会提示；rc 只推给装着/跑着 rc 的人，
+  正式版用户不打扰，rc 用户等到正式版照样提示。版本号比较也修正了：同号时正式版比 rc 新。
 - 接口：新增 `GET /api/v1/system/update`（member）→ `{version, latest, hasUpdate}`。服务端版本号来自构建时传入的
   `FAMLEDGER_VERSION`，本机开发退回读 CHANGELOG.md。
 
